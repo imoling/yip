@@ -93,3 +93,8 @@ jobs:
           name: Yip ${{ env.VER }}
           body_path: release-notes/${{ github.ref_name }}.md
           files: out/*
+      # 同一个标签重跑时，action-gh-release 只换安装包、不改正文；用更新说明文件再覆盖一次
+      - name: 正文以更新说明为准
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "Yip $VER" --notes-file "release-notes/$GITHUB_REF_NAME.md"
