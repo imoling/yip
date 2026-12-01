@@ -2,7 +2,7 @@
 # Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 """PyInstaller spec：把后端打成 onedir 的 `iml-yip-server`，供 Tauri 壳作为子进程拉起。
 
-参照 OpenWorker（MIT）的 packaging/openworker-server.spec。用 onedir 不用 onefile：
+用 onedir 不用 onefile：
 onefile 每次启动都要把整个包解到临时目录，慢好几秒；技能脚本每跑一次都会再起一次本程序，更不能慢。
 
 产物：dist/iml-yip-server/{iml-yip-server, _internal/}，内置员工在 _internal/workers/。
@@ -37,6 +37,13 @@ for pkg in ("uvicorn", "certifi", "anyio", "ormsgpack", "ddgs", "primp", "lxml",
 
 # mcp.cli 依赖没装的 typer，一导入就退出；只收客户端要用的部分
 hiddenimports += collect_submodules("mcp", filter=lambda n: not n.startswith(("mcp.cli", "mcp.server")))
+
+# Claude Code 外部队员：只收 SDK 的 Python 代码，不带它自带的 367 MB Claude Code；打包版用本机装的 claude
+hiddenimports += collect_submodules("claude_agent_sdk")
+
+# 本机私有扩展（server/private/，不进 git）：启动时动态加载，有就一起打进去
+if os.path.isdir(os.path.join(ROOT, "server", "private")):
+    hiddenimports += collect_submodules("server.private")
 
 # FastAPI 处理上传时才导入 python-multipart
 hiddenimports += ["multipart", "python_multipart"]

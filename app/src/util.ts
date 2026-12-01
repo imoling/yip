@@ -53,11 +53,13 @@ export function taskOf(jobs: Job[], taskId: string | null | undefined): Task | u
   return undefined;
 }
 
-export const KIND_LABEL: Record<string, string> = { doc: "MD", sheet: "表", slides: "PPT", other: "文件" };
+export const KIND_LABEL: Record<string, string> = { doc: "MD", sheet: "表", slides: "PPT", media: "媒体", code: "代码", other: "文件" };
 const TONE: [RegExp, string][] = [
   [/\.(docx?|wps|rtf|odt)$/i, "word"], [/\.(xlsx?|xlsm|csv|tsv|ods)$/i, "excel"], [/\.(pptx?|key|odp)$/i, "ppt"],
-  [/\.pdf$/i, "pdf"], [/\.(md|txt|markdown)$/i, "text"], [/\.html?$/i, "web"],
-  [/\.(py|js|mjs|ts|tsx|jsx|sh|css|json|ya?ml|sql)$/i, "code"], [/\.(png|jpe?g|gif|webp|svg|bmp|heic)$/i, "img"],
+  [/\.pdf$/i, "pdf"], [/\.(md|txt|markdown|srt|ass)$/i, "text"], [/\.html?$/i, "web"],
+  [/\.(py|js|mjs|ts|tsx|jsx|rs|go|sh|css|json|ya?ml|sql)$/i, "code"],
+  [/\.(png|jpe?g|gif|webp|svg|bmp|heic)$/i, "img"],
+  [/\.(mp4|mov|mkv|webm|m4v|mp3|m4a|wav|flac|aac)$/i, "ppt"],
 ];
 /** 文件图标的颜色按扩展名：Word 蓝、Excel 绿、PPT 橙红、PDF 红…… */
 export function fileTone(name: string, kind?: string): string {
@@ -78,4 +80,23 @@ export function isNote(name: string, workers: { name: string }[]): boolean {
   if (i < 0) return false;
   const tail = stem.slice(i + 1);
   return workers.some((w) => w.name.replace(/ /g, "") === tail);
+}
+
+/** 跳到某个目录的工作台（目标页就是它挂的目录的工作台）。 */
+export const openDirPage = (path: string) => window.dispatchEvent(new CustomEvent("yip:open-dir", { detail: path }));
+/** 回主对话。 */
+export const openChatPage = () => window.dispatchEvent(new CustomEvent("yip:open-chat"));
+/** 指标数字：整数不带小数，% 紧跟，其他单位空一格。 */
+export const fmtNum = (v: number | null | undefined, unit = "") => {
+  if (v == null) return "—";
+  const s = Math.abs(v - Math.round(v)) < 0.05 || Math.abs(v) >= 100 ? String(Math.round(v)) : v.toFixed(1);
+  return !unit ? s : unit === "%" ? `${s}%` : `${s} ${unit}`;
+};
+
+/** 正在发的那句话后台已经收下、出现在对话里了：占位的灰气泡不用再显示 */
+export function echoed(msgs: { role: string; content: string }[], pending: string): boolean {
+  for (let i = msgs.length - 1; i >= 0 && i >= msgs.length - 6; i--) {
+    if (msgs[i].role === "user") return msgs[i].content === pending;
+  }
+  return false;
 }

@@ -20,10 +20,13 @@ export interface Task {
   result: string | null;
   depends_on: string | null;
   goal_id?: string | null;
+  kind?: string; // resident 是驻场对话
+  resident?: number;
   verdict?: { pass: boolean; problems: string[]; reworks?: number; score?: number | null } | null;
   created_at: number;
   accept?: string[];
   updated_at: number;
+  recent_events?: TaskEvent[];
 }
 
 export interface TeamMsg {
@@ -66,13 +69,50 @@ export interface PlanItem {
   reason: string;
 }
 
+export interface CodeChange {
+  path: string;
+  add: number | null;
+  del: number | null;
+  status: string; // A 新建 / M 修改 / D 删除
+}
+
+/** 代码工程交付的「改动」：这件事改了哪些文件、跑过的测试、还差什么、不算产物的日志和编译产物 */
+export interface CodeChanges {
+  files: CodeChange[];
+  total: number;
+  checks: { cmd: string; ok: boolean }[];
+  gaps: string[];
+  junk?: string[];
+}
+
+export interface GoalProposal {
+  title?: string; kind?: string; end?: string; deadline?: string;
+  stages?: { title: string; until: string; checks: string[] }[];
+  metrics?: { name: string; unit?: string; source?: string; mode?: string; target?: number | null }[];
+  rule?: Record<string, unknown>; first_step?: string; assumed?: string[];
+}
+
 export interface Message {
   id: number;
   task_id: string | null;
   role: "user" | "assistant" | "decision";
   content: string;
   meta: {
-    kind?: "plan" | "artifact" | "file" | "chat" | "memory" | "automation" | "clear";
+    kind?: "plan" | "artifact" | "file" | "chat" | "memory" | "automation" | "clear" | "changes" | "relay" | "turn" | "handoff"
+      | "goal_ask" | "goal_draft" | "goal_card" | "goal_review" | "goal_review_card" | "goal_ping";
+    goal_id?: string; // 长期目标的几种卡片
+    options?: string[];
+    review?: boolean;
+    proposal?: GoalProposal;
+    dir?: string;
+    checkin?: number;
+    ticks?: { stage: number; check: number; text: string }[];
+    adjust?: { stage: number; until: string; text: string }[];
+    focus?: string;
+    worker_id?: string; // kind=turn：驻场队员自己回的话
+    who?: string;
+    queued?: boolean; // 驻场队员在干活时说的话：这一轮做完带上
+    changes?: CodeChanges;
     automation_id?: number;
     items?: PlanItem[];
     decision_id?: number;
@@ -92,7 +132,7 @@ export interface Approval {
   worker_id: string | null;
   tool: string;
   summary: string;
-  risk: "read" | "write" | "exec" | "external";
+  risk: "read" | "write" | "exec" | "external" | "guard";
   status: string;
   created_at: number;
   args?: Record<string, unknown>;
@@ -105,17 +145,112 @@ export interface Artifact {
   worker_id: string | null;
   path: string;
   name: string;
-  kind: "doc" | "sheet" | "slides" | "other";
+  kind: "doc" | "sheet" | "slides" | "media" | "code" | "other";
   size: number;
   preview: string;
   created_at: number;
+}
+
+export interface ProjectSuggestion {
+  title: string;
+  prompt: string;
+}
+
+export interface ProjectSummary {
+  path: string;
+  name: string;
+  kind: string;
+  label: string;
+  squad: string[];
+  last_opened_at: number;
+  live?: boolean; // 有队员在干活
+  has_goal?: boolean; // 挂着目标
+  last?: { title: string; who: string; worker_id: string; status: string; note: string; at: number } | null;
+}
+
+export interface ProfileCatalogItem {
+  kind: string;
+  label: string;
+  desc: string;
+  placeholder: string;
+  recommended_squad: string[];
+}
+
+export interface SolutionAssets {
+  proto_rel: string;
+  shots: { rel: string; name: string; media: "image" | "video" }[];
+}
+
+export interface ProjectInfo extends ProjectSummary {
+  summary: string;
+  kind_mode?: "auto" | "manual";
+  auto_kind?: string;
+  configured?: boolean;
+  rule_note?: string;
+  trace_mode?: "detailed" | "compact";
+  resident_worker?: string; // 输入框选择器：驻场队员 id，yip 是 Yip 派活
+  goal?: { id: string; status: string; title: string } | null; // 这个项目挂着的目标
+  goal_owned?: boolean; // Yip 为目标新建的文件夹：只从「目标」进，不算项目
+  context_inited?: boolean;
+  evolved_count?: number;
+  primary_file?: string;
+  solution?: SolutionAssets;
+  recommended_squad: string[];
+  suggestions: ProjectSuggestion[];
+  context_rel: string;
+}
+
+export interface TreeNode {
+  name: string;
+  rel: string;
+  dir: boolean;
+  kind?: "code" | "media" | "image" | "slides" | "sheet" | "doc" | "other";
+  size?: number;
+  mtime?: number;
+  editable?: boolean;
+  active_worker?: string;
+  children?: TreeNode[];
+}
+
+export interface HostSkill {
+  id: string;
+  name: string;
+  description: string;
+  dir: string;
+  has_script: boolean;
+  installed: boolean;
+}
+
+export interface GoalCheck { text: string; done: boolean }
+export interface GoalStage { title: string; until: string; checks: GoalCheck[]; targets?: Record<string, number>; done?: boolean }
+export interface GoalMetric {
+  name: string; unit: string; source: "you" | "yip"; mode: "cumulative" | "quota";
+  start: number | null; target: number | null;
+  last: number | null; plan: number | null; behind: boolean; last_text: string; plan_text: string; series: number[];
+}
+export interface GoalCheckin {
+  id: number; kind: "review" | "adjust"; stage: number | null; vals: Record<string, number>; missed: number;
+  note: string; level: string; created_at: number;
 }
 
 export interface Goal {
   id: string;
   title: string;
   target: string;
-  status: "active" | "paused" | "done";
+  status: "draft" | "active" | "paused" | "done";
+  kind: "achieve" | "maintain";
+  project_path: string;
+  owned: boolean; // 目录是 Yip 为它新建的：删目标时目录一起移到废纸篓
+  deadline: string;
+  path: GoalStage[];
+  metrics: GoalMetric[];
+  metric_view: GoalMetric[];
+  rules: string[];
+  stage: { index: number | null; title?: string; left?: number | null; segs?: number[] };
+  blocks: string[];
+  last_note: string;
+  missing: string;
+  draft: { scope?: string; live?: boolean };
   rule: Record<string, unknown> | null;
   when: string;
   progress_note: string;
@@ -123,6 +258,7 @@ export interface Goal {
   started_at: number;
   last_review_at: number | null;
   next_review_at: number | null;
+  review_open: number | null;
   last_job: string | null;
   job_count: number;
   jobs: { id: string; title: string; status: string; updated_at: number; note: string }[];
@@ -145,12 +281,17 @@ export interface AppState {
   messages: Message[];
   decisions: Decision[];
   approvals: Approval[];
+  /** 主对话：其他项目、目标里等你确认的，只给计数和去处 */
+  elsewhere?: { path: string; title: string; count: number; goal: boolean }[];
   artifacts: Artifact[];
   workspace: string;
+  default_workspace?: string;
+  recent_workspaces?: string[];
   connectors: number;
   name?: string;
   avatar?: string;
   goals?: Goal[];
+  projects?: ProjectSummary[];
 }
 
 export interface Skill {
@@ -212,6 +353,8 @@ export interface Preset {
   key_url: string;
   needs_key: boolean;
   note: string;
+  managed: boolean;
+  egg: boolean;
 }
 
 export interface YipSettings {
@@ -221,11 +364,23 @@ export interface YipSettings {
   low_confidence: number;
   max_parallel: number;
   max_rounds: number;
+  max_task_tokens?: number;
   workspace: string;
   search: { provider: "keenable" | "ddgs" | "tavily" | "bocha"; api_key: string; deep_provider?: "" | "tavily" | "bocha"; deep_key?: string };
   note: string;
   engine?: "classic" | "deep";
+  icons?: "simple" | "plush";
   soul?: Soul;
+}
+
+export interface FeishuConfig {
+  enabled?: boolean;
+  app_id?: string;
+  app_secret?: string;
+  receive_id_type?: "open_id" | "chat_id";
+  receive_id?: string;
+  connected?: boolean;
+  error?: string;
 }
 
 export interface Soul {
@@ -244,6 +399,7 @@ export interface Settings {
   fast_model: string;
   vision_model?: string;
   mail?: MailConfig;
+  feishu?: FeishuConfig;
   presets: Preset[];
   yip: YipSettings;
   configured: boolean;
@@ -298,7 +454,7 @@ export interface Connector {
 
 export interface MemoryItem {
   id: number;
-  kind: "persona" | "preference" | "fact" | "conclusion" | "lesson" | "state";
+  kind: "persona" | "preference" | "fact" | "workflow" | "conclusion" | "lesson" | "state";
   content: string;
   source: string;
   task_id: string;
@@ -322,7 +478,7 @@ export interface TaskEvent {
   id: number;
   task_id: string;
   type: string;
-  payload: { text?: string } | null;
+  payload: { text?: string; tool?: string; label?: string; output?: string; artifact_id?: number; problems?: string[]; acp_kind?: string } | null;
   created_at: number;
 }
 

@@ -21,24 +21,32 @@
 | 技能 | `skill`（`tools/skills.py`） | 标准 Agent Skills 格式（SKILL.md + 参考资料 / 脚本）；技能库 = 内置 `skills/` + 主人装的 `data/skills/`，能从文件夹、zip、GitHub 装，对话里也能装；队员从库里勾，内置队员默认见 `workers/_skills.json`；`demo/` 只是没配模型时的演示数据，不算技能 |
 | 连接器 | `mcp` | MCP 服务，配置在 `data/mcp.json`（标准 mcpServers 格式） |
 | 等你确认 | `approvals` + `pending_confirm` 的判断 | 输入框上方一次问一件，编号选项（按 1 到 3 选）：工具放行请求和超过门槛的推翻 |
-| 模式 | 设置 `approval`（`tools/risk.py`） | 输入框右下角：自动 `auto`（默认，工作文件夹里不问）/ 手动 `ask_writes` / 计划 `plan`（拆完等你说开工）/ 全部放行 `allow_all`；发邮件任何模式都问 |
+| 模式 | 设置 `approval`（`tools/risk.py`） | 输入框右下角：自动 `auto`（默认，工作文件夹里不问）/ 手动 `ask_writes` / 计划 `plan`（拆完等你说开工）/ 全部放行 `allow_all`（Token 到上限也不停，只记一笔；打转照常停）；发邮件任何模式都问 |
 | 斜杠命令 | `main._slash` | `/新事` `/自动化` `/记住` `/停下` `/计划` `/清屏` |
 | 清屏 / 聊天记录 | `server/chatlog.py`、`History.tsx` | 清屏只清界面不删记录：这一段压成前情，Yip 照样记得，细节用 search_history 自己翻；聊天记录照微信，按关键词、文件、图片、链接、日期找 |
 | 日常模型 / 难活模型 | 设置 `fast_model` / `model`（`worker.need_pro`） | 队员、聊天、拆活先用日常模型；拆活标了「难」、验收没过返工、连着出错卡住时换难活模型；验收评审用难活模型，图片先给它看，看不了换能看图的 |
+| 本机应用托管的服务 | `server/apps.py`、预置 `switchboard`（`server/switchboard.py`） | 地址和密钥由本机另一个应用管：每次现读、设置里不存，没开时后台拉起；Switchboard 是本机 `127.0.0.1:18081` 的 OpenAI 兼容门面，自动读门面密钥，`router-high` / `router-low` 让它分档；预置标了 `egg` 的平时不露面，连点 Switchboard 卡片 10 下才出来；`server/private/` 是本机私有扩展，不进 git，启动时有就加载 |
 | 平时搜索 | 设置 `search.provider`（`tools/web.py`） | 默认 Keenable（免 key，每个 IP 每小时 1000 次），搜不动换 DuckDuckGo；读网页取不到也换 Keenable 抓取 |
 | 深度搜索 | Tavily 连接器（预置 `tavily`） | 要挖得深时用；平时的搜失败了也自动换它；连接器在「连接器」页或对话里都能接 |
 | 浏览器 | `tools/browser.py` | 队员用的 Yip 专用浏览器（本机 Chrome + 自己的登录资料 data/browser/），右栏「浏览器」看画面；要登录弹窗请主人登 |
 | 操作电脑 | `tools/computer.py` | 用「辅助功能」看应用界面、按编号点和打字；任何模式都问，可以选「这件事里的电脑操作都允许」；命令行里的 osascript 在自动模式下也要问 |
+| 外部队员的安全规矩 | `external.runtime_env`、`worker_acp.ask_owner` | 环境变量走白名单，别家密钥不给，本机登录模式连本家密钥也不给；越界的命令和改动逐条进「等你确认」；只替主人选「允许这一次」，不选会写进外部 Agent 配置的「总是允许」；Antigravity 不带 `--agent`（自定义 agent 按 4 倍扣配额） |
 | 打码 | `server/setup.py` | 主人在对话里贴的 key 一进来就换成「【密钥 tvly-…a3F9】」，库、模型、记忆里只有占位符；Yip 用聊天里的工具自己写进设置 |
 | 干活的方式 | 设置 `engine`（`worker_deep.py`） | 标准 `classic` / Deep Agents（试验）`deep` |
 | 本次都允许 | `allow_task` / `tasks.grants` | 这件事里同一个工具不再问 |
 | 产物 | `artifacts` | 队员写进工作文件夹的文件和汇总文档 |
+| 改动 | `server/codechange.py`、消息 `kind=changes`、右栏「改动」页签 | 代码工程不交附件，交这件事改了哪些文件（开工前给 git 工作区拍树快照，收尾比对）、跑过的测试、还差什么；日志、补丁、编译产物、缓存不列；队员的临时文件放 `.yip/tmp/`（自带忽略，收尾清掉） |
+| 驻场 | `server/resident.py`、主任务 `kind=resident`、输入框选择器 | 项目工作台里选一个队员一直干：话直接交给他、接着上一轮，不经过 Yip 分流拆活和插话判断；干活时说的话排队「下一轮带上」；换人带交接单；`/新事`、清屏结束；代码工程默认开发工程师，其他类型默认「Yip 派活」 |
+| 外部队员只套外壳 | `worker.verify_node`、`graph.whole_to_external`、`worker_acp._POOL` | Codex、Antigravity 这类自己会拆步骤和自查：Yip 不写验收、不评审返工，接力里有它就整件交给它；驻场时 ACP 会话常开，Codex 走 `codex app-server`（`worker_codex.py`，线程 id 记在 ext_session，进程没了 thread/resume），Claude Code 走 Agent SDK（`worker_claude.py`，resume 接着上一轮）；主人填过 `codex exec` / `claude -p` 老命令照老路走 |
+| 派活分档 | `graph.PLAN_PROMPT`、`graph.wants_light` | 写代码默认「直接做」一个人做完自己跑测试；动接口或配置「做完看一眼」加审查；新功能新模块才走全流程；主人说「别这么重」「直接改」就并成一个人 |
 | 小队 | `workers/_teams.json` / 偏好里的 `team` | 队员分组，不写进 yip.json |
 | 试一下 | 主任务 `kind=trial` | 只派给一个队员的试用活，不进对话、记录和记忆 |
 | 自动化 | `automations`（`server/automation.py`） | 到点把一句话交给 Yip，主任务 `kind=auto` |
+| 目标 | `goals`（`server/goals.py`）、`goal_checkins`、侧栏「目标」页（`Goals.tsx`） | 一个项目 + 路径 + 复盘节奏；一个项目同一时间只挂一个没完成的目标。主对话或项目里说一句就地定（最多三问含「放在哪个项目」，出草案，点「就按这个」才建）；达成型（阶段 + 检查点）/ 维持型（节奏 + 规矩）；指标分你报 / Yip 查、累积（按日子插值「这时计划」）/ 定额；到点在项目对话里复盘，你报的只问一次，没回记「这次没报数」。目标页 = 那个项目的工作台，左栏换成路径，右栏多「记录」。定时任务收在目标看板底部 |
 | 附件 | `uploads`（`server/uploads.py`） | 对话里加的图片和文件，存在工作文件夹/附件/ |
 | 记忆 | `memories`（`server/memory.py`） | Yip 跨对话记得的事：偏好、关于你、经验、结论、进展；「记住…」直接记 |
 | 性格 / 人设卡 | `server/soul.py`、设置 `yip.soul` | Yip 的灵魂：内置说话和干活规矩（话跟着主人走、不用破折号省略号、干正事人在场、知道几点、纠正一次记成规矩）+ 每个主人自己的人设卡（名字、称呼、性格 干练 / 温和 / 嘴欠心软、关系、表情、自我介绍、白天主动找你）；对话里说一句就能改；只管 Yip 说的话，队员文档照常正式 |
+| 项目 | `project`（`server/project.py`、侧栏「项目」、`Studio.tsx`） | 一个文件夹 + 它的对话、上下文、驻场队员；界面上只说「项目」，不说「目录」；「打开文件夹…」「在访达中显示」说的是文件夹本身。新建项目（⌘N，`project.create_project`）只要写「要做什么」，名字和类型替你猜，默认建在 工作文件夹/项目/，可从 Git 克隆，新代码工程先 git init；打开没配过的文件夹直接按自动识别配好，顶上横幅能改。右栏只留两个主页签（记录 / 改动 / 原型 之一 + 文件），终端和上下文是右边的图标。项目和目标同一套交互（v15）：侧栏进去先到列表页（顶上「继续」卡），卡片 `Tiles.tsx` 共用，工作台左上角「← 全部项目 / 全部目标」，新建弹窗共用 `QuickSheet`；Yip 为目标建的文件夹不进项目列表 |
 | 工作文件夹 | `settings.workspace()` | 队员只在这里读写，默认 `~/Documents/Yip` |
 | 能力卡片 | `WorkerCard` | 会什么（capabilities）、要什么（需要的输入）、交付标准 |
 | 派给 / 改派 | `assign` / `reassign` | 子任务交给哪个队员；改派按推翻的代价规则处理 |
@@ -60,6 +68,7 @@
 - 判断没返回前不执行动作；队列按 seq 排，不按时间
 - 推翻前后 task_id 不变、run_id 变，落 `discarded` 事件
 - 模型服务和 Yip 设置存 `data/settings.json`（预置表在 `server/providers.py`），不硬编码，不进 git
+- 不读、不存、不转发别家的登录令牌
 - 一句话先过 `router/front.py`：有模型时 Yip 用工具决定（回答 / 派活 / 建自动化 / 插话），没模型走规则；插话再过 `router/classify.py`
 - 改了拆活、队员提示词、验收这些影响交付质量的地方，跑一遍 `.venv/bin/python scripts/run_evals.py`，把通过率写进说明
 - 队员配了模型走工具调用循环（`server/worker.py` 的 agent 模式），没配走演示脚本；要问人的调用在 gate 节点 `interrupt()`，由 `runner.resume()` 接着跑

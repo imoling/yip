@@ -39,6 +39,8 @@ def _target(fast: bool, override: dict | None) -> dict:
     s = settings.resolve(fast)
     if override:
         s.update({k: v for k, v in override.items() if v})
+        if settings.managed(override.get("provider", "")):
+            s["api_key"] = override.get("api_key", "")
     if not (s["base_url"] and s["model"]):
         raise LLMError("未配置模型")
     url = s["base_url"].rstrip("/")
@@ -49,9 +51,24 @@ def _target(fast: bool, override: dict | None) -> dict:
     return s
 
 
+async def _ready(s: dict) -> None:
+    """本机应用管的服务先确认它开着（没开在后台拉起来），再用现读的地址和密钥。"""
+    mod = settings.managed(s.get("provider") or "")
+    if not mod:
+        return
+    try:
+        base, key = await mod.ensure()
+    except Exception as e:  # 各模块的报错已经是人话
+        _mark(False, str(e))
+        raise LLMError(str(e)) from e
+    url = base.rstrip("/") + "/chat/completions"
+    s.update(base_url=base, api_key=key, url=url, headers={"Authorization": f"Bearer {key}"})
+
+
 async def _post(s: dict, body: dict, timeout: float, retry_without: str | None = None) -> dict:
     """timeout 是整次调用的上限。httpx 的超时只管两次收到数据的间隔，DeepSeek 排队时会一直发空行保活，
     光靠它能挂好几分钟，所以外面再套一层总时长。"""
+    await _ready(s)
     try:
         return await asyncio.wait_for(_post_once(s, body, timeout, retry_without), timeout + 5)
     except asyncio.TimeoutError as e:
@@ -158,6 +175,12 @@ async def chat_tools(messages: list[dict], tools: list[dict], *, timeout: float 
                               "function": {"name": c["function"]["name"],
                                            "arguments": c["function"].get("arguments") or "{}"}}
                              for i, c in enumerate(calls)]
+    usage = data.get("usage") or {}
+    total = int(usage.get("total_tokens") or 0)
+    if total <= 0:
+        from . import guard
+        total = guard.estimate_tokens(messages, out)
+    out["_usage"] = total
     if not calls and tools and DSML_MARK.search(out["content"]):
         text_calls, rest = parse_dsml(out["content"])
         if text_calls:
@@ -168,9 +191,141 @@ async def chat_tools(messages: list[dict], tools: list[dict], *, timeout: float 
     return out
 
 
+async def chat_tools_stream(
+    messages: list[dict],
+    tools: list[dict],
+    *,
+    on_delta=None,
+    timeout: float = 60.0,
+    temperature: float = 0.5,
+    fast: bool = True,
+) -> dict:
+    """流式带工具调用：边收文本边回调 on_delta(chunk)，有 tool_calls 时自动拼装完整返回；上游不支持流式时自动回退 chat_tools。"""
+    s = _target(fast, None)
+    body: dict = {"model": s["model"], "messages": messages, "temperature": temperature, "stream": True}
+    if tools:
+        body["tools"] = tools
+
+    content_parts: list[str] = []
+    calls_map: dict[int, dict] = {}
+    got_sse = False
+
+    async def _stream_once() -> None:
+        nonlocal got_sse
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
+            async with c.stream("POST", s["url"], json=body, headers=s["headers"]) as r:
+                if r.status_code >= 400:
+                    txt = (await r.aread()).decode("utf-8", "replace")[:200]
+                    raise LLMError(f"HTTP {r.status_code}: {txt}")
+                ctype = (r.headers.get("content-type") or "").lower()
+                if "event-stream" not in ctype and "text/plain" not in ctype:
+                    raw = json.loads((await r.aread()).decode("utf-8", "replace"))
+                    msg = raw["choices"][0]["message"]
+                    txt = msg.get("content") or ""
+                    if txt:
+                        content_parts.append(txt)
+                        if on_delta:
+                            on_delta(txt)
+                    for i, tc in enumerate(msg.get("tool_calls") or []):
+                        calls_map[i] = {
+                            "id": tc.get("id") or f"call_{i}",
+                            "type": "function",
+                            "function": {"name": tc["function"]["name"], "arguments": tc["function"].get("arguments") or "{}"},
+                        }
+                    got_sse = True
+                    return
+                async for line in r.aiter_lines():
+                    line = line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                    except json.JSONDecodeError:
+                        continue
+                    got_sse = True
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        content_parts.append(piece)
+                        if on_delta:
+                            on_delta(piece)
+                    for tc in delta.get("tool_calls") or []:
+                        idx = int(tc.get("index", 0))
+                        entry = calls_map.setdefault(
+                            idx,
+                            {"id": tc.get("id") or f"call_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if tc.get("id"):
+                            entry["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += fn["arguments"]
+
+    await _ready(s)
+    try:
+        await asyncio.wait_for(_stream_once(), timeout + 5)
+        _mark(True)
+    except Exception:  # noqa: BLE001 — 流式失败则无感回退标准非流式
+        if not got_sse:
+            return await chat_tools(messages, tools, timeout=timeout, temperature=temperature, fast=fast)
+        raise
+
+    out: dict = {"role": "assistant", "content": "".join(content_parts)}
+    if calls_map:
+        out["tool_calls"] = [calls_map[i] for i in sorted(calls_map)]
+    elif tools and DSML_MARK.search(out["content"]):
+        text_calls, rest = parse_dsml(out["content"])
+        if text_calls:
+            out["content"] = rest
+            out["tool_calls"] = text_calls
+    return out
+
+
+async def list_models(target: dict, timeout: float = 10.0) -> list[str]:
+    """服务的 /models 里有哪些模型名（OpenAI 兼容）。target 是 settings.override 给的地址、密钥、服务名。"""
+    s = {"provider": target.get("provider", ""), "base_url": target.get("base_url", ""),
+         "api_key": target.get("api_key", "")}
+    # 只是打开设置页看一眼，不去拉起本机应用
+    mod = settings.managed(s["provider"])
+    if mod and not s["api_key"]:
+        raise LLMError(f"{mod.NAME} 没打开：打开后就能列出模型")
+    if not s["base_url"]:
+        raise LLMError("未配置模型")
+    url = s["base_url"].rstrip("/")
+    url = url[: -len("/chat/completions")] if url.endswith("/chat/completions") else url
+    headers = {"Authorization": f"Bearer {s['api_key']}"} if s["api_key"] else {}
+    try:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
+            r = await c.get(url + "/models", headers=headers)
+    except Exception as e:  # noqa: BLE001
+        raise LLMError(f"{type(e).__name__}: {e}") from e
+    if r.status_code >= 400:
+        raise LLMError(f"HTTP {r.status_code}: {r.text[:200]}")
+    try:
+        data = r.json()
+    except ValueError as e:
+        raise LLMError("回包格式不对") from e
+    items = data.get("data") if isinstance(data, dict) else data
+    if isinstance(data, dict) and items is None:
+        items = data.get("models")  # Ollama 原生格式
+    ids = [str(m.get("id") or m.get("name") or "") if isinstance(m, dict) else str(m) for m in items or []]
+    return list(dict.fromkeys(i for i in ids if i))
+
+
 def human_reason(err: str) -> str:
     """把底层报错翻成一句人话；原文放详情里。"""
     e = err or ""
+    from . import apps
+    if e.startswith(tuple(apps.PLAIN_ERRORS)):
+        return e  # 本机应用模块给的已经是人话
     if "未配置" in e:
         return "还没填服务地址或模型"
     if "ConnectError" in e or "ConnectTimeout" in e or "NameResolution" in e:

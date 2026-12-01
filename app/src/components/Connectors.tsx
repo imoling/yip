@@ -19,6 +19,10 @@ export function Connectors({ onChanged }: { onChanged: () => void }) {
     api<McpPreset[]>("/api/mcp/presets").then(setPresets);
   };
   useEffect(() => { load(); }, []);
+  // 一个网格：自己加的在前，接上的常用连接器其次，没接的最后；接没接上看卡片上的状态
+  const ids = new Set(presets.map((p) => p.id));
+  const byPreset = new Map(list.filter((c) => ids.has(String(c.config.preset || ""))).map((c) => [String(c.config.preset), c]));
+  const mine = list.filter((c) => !ids.has(String(c.config.preset || "")));
 
   async function patch(c: Connector, p: Record<string, unknown>) {
     await api(`/api/mcp/${encodeURIComponent(c.name)}`, { method: "PUT", body: { config: { ...c.config, ...p } } });
@@ -40,46 +44,49 @@ export function Connectors({ onChanged }: { onChanged: () => void }) {
         <button className="btn p" onClick={() => setEdit("new")}>添加连接器</button>
       </div>
       <div className="pb">
-        <div className="sec-t">已接上</div>
-        {list.length === 0 ? (
-          <div className="list"><div className="li"><span className="ico"><Icon name="plug" /></span>
-            <div className="tx"><b>还没接连接器</b><div className="d">接上 MCP 服务，队员就能用它的工具，比如地图、数据库、飞书文档</div></div>
-            <button className="btn sm p" onClick={() => setEdit("new")}>添加</button></div></div>
-        ) : (
-          <div className="list">
-            {list.map((c) => (
-              <div className="li" key={c.name}>
-                <ConnectorLogo id={String(c.config.preset || "")} size={22} />
-                <div className="tx" onClick={() => setView(c)} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && setView(c)}>
-                  <b>{c.name}</b>
-                  <div className="d">
-                    {c.transport === "http" ? String(c.config.url || "") : [c.config.command, ...((c.config.args as string[]) || [])].join(" ")}
+        <div className="cards ccards">
+          {[...mine, ...presets.filter((p) => byPreset.has(p.id)), ...presets.filter((p) => !byPreset.has(p.id))].map((x) => {
+            const isPreset = "desc" in x;
+            const c = isPreset ? byPreset.get(x.id) : x;
+            const pr = isPreset ? x : null;
+            const name = pr ? pr.name : c!.name;
+            const sub = c ? (c.enabled ? (tests[c.name]?.text || "已接上") : "已停用")
+              : pr!.ready ? "没接" : `要先装 ${pr!.needs === "uvx" ? "uv" : "Node.js"}`;
+            const desc = pr ? pr.desc
+              : c!.transport === "http" ? String(c!.config.url || "") : [c!.config.command, ...((c!.config.args as string[]) || [])].join(" ");
+            const open = () => (c ? setView(c) : setPreset(pr));
+            return (
+              <div key={pr ? pr.id : c!.name} className={`card click ccard ${c && !c.enabled ? "off" : ""}`} role="button" tabIndex={0}
+                onClick={open} onKeyDown={(e) => e.key === "Enter" && open()}>
+                <div className="h">
+                  <ConnectorLogo id={pr ? pr.id : String(c!.config.preset || "")} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <b>{name}</b>
+                    <div className={`note ${c && tests[c.name] ? (tests[c.name].ok ? "ok" : "bad") : ""}`}>{sub}</div>
                   </div>
-                  {tests[c.name] && <div className={`note ${tests[c.name].ok ? "ok" : "bad"}`}>{tests[c.name].text}</div>}
+                  {c && <button className={`tgl ${c.enabled ? "on" : ""}`} onClick={(e) => { e.stopPropagation(); patch(c, { enabled: !c.enabled }); }}
+                    aria-label={c.enabled ? "停用" : "启用"} title={c.enabled ? "停用" : "启用"} />}
                 </div>
-                <label className="note" style={{ display: "flex", alignItems: "center", gap: 6 }} title="调它的工具前先问你">
-                  先问我
-                  <button className={`tgl ${c.requires_approval ? "on" : ""}`} onClick={() => patch(c, { requires_approval: !c.requires_approval })} aria-label="先问我" />
-                </label>
-                <button className={`tgl ${c.enabled ? "on" : ""}`} onClick={() => patch(c, { enabled: !c.enabled })} aria-label="启用" title={c.enabled ? "停用" : "启用"} />
-                <button className="btn sm" onClick={() => test(c)}>测试</button>
-                <button className="btn sm" onClick={() => setEdit(c)}>编辑</button>
-                <button className="icon-btn" aria-label="删除" onClick={async () => { await api(`/api/mcp/${encodeURIComponent(c.name)}`, { method: "DELETE" }); load(); onChanged(); }}><Icon name="trash" size={16} /></button>
+                <p title={desc}>{desc}</p>
+                <div className="acts" onClick={(e) => e.stopPropagation()}>
+                  {c ? (
+                    <>
+                      <button className="btn sm" onClick={() => test(c)}>测试</button>
+                      <button className="btn sm" onClick={() => setEdit(c)}>编辑</button>
+                      <label className="note ask-tgl" title="调它的工具前先问你">
+                        先问我
+                        <button className={`tgl ${c.requires_approval ? "on" : ""}`} onClick={() => patch(c, { requires_approval: !c.requires_approval })} aria-label="先问我" />
+                      </label>
+                      <span className="sp" />
+                      <button className="icon-btn" aria-label="断开" title="断开" onClick={async () => { await api(`/api/mcp/${encodeURIComponent(c.name)}`, { method: "DELETE" }); load(); onChanged(); }}><Icon name="trash" size={16} /></button>
+                    </>
+                  ) : (
+                    <button className="btn sm" onClick={() => setPreset(pr)}>接上</button>
+                  )}
+                </div>
               </div>
-            ))}
-          </div>
-        )}
-        <div className="sec-t">常用连接器<span style={{ fontWeight: 400, marginLeft: 8 }}>点一下，填一两个空就能接上</span></div>
-        <div className="pgrid">
-          {presets.map((p) => (
-            <button key={p.id} className="preset" onClick={() => setPreset(p)}>
-              <ConnectorLogo id={p.id} />
-              <div>
-                <b>{p.name}{p.added && <span className="tg">已接</span>}{!p.ready && <span className="tg x">要先装 {p.needs === "uvx" ? "uv" : "Node"}</span>}</b>
-                <small>{p.desc}</small>
-              </div>
-            </button>
-          ))}
+            );
+          })}
         </div>
       </div>
       {preset && <PresetSheet p={preset} onClose={() => setPreset(null)} onSaved={(close) => { if (close !== false) setPreset(null); load(); onChanged(); }} />}

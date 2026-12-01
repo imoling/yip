@@ -3,14 +3,15 @@
 // 装：本机文件夹、zip、GitHub 链接；建：一句话起草 / 手动填；内置的复制一份才能改。
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import type { GlobalSkill, Worker } from "../types";
+import type { GlobalSkill, HostSkill, Worker } from "../types";
 import { avatarOf } from "./Avatar";
+import { Art, skillArt } from "./Art";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
 import { Sheet } from "./Sheet";
 
 type Init = { id?: string; name: string; description: string; body: string };
-type Modal = { k: "new"; init?: Init } | { k: "draft" } | { k: "install" } | { k: "view"; s: GlobalSkill } | null;
+type Modal = { k: "new"; init?: Init } | { k: "draft" } | { k: "install" } | { k: "host" } | { k: "view"; s: GlobalSkill } | null;
 const FROM: Record<string, string> = { builtin: "内置", global: "我装的" };
 
 export function Skills({ workers, configured }: { workers: Worker[]; configured: boolean }) {
@@ -29,7 +30,7 @@ export function Skills({ workers, configured }: { workers: Worker[]; configured:
       <div className="card click skcard" key={`${s.source}-${s.id}`} onClick={() => setModal({ k: "view", s })} role="button" tabIndex={0}
         onKeyDown={(e) => e.key === "Enter" && setModal({ k: "view", s })}>
         <div className="h">
-          <span className="logo-tile"><Icon name={s.has_script ? "terminal" : "skill"} size={22} /></span>
+          <Art name={skillArt(s.name, s.description)} size={36} />
           <div style={{ flex: 1, minWidth: 0 }}>
             <b>{s.name}</b>
             {(!FROM[s.source] || s.has_script) && <div className="note">{[FROM[s.source] ? "" : `${s.owner} 包里带的`, s.has_script ? "带脚本" : ""].filter(Boolean).join(" · ")}</div>}
@@ -52,13 +53,14 @@ export function Skills({ workers, configured }: { workers: Worker[]; configured:
         <span className="sp" data-tauri-drag-region />
         <button className="btn p" disabled={!configured} title={configured ? "" : "先在设置里配模型"} onClick={() => setModal({ k: "draft" })}>一句话新建</button>
         <button className="btn" onClick={() => setModal({ k: "new" })}>手动新建</button>
+        <button className="btn" onClick={() => setModal({ k: "host" })}>从本机引入</button>
         <button className="btn" onClick={() => setModal({ k: "install" })}>装技能</button>
       </div>
       <div className="pb">
         <div className="sec-t">我装的</div>
         {mine.length === 0 ? (
           <div className="empty-sk">
-            <span className="logo-tile"><Icon name="skill" size={22} /></span>
+            <Art name="skill" size={40} />
             <b>还没装自己的技能</b>
             <ul>
               <li><Icon name="folder" size={14} />Claude Code、Hermes 的技能文件夹直接装</li>
@@ -76,6 +78,7 @@ export function Skills({ workers, configured }: { workers: Worker[]; configured:
         {own.length > 0 && <><div className="sec-t">队员包里带的</div><div className="cards">{own.map(card)}</div></>}
       </div>
       {modal?.k === "install" && <Install onClose={() => setModal(null)} onDone={(names) => { setModal(null); setNote({ cls: "ok", text: `已装好：${names.join("、")}` }); load(); }} />}
+      {modal?.k === "host" && <HostImport onClose={() => setModal(null)} onLinked={(name) => { setNote({ cls: "ok", text: `已引入：${name}` }); load(); }} />}
       {modal?.k === "draft" && <Draft onClose={() => setModal(null)} onDone={(init) => setModal({ k: "new", init })} />}
       {modal?.k === "new" && <NewSkill init={modal.init} onClose={() => setModal(null)} onSaved={(s) => { setModal(null); setNote({ cls: "ok", text: `已加入技能库：${s.name}` }); load(); }} />}
       {modal?.k === "view" && <ViewSkill s={modal.s} onClose={() => setModal(null)} onChanged={load} />}
@@ -230,6 +233,61 @@ function ViewSkill({ s, onClose, onChanged }: { s: GlobalSkill; onClose: () => v
       {doc === null ? <div className="note">正在打开…</div>
         : editing ? <textarea className="input code" value={draft} onChange={(e) => setDraft(e.target.value)} />
         : <Markdown text={body} />}
+    </Sheet>
+  );
+}
+
+function HostImport({ onClose, onLinked }: { onClose: () => void; onLinked: (name: string) => void }) {
+  const [items, setItems] = useState<HostSkill[] | null>(null);
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState("");
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    api<HostSkill[]>("/api/skills/host").then(setItems).catch((e) => setErr(`扫描失败：${(e as Error).message}`));
+  }, []);
+
+  async function link(s: HostSkill) {
+    setBusy(s.id);
+    setErr("");
+    try {
+      const r = await api<{ name: string }>("/api/skills/host/link", { body: { dir: s.dir } });
+      setItems((prev) => (prev ? prev.map((x) => (x.id === s.id ? { ...x, installed: true } : x)) : prev));
+      onLinked(r.name);
+    } catch (e) {
+      setErr(`引入失败：${(e as Error).message}`);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  const list = (items || []).filter((s) => !q.trim() || `${s.name} ${s.id} ${s.description}`.toLowerCase().includes(q.trim().toLowerCase()));
+
+  return (
+    <Sheet title="从本机引入技能" wide onClose={onClose} foot={<>
+      <span className="note bad">{err}</span><span className="sp" />
+      <button className="btn" onClick={onClose}>关闭</button>
+    </>}>
+      <input className="input" value={q} onChange={(e) => setQ(e.target.value)} placeholder="按名字或用途筛选…" />
+      {items === null ? (
+        <div className="note" style={{ marginTop: 12 }}>正在扫描本机技能目录…</div>
+      ) : list.length === 0 ? (
+        <div className="note" style={{ marginTop: 12 }}>没有找到匹配的本机技能</div>
+      ) : (
+        <div className="st-host-list">
+          {list.map((s) => (
+            <div key={s.id} className="st-host-row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <b>{s.name}</b> <code className="note">{s.id}</code>
+                <div className="note">{s.description}</div>
+              </div>
+              <button className={`btn sm ${s.installed ? "" : "p"}`} disabled={s.installed || busy === s.id} onClick={() => link(s)}>
+                {s.installed ? "已引入" : busy === s.id ? "正在引入…" : "引入"}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </Sheet>
   );
 }

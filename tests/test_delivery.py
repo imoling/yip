@@ -181,3 +181,41 @@ def test_note_names(fresh_db):
     assert artifacts.is_note("整理成果-报告撰写员.md") and artifacts.is_note("A-整理成果.md")
     assert artifacts.is_note("做 PPT-PPT设计师.md"), "队员名里的空格去掉"
     assert not artifacts.is_note("智能眼镜调研-2026-11.md") and not artifacts.is_note("会议纪要.docx")
+
+
+def test_code_plan_says_test_or_review():
+    L = lambda l, w, t, a=[]: {"label": l, "worker": w, "title": t, "after": a}  # noqa: E731
+    assert graph.human_plan([L("A", "开发工程师", "修监听")], code=True) == "好，交给开发工程师，改完跑一遍测试"
+    two = [L("A", "开发工程师", "修监听"), L("B", "代码审查员", "代码审查", ["A"])]
+    assert graph.human_plan(two, code=True) == "好，交给开发工程师，改完让代码审查员看一眼"
+
+
+def test_light_words_merge_into_one():
+    assert graph.wants_light("修一下监听，别这么重", [])
+    assert graph.wants_light("修一下监听", ["直接改就行"])
+    assert not graph.wants_light("做一个新的设置页", [])
+    subs = [{"title": "需求", "goal": "a", "steps": 3, "after": [], "accept": ["x"]},
+            {"title": "开发", "goal": "b", "steps": 5, "after": [0], "hard": True, "accept": ["y", "x"]}]
+    one = graph.light_plan("修监听", subs)
+    assert one["goal"] == "修监听" and one["after"] == [] and one["hard"] and one["steps"] == 5
+    assert one["accept"] == ["x", "y"]
+
+
+def test_plan_prompt_says_how_to_cut_chinese():
+    """拆活时写的验收标准曾经要求「中文按连续汉字串切分」，队员照做后整串汉字算一个词。"""
+    assert "不能把一整串连续汉字当成一个词" in graph.PLAN_PROMPT
+
+
+def test_downloader_partials_are_not_artifacts(fresh_db, tmp_path):
+    """yt-dlp 分开下的画面 / 声音轨、没下完的 .part 不当产物；交付清单不列已经删掉的文件。"""
+    from types import SimpleNamespace
+    from server import artifacts, graph
+    ctx = SimpleNamespace(task_id="k1", main_id="m1", worker_id="video-editor")
+    for name in ("qMcc.f137.mp4", "qMcc.f140.m4a", "a.mp4.part", "a.mp4.ytdl"):
+        (tmp_path / name).write_bytes(b"x")
+        assert artifacts.record(ctx, tmp_path / name) == 0, name
+    ok = tmp_path / "你把 AI 用得太小了.mp4"
+    ok.write_bytes(b"x")
+    assert artifacts.record(ctx, ok)
+    gone = [{"path": str(tmp_path / "已合并.f137.mp4"), "name": "已合并.f137.mp4"}, {"path": str(ok), "name": ok.name}]
+    assert [a["name"] for a in graph.deliverables(gone, "下载这个视频")] == [ok.name]

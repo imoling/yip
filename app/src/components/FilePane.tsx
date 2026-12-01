@@ -17,22 +17,25 @@ export function FilePane({ a, onClose }: { a: Artifact; onClose: () => void }) {
   const img = /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(lower);
   const web = lower.endsWith(".html") || lower.endsWith(".htm") || pdf;
   const office = /\.(docx|xlsx|xlsm|pptx)$/.test(lower); // 后端转成 HTML 排版好再看
+  const video = /\.(mp4|m4v|mov|webm)$/.test(lower);
+  const audio = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac)$/.test(lower);
+  const media = video || audio;
   useEffect(() => {
     setText(null);
     setErr("");
-    if (web || img) return;
+    if (web || img || media) return;
     const token = window.__SA_TOKEN__;
     fetch(`${BASE}/api/artifacts/${a.id}/${office ? "preview" : "content"}`, { headers: token ? { authorization: `Bearer ${token}` } : {} })
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error(r.status === 415 ? "这类文件要用系统里的应用打开" : r.status === 422 ? "这个文件打不开，可能是坏的" : "文件不见了"))))
       .then(setText, (e) => setErr((e as Error).message));
-  }, [a.id, a.created_at, web, img, office, seq]);
+  }, [a.id, a.created_at, web, img, media, office, seq]);
   return (
     <aside className="rail fpane">
       <div className="rh">
         <button className="icon-btn" onClick={onClose} title="回到看板和产物"><Icon name="back" /></button>
         <span className={`fi sm ${fileTone(a.name, a.kind)}`}>{fileBadge(a.name, a.kind)}</span>
         <span className="fpn" title={a.path}>{a.name}</span>
-        {web || office || img ? (
+        {web || office || img || media ? (
           <button className="btn sm" onClick={() => setSeq(seq + 1)}>重新载入</button>
         ) : (
           <button className="btn sm" disabled={!text} onClick={async () => {
@@ -44,7 +47,11 @@ export function FilePane({ a, onClose }: { a: Artifact; onClose: () => void }) {
         <button className="icon-btn" title={web ? "用浏览器打开" : "用系统应用打开"} onClick={() => revealFile(a.id, true)}><Icon name="external" /></button>
         <button className="icon-btn" title="在访达中显示" onClick={() => revealFile(a.id)}><Icon name="folder" /></button>
       </div>
-      {img ? (
+      {video ? (
+        <div className="fbody fmedia"><video key={seq} src={viewUrl(a.id, a.name)} controls preload="metadata" /></div>
+      ) : audio ? (
+        <div className="fbody fmedia audio"><audio key={seq} src={viewUrl(a.id, a.name)} controls preload="metadata" /></div>
+      ) : img ? (
         <div className="fbody fimg"><img key={seq} src={`${viewUrl(a.id, a.name)}?t=${a.created_at}`} alt={a.name} /></div>
       ) : web ? (
         <iframe key={seq} className="fview" src={viewUrl(a.id, a.name)} title={a.name}

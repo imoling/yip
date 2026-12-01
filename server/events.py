@@ -36,9 +36,18 @@ def event(task_id: str, kind: str, text: str, **extra) -> dict:
     return row
 
 
-def message(task_id: str | None, role: str, content: str, **meta) -> dict:
-    mid = db.insert("messages", task_id=task_id, role=role, content=content, meta=meta or {}, created_at=db.now())
-    row = {"id": mid, "task_id": task_id, "role": role, "content": content, "meta": meta, "created_at": db.now()}
+def message(task_id: str | None, role: str, content: str, *, project_path: str | None = None, **meta) -> dict:
+    pp = project_path
+    if pp is None and task_id:
+        t = db.task(task_id)
+        if t and t.get("parent_id"):
+            t = db.task(t["parent_id"]) or t
+        pp = (t or {}).get("project_path") or ""
+    pp = pp or ""
+    mid = db.insert("messages", task_id=task_id, role=role, content=content, meta=meta or {},
+                    project_path=pp, created_at=db.now())
+    row = {"id": mid, "task_id": task_id, "role": role, "content": content, "meta": meta,
+           "project_path": pp, "created_at": db.now()}
     publish("message", row)
     return row
 

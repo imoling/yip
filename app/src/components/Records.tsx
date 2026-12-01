@@ -7,6 +7,7 @@ import type { Artifact, Task, Worker } from "../types";
 import { isNote } from "../util";
 import { avatarOf } from "./Avatar";
 import { FileSheet } from "./FileSheet";
+import { Art } from "./Art";
 import { Icon } from "./Icon";
 import { FileRow } from "./Rail";
 
@@ -95,7 +96,7 @@ export function Records({ workers }: { workers: Worker[] }) {
       <div className="pb">
         {rows === null && <div className="hempty">正在找…</div>}
         {rows?.length === 0 && (
-          <div className="hempty">{q || filter ? "没找到" : "做完的事会记在这里，正在做的在对话页右栏「进度」里看"}</div>
+          <div className="hempty">{!(q || filter) && <Art name="list" size={44} />}{q || filter ? "没找到" : "做完的事会记在这里，正在做的在对话页右栏「进度」里看"}</div>
         )}
         {groups.map(([g, list]) => (
           <div key={g}>

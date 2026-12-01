@@ -7,7 +7,7 @@
     }}
 
 每个连接器一个长驻协程持有会话（anyio 的 cancel scope 要求进出在同一个任务里），第一次用时才连。
-工具名 mcp__<连接器>__<工具>，最长 64。配置格式和命名照 OpenWorker（MIT）的 coworker/mcp/。
+工具名 mcp__<连接器>__<工具>，最长 64。
 """
 from __future__ import annotations
 

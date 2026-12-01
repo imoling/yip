@@ -28,6 +28,7 @@ function detail(a: Approval): string {
 }
 
 function question(a: Approval, who: string): string {
+  if (a.tool === "guard_pause") return `${who}停下来等你拍板`;
   if (a.tool === "mail_send") return "发这封邮件吗？";
   if (a.tool.startsWith("computer_")) return `${who}要操作你的电脑：${a.summary}，可以吗？`;
   if (a.tool === "mail_draft") return "存成邮件草稿吗？";
@@ -93,7 +94,19 @@ export function Tray({ state, workers, onError, onChanged }: Props) {
         ["你定吧", () => go(`/api/approvals/${a.id}`, { decision: "deny" })],
       ];
     } else if (!isAskUser) {
-      opts = a.tool === "browser_login"
+      const curWorker = workers.find((w) => w.id === a.worker_id);
+      const altWorker =
+        workers.find((w) => w.enabled && w.id !== a.worker_id && curWorker?.team && w.team === curWorker.team) ||
+        workers.find((w) => w.enabled && w.id !== a.worker_id && w.id === "general-assistant");
+      opts = a.tool === "guard_pause"
+        ? [
+            [a.args?.kind === "budget" ? "加额继续" : "换思路再试", () => go(`/api/approvals/${a.id}`, { decision: "allow" })],
+            ...(altWorker ? [[`换${altWorker.name}接力`, async () => {
+              await go(`/api/tasks/${a.task_id}/assign`, { worker_id: altWorker.id, mode: "handoff" });
+            }] as Opt] : []),
+            ["就到这里，先交现有成果", () => go(`/api/approvals/${a.id}`, { decision: "allow", answer: "finish" })],
+          ]
+        : a.tool === "browser_login"
         ? [["登好了", () => go(`/api/approvals/${a.id}`, { decision: "allow" })],
            ["不登了", () => go(`/api/approvals/${a.id}`, { decision: "deny" })]]
         : a.tool === "mail_send"

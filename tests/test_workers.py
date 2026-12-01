@@ -18,7 +18,7 @@ def test_builtins_use_library_skills(fresh_db):
     lib = {s.id for s in t_skills.library()}
     assert {"web-game", "research-report", "outline-ppt", "official-notice", "data-table"} <= lib
     cards = [c for c in registry.all_cards() if c.source == "builtin"]
-    assert len(cards) == 14
+    assert len(cards) == 18
     for c in cards:
         assert not c.skills and c.demos, c.id
         mine = t_skills.for_worker(c, None)

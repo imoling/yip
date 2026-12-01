@@ -59,10 +59,21 @@ CREATE TABLE IF NOT EXISTS goals (
   rule TEXT, progress_note TEXT DEFAULT '', started_at INTEGER NOT NULL, last_review_at INTEGER,
   next_review_at INTEGER, last_job TEXT, updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS goal_checkins (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, kind TEXT DEFAULT 'review', stage INTEGER,
+  vals TEXT DEFAULT '{}', missed INTEGER DEFAULT 0, note TEXT DEFAULT '', level TEXT DEFAULT '', job TEXT DEFAULT '',
+  adjust TEXT DEFAULT '[]', ticks TEXT DEFAULT '[]', applied TEXT DEFAULT '', created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS projects (
+  path TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT DEFAULT 'general',
+  squad TEXT DEFAULT '[]', suggestions TEXT DEFAULT '[]',
+  dir_mtime INTEGER DEFAULT 0, last_opened_at INTEGER NOT NULL
+);
 """
 
 TERMINAL = ("done", "failed", "cancelled")
-JSON_COLS = {"constraints", "payload", "meta", "undo", "args", "grants", "prereqs", "accept", "verdict", "rule"}
+JSON_COLS = {"constraints", "payload", "meta", "undo", "args", "grants", "prereqs", "accept", "verdict", "rule",
+             "squad", "suggestions"}
 # 老库补列：(表, 列, 定义)
 COLUMNS = [("tasks", "grants", "TEXT DEFAULT '[]'"), ("memories", "source", "TEXT DEFAULT 'job'"),
            ("memories", "updated_at", "INTEGER"), ("memories", "used_at", "INTEGER"),
@@ -73,7 +84,28 @@ COLUMNS = [("tasks", "grants", "TEXT DEFAULT '[]'"), ("memories", "source", "TEX
            ("tasks", "hard", "INTEGER DEFAULT 0"), ("tasks", "outline", "TEXT"),
            ("tasks", "reviewed", "INTEGER DEFAULT 0"), ("tasks", "redeliver", "INTEGER DEFAULT 0"),
            ("tasks", "goal_id", "TEXT"), ("memories", "goal_id", "TEXT"),
-           ("approvals", "answer", "TEXT")]
+           ("approvals", "answer", "TEXT"),
+           ("tasks", "handoff_note", "TEXT"),
+           ("tasks", "tokens_used", "INTEGER DEFAULT 0"),
+           ("tasks", "token_limit", "INTEGER DEFAULT 0"),
+           ("tasks", "project_path", "TEXT DEFAULT ''"),
+           ("messages", "project_path", "TEXT DEFAULT ''"),
+           ("projects", "kind_mode", "TEXT DEFAULT 'auto'"),
+           ("projects", "configured", "INTEGER DEFAULT 0"),
+           ("projects", "rule_note", "TEXT DEFAULT ''"),
+           ("projects", "context_inited", "INTEGER DEFAULT 0"),
+           ("projects", "trace_mode", "TEXT DEFAULT ''"),
+           ("tasks", "code_base", "TEXT DEFAULT ''"),
+           ("tasks", "resident", "INTEGER DEFAULT 0"),
+           ("tasks", "turn_base", "TEXT DEFAULT ''"),
+           ("tasks", "turn_ev", "INTEGER DEFAULT 0"),
+           ("tasks", "ended", "INTEGER DEFAULT 0"),
+           ("tasks", "ext_session", "TEXT DEFAULT ''"),
+           ("projects", "resident_worker", "TEXT DEFAULT ''"),
+           ("goals", "kind", "TEXT DEFAULT 'achieve'"), ("goals", "project_path", "TEXT DEFAULT ''"),
+           ("goals", "path", "TEXT DEFAULT '[]'"), ("goals", "metrics", "TEXT DEFAULT '[]'"),
+           ("goals", "rules", "TEXT DEFAULT '[]'"), ("goals", "draft", "TEXT DEFAULT '{}'"),
+           ("goals", "deadline", "TEXT DEFAULT ''"), ("goals", "review_open", "INTEGER")]
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
@@ -172,11 +204,17 @@ def children(parent_id: str) -> list[dict]:
     return q("SELECT * FROM tasks WHERE parent_id=? ORDER BY created_at, label", (parent_id,))
 
 
-def main_tasks(trials: bool = False) -> list[dict]:
-    """trials=False 时不含「试一下」建的试用活：它们不进对话、不进 Yip 的上下文。"""
-    if trials:
-        return q("SELECT * FROM tasks WHERE parent_id IS NULL ORDER BY created_at DESC")
-    return q("SELECT * FROM tasks WHERE parent_id IS NULL AND COALESCE(kind,'')!='trial' ORDER BY created_at DESC")
+def main_tasks(trials: bool = False, project_path: str | None = None) -> list[dict]:
+    """trials=False 时不含「试一下」建的试用活：它们不进对话、不进 Yip 的上下文。
+    project_path=None 不过滤；"" 只取全局对话的任务；非空路径只取该目录工作台的任务。"""
+    where = ["parent_id IS NULL"]
+    args: list = []
+    if not trials:
+        where.append("COALESCE(kind,'')!='trial'")
+    if project_path is not None:
+        where.append("COALESCE(project_path,'')=?")
+        args.append(project_path)
+    return q(f"SELECT * FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at DESC", tuple(args))
 
 
 def next_label(parent_id: str) -> str:

@@ -4,7 +4,7 @@
 再搜不动或者要挖得深，用 Tavily 连接器（接了才有）。读网页先直接取，取不到或者是前端渲染的空壳，换 Keenable 的抓取。
 Keenable 免 key 的请求会记下查询词、IP 和应用名（X-Keenable-Title: iml-yip），不带主人的任何信息。
 
-参照 OpenWorker（MIT）的 coworker/web/tool.py、fetch.py。走系统代理（trust_env），国内外站点都能取。
+走系统代理（trust_env），国内外站点都能取。
 """
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ async def _keenable(q: str, n: int) -> list[dict]:
 
 
 async def keenable_fetch(url: str) -> str:
-    async with httpx.AsyncClient(timeout=30) as c:
+    async with httpx.AsyncClient(timeout=8) as c:
         r = await c.get(f"{KEENABLE}/fetch/public", headers=KEENABLE_APP, params={"url": url, "keenable_title": "iml-yip"})
         r.raise_for_status()
     d = r.json()
@@ -134,9 +134,26 @@ def html_to_text(raw: str) -> str:
 
 
 NEEDS_BROWSER = re.compile(
-    r"^https?://(?:mp\.weixin\.qq\.com|www\.xiaohongshu\.com|xhslink\.com|zhuanlan\.zhihu\.com|www\.zhihu\.com)/",
+    r"^https?://(?:[\w.-]+\.)?(?:mp\.weixin\.qq\.com|xiaohongshu\.com|xhslink\.com|zhihu\.com"
+    r"|jd\.com|jd\.hk|taobao\.com|tmall\.com|bilibili\.com|weibo\.com|douyin\.com|1688\.com|pinduoduo\.com)/",
     re.I,
 )
+LOGIN_URL = re.compile(
+    r"(?:passport|plogin|login|signin|auth)\.(?:jd|taobao|tmall|weibo|zhihu|xiaohongshu|douyin|bilibili)\.com"
+    r"|/(?:login|signin|passport)(?:[/?#]|$)",
+    re.I,
+)
+LOGIN_TEXT = re.compile(r"扫码登录|请先登录|登录后查看|立即登录|账号登录|手机号登录|密码登录|京东登录|淘宝登录")
+
+
+def _with_login_hint(final_url: str, text: str) -> str:
+    if LOGIN_URL.search(final_url or "") or (len(text or "") < 1200 and LOGIN_TEXT.search(text or "")):
+        return (
+            text
+            + "\n\n【提示：该页面要求登录。查电商商品可先用 web_search 搜 site:item.jd.com 等公开页；"
+            "仍需登录查看时，请直接调用 browser_login(url=..., site=...) 弹出登录窗口请主人扫码，不要直接放弃。】"
+        )
+    return text
 
 
 async def _browser_fetch(ctx: Ctx, url: str) -> str | None:
@@ -144,7 +161,8 @@ async def _browser_fetch(ctx: Ctx, url: str) -> str | None:
     if not browser.available():
         return None
     text = await browser.B.fetch_text(url, key=ctx.task_id or "fetch")
-    out, _ = sentinel.wrap(clip(text, 12000), source=f"网页 {url[:60]}", task_id=ctx.task_id)
+    text = _with_login_hint(url, text)
+    out, _ = sentinel.wrap(clip(text, 6000), source=f"网页 {url[:60]}", task_id=ctx.task_id)
     return out
 
 
@@ -157,19 +175,24 @@ async def web_fetch(ctx: Ctx, url: str) -> str:
             return got
     why = ""
     try:
-        async with httpx.AsyncClient(timeout=20, follow_redirects=True, headers={"User-Agent": UA}) as c:
+        async with httpx.AsyncClient(timeout=12, follow_redirects=True, headers={"User-Agent": UA}) as c:
             r = await c.get(url)
         ctype = r.headers.get("content-type", "")
         if r.status_code >= 400:
             why = f"HTTP {r.status_code}"
         elif "html" in ctype or r.text.lstrip().startswith("<"):
             text = html_to_text(r.text)
-            if len(text) >= 300:  # 太短多半是前端渲染的空壳，换 Keenable 的抓取
-                out, _ = sentinel.wrap(clip(f"{url}\n\n{text}", 12000), source=f"网页 {url[:60]}", task_id=ctx.task_id)
+            final_url = str(r.url)
+            if LOGIN_URL.search(final_url) or (len(text) < 1200 and LOGIN_TEXT.search(text)):
+                body = _with_login_hint(final_url, f"{final_url}\n\n{text}")
+                out, _ = sentinel.wrap(clip(body, 6000), source=f"网页 {url[:60]}", task_id=ctx.task_id)
+                return out
+            if len(text) >= 300:  # 太短多半是前端渲染的空壳
+                out, _ = sentinel.wrap(clip(f"{url}\n\n{text}", 6000), source=f"网页 {url[:60]}", task_id=ctx.task_id)
                 return out
             why = "页面是空壳"
         elif ctype.startswith("text/") or "json" in ctype:
-            out, _ = sentinel.wrap(clip(f"{url}\n\n{r.text}", 12000), source=f"网页 {url[:60]}", task_id=ctx.task_id)
+            out, _ = sentinel.wrap(clip(f"{url}\n\n{r.text}", 6000), source=f"网页 {url[:60]}", task_id=ctx.task_id)
             return out
         else:
             raise ToolError(f"不是网页（{ctype or '未知类型'}），读不了")
@@ -177,17 +200,18 @@ async def web_fetch(ctx: Ctx, url: str) -> str:
         raise
     except Exception as e:  # noqa: BLE001
         why = type(e).__name__
-    try:
-        out, _ = sentinel.wrap(clip(f"{url}\n\n{await keenable_fetch(url)}", 12000), source=f"网页 {url[:60]}", task_id=ctx.task_id)
-        return out
-    except Exception:  # noqa: BLE001
-        pass
+    # 优先走本机浏览器（1~2 秒），比海外 Keenable 快得多
     try:
         got = await _browser_fetch(ctx, url)
         if got:
             return got
     except ToolError:
         raise
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        out, _ = sentinel.wrap(clip(f"{url}\n\n{await keenable_fetch(url)}", 6000), source=f"网页 {url[:60]}", task_id=ctx.task_id)
+        return out
     except Exception:  # noqa: BLE001
         pass
     raise ToolError(f"打不开：{why}") from None

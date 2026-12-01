@@ -28,17 +28,21 @@ YIP_DEFAULTS: dict = {
     "low_confidence": 0.6,          # 低于它算没把握，先排着
     "max_parallel": 4,              # 最多同时几个队员
     "max_rounds": 16,               # 每个子任务最多几轮工具调用
+    "max_task_tokens": 300000,      # 单子任务 Token 软上限（0 表示不限）
     "workspace": "~/Documents/Yip",  # 读写和产出都限定在这里
+    "recent_workspaces": [],         # 最近用过的工作文件夹（最多保留 6 个）
     # 平时搜索 provider：keenable（默认，免 key）/ ddgs（免 key）/ tavily、bocha（要 key）；深度搜索是 Tavily 连接器
     "search": {"provider": "keenable", "api_key": "", "deep_provider": "", "deep_key": ""},
     "note": "",                     # 给 Yip 的补充说明，拼进拆解和汇总的提示词
     "engine": "classic",            # 队员干活的引擎：classic 自己写的循环；deep 用 LangChain Deep Agents（试验）
+    "icons": "simple",              # 侧栏、设置页签、分组标题的图标：simple 线条 / plush 毛绒（卡片和空状态两种都用毛绒）
     # 人设卡（server/soul.py）：名字、怎么称呼主人、性格、关系、表情、对外自我介绍、白天主动找主人
     "soul": {"name": "", "call_me": "", "tone": "steady", "relation": "assistant", "emoji": "few", "intro": "",
              "proactive": False, "asked": False},
 }
 APPROVAL = ("auto", "plan", "ask_writes", "allow_all", "ask_all")
 ENGINES = ("classic", "deep")
+ICONS = ("simple", "plush")
 
 
 def _path() -> Path:
@@ -110,14 +114,28 @@ def split_ref(ref: str, data: dict | None = None) -> tuple[str, str]:
     return first, ref
 
 
+def managed(pid: str):
+    """地址和密钥由本机应用管的服务：返回对应模块，别的返回 None。"""
+    from . import apps
+    return apps.managed(pid)
+
+
+def _creds(pid: str, prov: dict) -> tuple[str, str]:
+    """一个服务的地址和密钥。本机应用管的不存设置，每次从它们自己那里现读。"""
+    mod = managed(pid)
+    if mod:
+        return mod.creds()
+    base = prov.get("base_url") or (providers.BY_ID[pid].base_url if pid in providers.BY_ID else "")
+    return base, prov.get("api_key", "")
+
+
 def resolve(fast: bool = False, data: dict | None = None) -> dict:
     """给 llm.chat 用的平铺配置：base_url / api_key / model。"""
     data = data or load()
     ref = (data["fast_model"] if fast else "") or data["model"]
     pid, model = split_ref(ref, data)
-    prov = data["providers"].get(pid, {})
-    base = prov.get("base_url") or (providers.BY_ID[pid].base_url if pid in providers.BY_ID else "")
-    return {"provider": pid, "base_url": base, "api_key": prov.get("api_key", ""), "model": model}
+    base, key = _creds(pid, data["providers"].get(pid, {}))
+    return {"provider": pid, "base_url": base, "api_key": key, "model": model}
 
 
 def resolve_vision(data: dict | None = None) -> dict | None:
@@ -127,11 +145,10 @@ def resolve_vision(data: dict | None = None) -> dict | None:
     if not ref:
         return None
     pid, model = split_ref(ref, data)
-    prov = data["providers"].get(pid, {})
-    base = prov.get("base_url") or (providers.BY_ID[pid].base_url if pid in providers.BY_ID else "")
+    base, key = _creds(pid, data["providers"].get(pid, {}))
     if not (base and model):
         return None
-    return {"base_url": base, "api_key": prov.get("api_key", ""), "model": model}
+    return {"provider": pid, "base_url": base, "api_key": key, "model": model}
 
 
 def get() -> dict:
@@ -170,8 +187,11 @@ def public() -> dict:
     mail = dict(data.get("mail") or {})
     if mail.get("password"):
         mail["password"] = MASK
+    feishu = dict(data.get("feishu") or {})
+    if feishu.get("app_secret"):
+        feishu["app_secret"] = MASK
     return {"providers": provs, "model": data["model"], "fast_model": data["fast_model"], "mail": mail,
-            "vision_model": data.get("vision_model", ""),
+            "feishu": feishu, "vision_model": data.get("vision_model", ""),
             "presets": providers.public(), "yip": y, "configured": configured(),
             "provider": main["provider"], "model_name": main["model"]}
 
@@ -201,6 +221,9 @@ def save(patch: dict) -> dict:
             data["providers"].pop(pid, None)
             continue
         prov = data["providers"].setdefault(pid, {})
+        if managed(pid):  # 地址和密钥都现读本机应用自己的配置，这里一个字也不存
+            prov.clear()
+            continue
         if "base_url" in p:
             prov["base_url"] = _clean(p["base_url"])
         if "api_key" in p and _clean(p["api_key"]) != MASK:
@@ -219,6 +242,18 @@ def save(patch: dict) -> dict:
             elif k == "password" and _clean(v) and _clean(v) != MASK:
                 mail[k] = _clean(v)
         data["mail"] = mail
+    if isinstance(patch.get("feishu"), dict):
+        fs = dict(data.get("feishu") or {})
+        for k, v in patch["feishu"].items():
+            if k == "enabled":
+                fs[k] = bool(v)
+            elif k in ("app_id", "receive_id"):
+                fs[k] = _clean(v)
+            elif k == "receive_id_type" and v in ("open_id", "chat_id"):
+                fs[k] = v
+            elif k == "app_secret" and _clean(v) and _clean(v) != MASK:
+                fs[k] = _clean(v)
+        data["feishu"] = fs
     if isinstance(patch.get("yip"), dict):
         y = data["yip"]
         for k, v in patch["yip"].items():
@@ -229,13 +264,27 @@ def save(patch: dict) -> dict:
                 y[k] = v
             elif k == "engine" and v in ENGINES:
                 y[k] = v
+            elif k == "icons" and v in ICONS:
+                y[k] = v
             elif k in ("overturn_confirm", "low_confidence"):
                 y[k] = min(max(float(v), 0.0), 1.0)
             elif k == "classify_timeout":
                 y[k] = min(max(float(v), 0.5), 30.0)
             elif k in ("max_parallel", "max_rounds"):
                 y[k] = max(1, min(int(v), 50))
-            elif k in ("workspace", "note"):
+            elif k == "max_task_tokens":
+                y[k] = max(0, min(int(v or 0), 2_000_000))
+            elif k == "workspace":
+                old_ws = _clean(y.get("workspace")) or YIP_DEFAULTS["workspace"]
+                new_ws = _clean(v) or YIP_DEFAULTS["workspace"]
+                y["workspace"] = new_ws
+                rec = [str(Path(os.path.expanduser(p)).resolve()) for p in (y.get("recent_workspaces") or []) if str(p).strip()]
+                for cand in (old_ws, new_ws):
+                    rp = str(Path(os.path.expanduser(cand)).resolve())
+                    rec = [x for x in rec if x != rp]
+                    rec.insert(0, rp)
+                y["recent_workspaces"] = rec[:6]
+            elif k == "note":
                 y[k] = _clean(v)
             elif k == "soul" and isinstance(v, dict):
                 from . import soul
@@ -247,6 +296,9 @@ def save(patch: dict) -> dict:
 def override(body: dict) -> dict:
     """「测试连接」用：界面上还没保存的值，拼成 llm.chat 的平铺 override。"""
     pid = body.get("provider") or ""
+    if managed(pid):
+        base, key = managed(pid).creds()
+        return {"provider": pid, "base_url": base, "api_key": key, "model": _clean(body.get("model"))}
     data = load()
     saved = data["providers"].get(pid, {})
     key = _clean(body.get("api_key"))
@@ -254,4 +306,4 @@ def override(body: dict) -> dict:
         key = saved.get("api_key", "")
     base = _clean(body.get("base_url")) or saved.get("base_url") or (
         providers.BY_ID[pid].base_url if pid in providers.BY_ID else "")
-    return {"base_url": base, "api_key": key, "model": _clean(body.get("model"))}
+    return {"provider": pid, "base_url": base, "api_key": key, "model": _clean(body.get("model"))}

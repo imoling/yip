@@ -24,3 +24,12 @@ docs/需求定稿与开工计划.md
 
 # 品牌源图（每张约 2 MB），界面用 app/src/assets 的压缩版，README 用 assets/readme
 assets/brand/
+
+# 本机私有扩展：只在这台电脑上用，不进仓库
+server/private/
+tests/private/
+CLAUDE.local.md
+
+# 宣传素材和成片，太大，只留本地
+media/
+promo/

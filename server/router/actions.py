@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from .. import db, events, runner
+from .. import context_file, db, events, runner
 from ..workers import match as matcher
 from ..workers import registry
 
@@ -48,6 +48,7 @@ async def augment(dec: dict, target: dict, constraint: str) -> dict:
         t = db.task(tid)
         db.update("tasks", tid, constraints=list(t["constraints"] or []) + [constraint])
         events.task_changed(tid)
+    context_file.sync_write(main_of(target)["id"])
     events.event(target["id"], "constraint_added", f"收到补充：{constraint}", decision_id=dec["id"])
     events.message(main_of(target)["id"], "assistant",
                    "行，加进去了" + (f"，{registry.part_name(target)}那块下一轮按这个改" if target.get("parent_id") else "，下一轮按这个改"), act=dec["id"])
@@ -191,20 +192,38 @@ async def override(dec_id: int, intent: str) -> dict:
     return db.q1("SELECT * FROM decisions WHERE id=?", (dec_id,))
 
 
-async def reassign(task_id: str, worker_id: str) -> dict:
+async def reassign(task_id: str, worker_id: str, mode: str = "handoff") -> dict:
+    from .. import handoff
+
     t = db.task(task_id)
     card = registry.get(worker_id)
     r = runner.get()
     lost = t["progress"]
-    if t["status"] == "running":
+    prev_worker = t["worker_id"]
+    was_live = t["status"] == "running"
+    do_handoff = mode == "handoff" and (lost > 0 or bool(t.get("result")) or t["status"] in ("running", "done", "failed"))
+
+    if was_live:
         await r.cancel(task_id)
-        events.event(task_id, "discarded", f"改派，丢弃 {pct(lost)} 的进度", progress=lost)
-    db.update("tasks", task_id, worker_id=worker_id, assign_reason="你改派的", progress=0)
-    events.event(task_id, "reassigned", f"改派给{card.name}")
+        if not do_handoff:
+            events.event(task_id, "discarded", f"改派，丢弃 {pct(lost)} 的进度", progress=lost)
+
+    if do_handoff:
+        brief = handoff.build_brief(task_id, prev_worker or "")
+        db.update("tasks", task_id, worker_id=worker_id, assign_reason="你改派接力的", handoff_note=brief)
+        events.event(task_id, "reassigned", f"改派给{card.name}（接力）", mode="handoff")
+        events.event(task_id, "handed_off", f"带着进度交接给{card.name}", progress=lost, prev_worker=prev_worker)
+    else:
+        db.update("tasks", task_id, worker_id=worker_id, assign_reason="你改派的", progress=0, handoff_note=None)
+        events.event(task_id, "reassigned", f"改派给{card.name}")
+
     if t["status"] in ("running", "done", "failed", "pending"):
-        await r.start(task_id)
+        await r.start(task_id, preserve_progress=do_handoff)
     events.task_changed(task_id)
     main = main_of(t)
-    tail = f"，丢弃 {pct(lost)} 的进度" if lost and t["status"] == "running" else ""
-    events.message(main["id"], "assistant", f"「{t['title']}」改派给{card.name}，从头做{tail}")
+    if do_handoff:
+        events.message(main["id"], "assistant", f"「{t['title']}」交接给{card.name}，带着已有成果接着做")
+    else:
+        tail = f"，丢弃 {pct(lost)} 的进度" if lost and was_live else ""
+        events.message(main["id"], "assistant", f"「{t['title']}」改派给{card.name}，从头做{tail}")
     return db.task(task_id)

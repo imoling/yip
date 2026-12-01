@@ -5,7 +5,6 @@
 //! 2. 页面加载前注入 window.__SA_HTTP__ / __SA_TOKEN__ / __SA_PLATFORM__ / __SA_LOG__；
 //! 3. 关窗只是藏起来，Yip 留在菜单栏继续跑定时自动化；菜单栏「退出 Yip」或 ⌘Q 才真退出，退出时杀掉子进程。
 //!
-//! 子进程、托盘的做法参照 OpenWorker（MIT）的 surfaces/gui/src-tauri/src/lib.rs，只取了需要的部分：
 //! 不做开机启动、防休眠、自动更新、语音输入。
 
 use std::path::PathBuf;
@@ -19,6 +18,9 @@ use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use uuid::Uuid;
 
 const APP_ID: &str = "cn.imoling.yip";
+#[cfg(windows)]
+const SERVER: &str = "iml-yip-server.exe";
+#[cfg(not(windows))]
 const SERVER: &str = "iml-yip-server";
 
 /// 后端子进程：退出时一定要杀掉，不留孤儿
@@ -37,8 +39,12 @@ fn launch_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-/// 和 server/run.py 的 APP_ID 一致：~/Library/Application Support/cn.imoling.yip
+/// 和 server/run.py 的 APP_ID 一致：~/Library/Application Support/cn.imoling.yip（Windows 是 %APPDATA%\cn.imoling.yip）
 fn app_dir() -> PathBuf {
+    if cfg!(windows) {
+        let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+        return PathBuf::from(base).join(APP_ID);
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join("Library").join("Application Support").join(APP_ID)
 }
@@ -145,6 +151,11 @@ pub fn run() {
                 .env("SA_PARENT_PID", std::process::id().to_string())
                 .env("PYTHONUNBUFFERED", "1")
                 .stdin(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW：后端不弹黑色命令行窗口
+            }
             match log {
                 Some(f) => {
                     let err = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());

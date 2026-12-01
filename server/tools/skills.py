@@ -2,7 +2,7 @@
 
 技能库两层：内置的在仓库 skills/（只读，随安装包走），主人装的、建的在 data/skills/（同名时用主人的）。
 队员能用的 = 包里自带的（导入的队员包才有）+ 从技能库里勾的；没勾过的内置队员按 workers/_skills.json 给默认的。
-系统提示里只放「名称：什么时候用」目录，要用时调 load_skill 读全文（渐进披露），做法照 OpenWorker（MIT）。
+系统提示里只放「名称：什么时候用」目录，要用时调 load_skill 读全文（渐进披露）。
 """
 from __future__ import annotations
 
@@ -348,3 +348,57 @@ async def _from_github(owner: str, repo: str, ref: str | None, sub: str | None, 
         return _from_zip(zp, replace, sub or "")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+HOST_SKILL_ROOTS = (Path.home() / ".agents" / "skills", Path.home() / ".claude" / "skills")
+
+
+def discover_host_skills(roots: tuple[Path, ...] | list[Path] | None = None) -> list[dict]:
+    """扫描本机已有技能目录（~/.agents/skills、~/.claude/skills），标出是否已引入 Yip。"""
+    installed = {s.id for s in library()}
+    seen: set[str] = set()
+    out: list[dict] = []
+    for root in (roots if roots is not None else HOST_SKILL_ROOTS):
+        if not root.is_dir():
+            continue
+        for d in sorted(root.iterdir(), key=lambda x: x.name.lower()):
+            if not d.is_dir() or d.name.startswith((".", "_")):
+                continue
+            s = load_dir(d, source="host")
+            if not s or s.id in seen:
+                continue
+            seen.add(s.id)
+            out.append({
+                "id": s.id,
+                "name": s.name,
+                "description": s.description,
+                "dir": str(d.resolve()),
+                "has_script": s.has_script,
+                "installed": s.id in installed,
+            })
+    return out
+
+
+def link_host_skill(skill_dir: str, *, replace: bool = False) -> SkillDoc:
+    """将本机已有技能目录以符号链接方式引入 data/skills/，不重复占空间。"""
+    src = Path(skill_dir).expanduser().resolve()
+    if not src.is_dir() or not (src / "SKILL.md").is_file():
+        raise ValueError("这个目录里没有 SKILL.md")
+    doc = load_dir(src, source="global")
+    if not doc:
+        raise ValueError("读取 SKILL.md 失败")
+    dest = global_dir() / doc.id
+    if dest.exists() or dest.is_symlink():
+        if not replace:
+            if dest.is_symlink() and dest.resolve() == src:
+                return doc
+            raise ValueError(f"技能库里已经有 {doc.id}")
+        if dest.is_symlink() or dest.is_file():
+            dest.unlink()
+        else:
+            shutil.rmtree(dest)
+    try:
+        dest.symlink_to(src, target_is_directory=True)
+    except OSError:
+        shutil.copytree(src, dest)
+    return load_dir(dest, source="global") or doc

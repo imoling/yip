@@ -1,4 +1,4 @@
-"""模型服务预置：只收 OpenAI 兼容接口。写法参照 OpenWorker（MIT）的 coworker/providers/registry.py。
+"""模型服务预置：只收 OpenAI 兼容接口。
 
 一条预置 = 一个服务：名称、默认地址、推荐的主模型 / 快模型、去哪拿密钥。
 界面按这张表画卡片墙，加服务只改这里。模型名只是推荐值，界面上可以改。
@@ -18,6 +18,8 @@ class Preset:
     key_url: str = ""
     needs_key: bool = True
     note: str = ""          # 界面副文案：只写不填会怎样 / 例外
+    managed: bool = False   # 地址和密钥由本机应用管（server/apps.py）：界面不让填，每次请求现读
+    egg: bool = False       # 彩蛋：平时不露面，连点 Switchboard 10 下才出来
 
 
 PRESETS: list[Preset] = [
@@ -39,12 +41,23 @@ PRESETS: list[Preset] = [
            "https://platform.openai.com/api-keys"),
     Preset("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "z-ai/glm-5.2", "z-ai/glm-5.2",
            "https://openrouter.ai/keys"),
+    Preset("switchboard", "Switchboard", "http://127.0.0.1:18081/v1", "router-high", "router-low",
+           needs_key=False, managed=True, note="按难易自己挑模型；没开时在后台自动打开"),
     Preset("ollama", "Ollama（本机）", "http://localhost:11434/v1", "qwen3:8b", "qwen3:8b",
            needs_key=False, note="模型跑在这台电脑上，要先装好 Ollama 并拉取模型"),
     Preset("custom", "自定义", "", "", "", note="任何 OpenAI 兼容接口"),
 ]
 
 BY_ID = {p.id: p for p in PRESETS}
+
+
+def add(p: Preset) -> None:
+    """本机私有扩展追加一家服务，排在 Switchboard 前面。"""
+    if p.id in BY_ID:
+        return
+    at = next((i for i, x in enumerate(PRESETS) if x.id == "switchboard"), len(PRESETS))
+    PRESETS.insert(at, p)
+    BY_ID[p.id] = p
 
 
 def guess(base_url: str) -> str:

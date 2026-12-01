@@ -18,7 +18,7 @@ from ..tools import skills as t_skills
 from ..workers import registry
 from . import classify
 
-WORK = re.compile(r"帮我|整理|写一|写个|写份|做一|做个|做份|查一下|查查|调研|分析|生成|准备|起草|汇总|比较|对比|列出|翻译|总结|安排|做成|出一份|出个|规划|评估|梳理")
+WORK = re.compile(r"帮我|整理|写一|写个|写份|做一|做个|做份|调研|分析|生成|准备|起草|汇总|比较|对比|列出|翻译|总结|安排|做成|出一份|出个|规划|评估|梳理")
 ASK = re.compile(r"[？?]\s*$|吗[？?。]?$|呢[？?。]?$|什么|哪[里儿个些]|怎么|多少|是不是|有没有|为什么|谁")
 # 以后按时间反复做（或到某个时间点做）的事：建成自动化，不当场派活
 SCHEDULE = re.compile(r"每(?:个)?(?:天|日|晚|早|周|星期|礼拜|月|隔|个?工作日)|工作日|周一到周五|天天|定时|定期"
@@ -39,8 +39,8 @@ def is_stop(text: str) -> bool:
     return bool(STOP.search(t))
 
 
-def live_jobs() -> list[dict]:
-    return [t for t in db.main_tasks() if t["status"] not in db.TERMINAL]
+def live_jobs(project_path: str | None = None) -> list[dict]:
+    return [t for t in db.main_tasks(project_path=project_path) if t["status"] not in db.TERMINAL]
 
 
 def _interject_like(text: str, jobs: list[dict]) -> bool:
@@ -79,6 +79,9 @@ def rule_route(text: str, jobs: list[dict]) -> dict:
         return {"kind": "chat", "source": "rule"}
     if jobs and is_stop(t):
         return {"kind": "stop", "job": pick_job(t, jobs)["id"], "source": "rule"}
+    from .. import goals
+    if goals.looks_like_goal(t) and not re.search(r"[？?]\s*$|吗[。]?$", t):
+        return {"kind": "goal", "source": "rule"}
     if SCHEDULE.search(t) and not re.search(r"[？?]\s*$|吗[。]?$", t):
         return {"kind": "schedule", "source": "rule"}
     if jobs and re.search(r"[？?]\s*$|吗[。]?$", t) and not re.search(r"^(能不能|可不可以|帮我|请)", t):
@@ -95,8 +98,10 @@ def rule_route(text: str, jobs: list[dict]) -> dict:
 
 
 DECIDE = """你是主人的个人助理 {name}。主人刚说了一句话，你要决定怎么处理，调用且只调用一个工具：
-- reply：闲聊、提问、随口发个网页/公众号链接问里面写了什么或问你能不能做到、问进度、问文件在哪、问你会什么、问或改你自己的设置（用什么搜索、换模式、接或停连接器、装技能、给队员加技能、主人发来 key）——直接自己读完回答就行，不用派活
-- start_job：一件现在就要动手做并交付产物的活（深度调研、写报告、写代码、做网页、做 PPT、整理对照表保存到文件…），和正在做的事不是一回事
+- reply：闲聊、提问、核实一个事实或价格、问某个平台（京东/淘宝/官网等）有没有卖或怎么买、随口发个网页/公众号链接问里面写了什么、问进度、问文件在哪、问你会什么、问或改你自己的设置——只要主人没有明确要求“写成报告 / 做成表格 / 写代码 / 做网页 / 做 PPT”等交付文件，一律用 reply 自己快速查完直接回答，不要立项派活
+- start_job：一件现在就要动手做并交付产物文件的活（多维深度调研报告、写代码、做网页、做 PPT/Word/Excel、整理多方对照表保存到文件…），和正在做的事不是一回事
+- start_goal：主人要长期推进或持续跟进的目标：有期限且跨度超过一周（「3 个月内考下 PMP」「年底前公众号做到 5000 关注」），
+  或者要一直坚持、持续盯着（「以后每周帮我盯三家竞品」「坚持每周跑三次步」）。拿不准就当 start_job；只是到点做一件固定的事（每天 8 点播报日程）用 schedule
 - schedule：要你以后到点才做、或按时间反复做的事（每天 / 每个工作日 / 每周几 / 每月几号 / 每隔多久 / 明天几点…）。
   注意：带时间规律的一律用 schedule，不要当场派活；主人说「现在先做一次」时把 run_now 设成 true
 - interject：针对下面某件正在做的事插话（加要求、改方向、多做一件相关的事）
@@ -130,6 +135,7 @@ def _fn(name: str, desc: str, props: dict | None = None, req: list | None = None
 DECIDE_TOOLS = [
     _fn("reply", "直接回答，不派活"),
     _fn("start_job", "现在派队员去做一件新的活", {"goal": {"type": "string", "description": "完整的任务描述"}}, ["goal"]),
+    _fn("start_goal", "把一个长期目标定下来：先问几句，出路径草案", {"goal": {"type": "string", "description": "目标，用主人的原话"}}, ["goal"]),
     _fn("schedule", "建一条定时自动化，到点把 text 交给自己去做",
         {"name": {"type": "string", "description": "≤12 字的名字"}, "rule": RULE_SCHEMA,
          "text": {"type": "string", "description": "到点要做的事，一句完整的话，不含时间"},
@@ -153,10 +159,10 @@ def recent_automation() -> dict | None:
     return None
 
 
-async def model_route(text: str, jobs: list[dict]) -> dict:
+async def model_route(text: str, jobs: list[dict], *, project_path: str = "") -> dict:
     import datetime as dt
     from .. import chatlog
-    recent = chatlog.recent(8)  # 清屏后的话；清屏前的前情拼在下面
+    recent = chatlog.recent(8, project_path=project_path)  # 只看当前作用域的对话，不串台
     if recent and recent[0]["role"] == "user" and recent[0]["content"] == text:
         recent = recent[1:]
     jl = [{"id": j["id"], "title": j["title"], "goal": j["goal"][:120],
@@ -167,7 +173,7 @@ async def model_route(text: str, jobs: list[dict]) -> dict:
                         jobs=json.dumps(jl, ensure_ascii=False) if jl else "（没有）",
                         autos=json.dumps(autos, ensure_ascii=False) if autos else "（没有）",
                         recent="\n".join(f"{m['role']}：{m['content'][:160]}" for m in reversed(recent)) or "（没有）",
-                        earlier=chatlog.earlier(2))
+                        earlier=chatlog.earlier(2, project_path=project_path))
     r = await llm.chat_tools([{"role": "system", "content": sys}, {"role": "user", "content": text}],
                              DECIDE_TOOLS, fast=True, timeout=decide_timeout(), temperature=0)
     calls = r.get("tool_calls") or []
@@ -182,6 +188,8 @@ async def model_route(text: str, jobs: list[dict]) -> dict:
         return {"kind": "new", "goal": str(args.get("goal") or "").strip() or None, "source": "model"}
     if name == "schedule":
         return {"kind": "schedule", "auto": args, "source": "model"}
+    if name == "start_goal":
+        return {"kind": "goal", "goal": str(args.get("goal") or "").strip() or None, "source": "model"}
     if name == "stop_job":
         if not jobs:
             return {"kind": "chat", "source": "model"}
@@ -213,8 +221,8 @@ def decide_timeout() -> float:
     return max(classify.timeout() * 1.5, 10.0)
 
 
-async def route(text: str) -> dict:
-    jobs = live_jobs()
+async def route(text: str, *, project_path: str | None = None) -> dict:
+    jobs = live_jobs(project_path)
     if memory.explicit(text) or "【密钥" in text:
         return {"kind": "chat", "source": "rule"}
     if jobs and is_stop(text):
@@ -223,7 +231,7 @@ async def route(text: str) -> dict:
         return rule_route(text, jobs)
     if llm.configured():
         try:
-            return await asyncio.wait_for(model_route(text, jobs), decide_timeout() + 1)
+            return await asyncio.wait_for(model_route(text, jobs, project_path=project_path or ""), decide_timeout() + 1)
         except Exception:  # noqa: BLE001 — 超时、断网、非法输出都走规则
             pass
     return rule_route(text, jobs)
@@ -247,8 +255,24 @@ def _team() -> str:
     return out
 
 
-def _context(text: str = "") -> str:
-    jobs = db.main_tasks()[:8]
+def _context(text: str = "", *, project_path: str = "") -> str:
+    if project_path:
+        from .. import project
+        jobs = db.main_tasks(project_path=project_path)[:8]
+        lines = []
+        for j in jobs:
+            kids = db.children(j["id"])
+            parts = "、".join(f"{k['label']} {k['title']}（{k['status']}）" for k in kids)
+            lines.append(f"- {j['title']}：{j['status']}，进度 {round(j['progress'] * 100)}%{'；' + parts if parts else ''}")
+        brief = project.chat_context(project_path)
+        return (
+            f"## 当前所在的本地项目目录\n{brief}\n\n"
+            + "【重要】你正在这个项目目录的协同窗口里和主人对话，回答必须紧扣这个目录的真实代码/文档/上下文，"
+              "不要把全局聊天里其他无关任务的内容混进来。\n\n"
+            + _team()
+            + "\n\n本目录最近的事：\n" + ("\n".join(lines) or "（没有）")
+        )
+    jobs = db.main_tasks(project_path="")[:8]
     lines = []
     for j in jobs:
         kids = db.children(j["id"])
@@ -263,48 +287,75 @@ def _context(text: str = "") -> str:
             + (f"\n\n{mem}" if mem else ""))
 
 
+def _tool_status(name: str, args: dict) -> str:
+    if name == "quick_search":
+        return f"正在搜「{str(args.get('query') or '')[:24]}」"
+    if name == "read_url":
+        u = re.sub(r"^https?://", "", str(args.get("url") or ""))[:32]
+        return f"正在看网页 {u}"
+    if name == "browser_login":
+        return f"已弹出登录窗口，等你登录 {args.get('site') or '网站'}"
+    if name == "search_history":
+        return "正在翻聊天记录"
+    return "正在处理"
+
+
 async def _talk(msgs: list[dict]) -> str:
-    """聊天时能查、改自己的设置（搜索服务、模式、干活方式）：最多调 4 轮工具，再说话。"""
-    from .. import setup
+    """聊天与 L0 快查：最多调 4 轮工具，支持流式吐字与实时动作提示。"""
+    from .. import events, setup
     msgs = list(msgs)
     msgs[0] = {**msgs[0], "content": msgs[0]["content"] + (
         "\n\n主人问起之前说过的事、交过的文件，前情里没有细节时用 search_history 翻聊天记录再答。"
-        "主人发了网页或微信公众号链接问里面写了什么、能不能做到时，先用 read_url 打开读完原文再回答，不要凭记忆说打不开。"
+        "主人问实时事实、价格、某商品在京东/淘宝等平台有没有卖时，直接用 quick_search 搜（电商可加 site:item.jd.com 等），拿到关键结果 2 到 5 句话直接回答并附链接；"
+        "主人发了网页或微信公众号链接问里面写了什么、能不能做到时，先用 read_url 打开读完原文再回答，不要凭记忆说打不开；"
+        "如果 read_url 明确提示该页面要求登录且主人正是要核实这个平台，直接调 browser_login 弹出登录窗口请主人扫码，登完再答。"
         "主人问你自己的设置（用什么搜索、什么模式、接了哪些连接器、有哪些技能），或者要你换设置、接连接器、装技能、给队员加技能、发来 key 时，用工具查和改，自己办好，"
         "不要叫主人去设置页。key 在对话里显示成【密钥 …】：那是打了码的样子，完整的 key 已经收到，原样传给工具就行，别让主人重发完整的；"
         "改完用一两句话说结果，不要复述 key。"
         "主人给你起名、改称呼、要你换个性格或说话方式时，用 set_persona 改人设卡；纠正你说话或做事的习惯时，用 add_style_rule 记下来。"
         + soul.onboarding_hint())}
-    for _ in range(4):
-        r = await llm.chat_tools(msgs, setup.TOOLS, timeout=60, temperature=0.5, fast=True)  # 聊天用日常模型
-        calls = r.get("tool_calls") or []
-        if not calls:
-            return (r.get("content") or "").strip()
-        msgs.append(r)
-        for c in calls:
-            try:
-                args = json.loads(c["function"].get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {}
-            out = await setup.call(c["function"]["name"], args)
-            msgs.append({"role": "tool", "tool_call_id": c["id"], "content": out})
-    r = await llm.chat_tools(msgs, [], timeout=60, temperature=0.5, fast=True)
-    return (r.get("content") or "").strip()
+
+    def emit(delta: str) -> None:
+        events.publish("chat_stream", {"delta": delta})
+
+    try:
+        for _ in range(4):
+            r = await llm.chat_tools_stream(msgs, setup.TOOLS, on_delta=emit, timeout=60, temperature=0.5, fast=True)
+            calls = r.get("tool_calls") or []
+            if not calls:
+                return (r.get("content") or "").strip()
+            # 本轮发起了工具调用：清掉刚才的过渡文本，改为显示实时工具状态
+            events.publish("chat_stream", {"reset": True, "status": _tool_status(calls[0]["function"]["name"], {})})
+            msgs.append(r)
+            for c in calls:
+                try:
+                    args = json.loads(c["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                events.publish("chat_stream", {"status": _tool_status(c["function"]["name"], args)})
+                out = await setup.call(c["function"]["name"], args)
+                msgs.append({"role": "tool", "tool_call_id": c["id"], "content": out})
+        events.publish("chat_stream", {"reset": True, "status": "正在整理回答"})
+        r = await llm.chat_tools_stream(msgs, [], on_delta=emit, timeout=60, temperature=0.5, fast=True)
+        return (r.get("content") or "").strip()
+    finally:
+        events.publish("chat_stream", {"done": True})
 
 
-async def reply(text: str, files: list[dict] | None = None) -> str:
+async def reply(text: str, files: list[dict] | None = None, *, project_path: str = "") -> str:
     files = files or []
     if llm.configured():
         from .. import chatlog
-        recent = chatlog.recent(12)
+        recent = chatlog.recent(12, project_path=project_path)
+        earlier = chatlog.earlier(project_path=project_path)
         msgs = [{"role": "system", "content": (
             soul.block() + "\n\n## 这一次\n"
             "你手下有一组队员能查资料、写文档、读写文件、跑命令。这次只是聊天或提问，你自己答。"
             "这一步你没有派活、没有建或跑自动化：不要说「这就让 XX 去做」「已安排」「马上开始」这类话；"
             "主人想让你动手，请他直接说要做什么（或点自动化消息下的「现在先跑一次」）。"
-            "不知道的别编；问到队员、能力时按下面的实际情况说。\n\n" + _context(text)
+            "不知道的别编；问到队员、能力时按下面的实际情况说。\n\n" + _context(text, project_path=project_path)
             + (f"\n\n主人的偏好：{settings.yip()['note']}" if settings.yip().get("note") else "")
-            + (f"\n\n{chatlog.earlier()}" if chatlog.earlier() else ""))}]
+            + (f"\n\n{earlier}" if earlier else ""))}]
         msgs += [{"role": m["role"], "content": m["content"]} for m in reversed(recent)]
         if recent and recent[0]["role"] == "user" and recent[0]["content"] == text:
             msgs.pop()

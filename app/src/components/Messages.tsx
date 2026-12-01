@@ -8,6 +8,7 @@ import { CN, INTENTS, fileBadge, isLive, isNote, pct, size, when, fileTone } fro
 import { avatarOf } from "./Avatar";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
+import { GoalMessage } from "./GoalCards";
 import icon from "../assets/icon.webp";
 
 export interface Ctx {
@@ -20,6 +21,7 @@ export interface Ctx {
   onAutomations?: () => void;
   onMember?: (taskId: string) => void;
   onSay?: (text: string) => void;
+  onOpenChange?: (taskId: string, rel?: string) => void;
 }
 
 const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -311,6 +313,14 @@ function AutoSay({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: boolean }) {
 
 export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: boolean }) {
   const meta = m.meta || {};
+  if (m.role === "user" && meta.queued) {
+    return (
+      <>
+        <div className="you queued"><span className="sel">{m.content}</span></div>
+        <div className="you-note">下一轮带上</div>
+      </>
+    );
+  }
   if (m.role === "user") {
     const atts = (meta as { attachments?: { id: number; name: string; kind: string; size: number }[] }).attachments || [];
     const job = m.task_id ? ctx.state.jobs.find((j) => j.id === m.task_id) : undefined;
@@ -336,8 +346,15 @@ export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: bo
     );
   }
   if (m.role === "decision") return null; // 插话怎么理解的、要改成别的：在右栏「进度」里
+  if (meta.kind?.startsWith("goal_")) {
+    if (meta.kind === "goal_ask" && meta.review) return <Say>{m.content}</Say>;
+    return <GoalMessage m={m} ctx={ctx} />;
+  }
   if (meta.kind === "plan")
     return <Say><Mentions text={/^(好|行|嗯|收到)/.test(m.content) ? m.content : `好，${m.content.replace(/^已拆成/, "拆成")}`} ctx={ctx} jobId={m.task_id} /></Say>;
+  if (meta.kind === "changes" && meta.changes) return <ChangesDelivery m={m} ctx={ctx} />;
+  if (meta.kind === "turn") return <TurnReply m={m} ctx={ctx} />;
+  if (meta.kind === "handoff") return <div className="handoff-line">{m.content}</div>;
   if (meta.kind === "file" && meta.final) return <Delivery m={m} ctx={ctx} />;
   if (meta.kind === "file") {
     const a = ctx.state.artifacts.find((x) => x.id === meta.artifact_id);
@@ -394,3 +411,69 @@ export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: bo
 }
 
 export type MsgCtx = Ctx;
+
+/** 代码工程交付：一句话结论 + 改了哪些文件（点一下右栏看 diff）+ 跑过的测试 + 还差什么；不列编译产物和日志 */
+function ChangesDelivery({ m, ctx }: { m: Message; ctx: Ctx }) {
+  return (
+    <>
+      <Say><Markdown text={m.content} /></Say>
+      <ChangesCard m={m} ctx={ctx} />
+    </>
+  );
+}
+
+/** 驻场队员自己回的话：用他的头像，附这一轮的改动 */
+function TurnReply({ m, ctx }: { m: Message; ctx: Ctx }) {
+  const wid = m.meta?.worker_id || "";
+  return (
+    <>
+      <div className="turn-reply sel" data-worker={wid}><Markdown text={m.content} /></div>
+      {m.meta?.changes && <ChangesCard m={m} ctx={ctx} turn />}
+    </>
+  );
+}
+
+function ChangesCard({ m, ctx, turn }: { m: Message; ctx: Ctx; turn?: boolean }) {
+  const ch = m.meta!.changes!;
+  const report = m.meta?.artifact_id ? ctx.state.artifacts.find((x) => x.id === m.meta!.artifact_id) : undefined;
+  const open = (rel?: string) => m.task_id && ctx.onOpenChange?.(m.task_id, rel);
+  const shown = ch.files.slice(0, 8);
+  return (
+    <>
+      <div className={`chg-card ${ch.total ? "" : "nofiles"}`}>
+        {ch.total > 0 && (
+          <div className="chg-hd">
+            <span>{`${turn ? "这一轮" : ""}改了 ${ch.total} 个文件`}</span>
+            <span className="note">没提交</span>
+          </div>
+        )}
+        {shown.map((f) => (
+          <button key={f.path} className="chg-row" onClick={() => open(f.path)} title={f.path}>
+            <span className="mono p">{f.path}</span>
+            <span className="mono n">
+              {f.status === "A" && <em>新建</em>}
+              {f.status === "D" && <em>删除</em>}
+              {f.add != null && f.add > 0 && <span className="a">+{f.add}</span>}
+              {f.del != null && f.del > 0 && <span className="r">−{f.del}</span>}
+            </span>
+          </button>
+        ))}
+        {ch.files.length > shown.length && <div className="chg-more note">还有 {ch.files.length - shown.length} 个</div>}
+        {(ch.checks.length > 0 || ch.gaps.length > 0) && (
+          <div className="chg-ver">
+            {ch.checks.map((c) => (
+              <div key={c.cmd} className={c.ok ? "ok" : "bad"}>
+                {c.ok ? "✓" : "✗"} <span className="mono">{c.cmd}</span>{c.ok ? " 通过" : " 没通过"}
+              </div>
+            ))}
+            {ch.gaps.map((g) => <div key={g} className="gap">还差：{g}</div>)}
+          </div>
+        )}
+        <div className="chg-acts">
+          {ch.total > 0 && ctx.onOpenChange && <button className="btn sm p" onClick={() => open()}>看改动</button>}
+          {report && <button className="btn sm" onClick={() => ctx.onOpenFile(report)}>审查报告</button>}
+        </div>
+      </div>
+    </>
+  );
+}

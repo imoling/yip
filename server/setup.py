@@ -76,6 +76,12 @@ TOOLS = [
          "date": {"type": "string", "description": "某一天，YYYY-MM-DD，可不填"}}, []),
     _fn("read_url", "读取一个网页或微信公众号文章链接的正文内容（会自动用本机浏览器打开）。主人发了链接问里面写了什么、能不能做到时，先用它读完原文再回答",
         {"url": {"type": "string", "description": "完整网址，以 http:// 或 https:// 开头"}}, ["url"]),
+    _fn("quick_search", "快速联网搜索（查价格、查某商品在京东/淘宝有没有卖、查新闻或事实）。查电商商品时可直接用 site:item.jd.com 等限定站点，拿摘要就能回答，不必立项写报告",
+        {"query": {"type": "string", "description": "搜索关键词"},
+         "max_results": {"type": "integer", "description": "返回条数，默认 5"}}, ["query"]),
+    _fn("browser_login", "当 read_url 遇到登录墙（如京东/淘宝/小红书要求先登录）时，弹出可见浏览器窗口请主人扫码登录，登完直接返回登录后的页面内容",
+        {"url": {"type": "string", "description": "要打开的网址"},
+         "site": {"type": "string", "description": "网站名，比如 京东、淘宝"}}, ["url"]),
     _fn("set_persona", "改自己的人设卡：名字、怎么称呼主人、性格、和主人的关系、表情多少、对外自我介绍、白天要不要主动找主人。只传要改的",
         {"name": {"type": "string", "description": "主人给你起的名字，≤8 字"},
          "call_me": {"type": "string", "description": "怎么称呼主人，比如「老板」「王姐」「小李」；不称呼就传空串"},
@@ -325,6 +331,29 @@ async def call(name: str, args: dict) -> str:
             return f"没读出来：{e}"
         except Exception as e:  # noqa: BLE001
             return f"没读出来：{type(e).__name__}"
+    if name == "quick_search":
+        from .tools import Ctx, ToolError
+        q = str(args.get("query") or "").strip()
+        n = int(args.get("max_results") or 5)
+        try:
+            return await t_web.web_search(Ctx(task_id="chat", main_id="chat", worker_id="yip", workspace=settings.workspace()), q, max_results=n)
+        except ToolError as e:
+            return f"没搜到：{e}"
+        except Exception as e:  # noqa: BLE001
+            return f"没搜到：{type(e).__name__}"
+    if name == "browser_login":
+        from .tools import Ctx, ToolError
+        from .tools import browser as t_browser
+        if not t_browser.available():
+            return "本机没有可用的 Chrome 浏览器，没法弹窗登录"
+        url = str(args.get("url") or "").strip()
+        site = str(args.get("site") or "").strip()
+        try:
+            return await t_browser.browser_login(Ctx(task_id="chat", main_id="chat", worker_id="yip", workspace=settings.workspace()), url, site)
+        except ToolError as e:
+            return f"没打开登录页：{e}"
+        except Exception as e:  # noqa: BLE001
+            return f"没打开登录页：{type(e).__name__}"
     if name == "list_connectors":
         return list_connectors()
     if name == "add_connector":

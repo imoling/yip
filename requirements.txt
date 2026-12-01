@@ -15,9 +15,11 @@ openpyxl
 deepagents
 langchain-openai
 playwright
-pyobjc-framework-Quartz
-pyobjc-framework-ApplicationServices
-pyobjc-framework-Cocoa
+pyobjc-framework-Quartz; sys_platform == "darwin"
+pyobjc-framework-ApplicationServices; sys_platform == "darwin"
+pyobjc-framework-Cocoa; sys_platform == "darwin"
 pillow
 python-pptx
 pyyaml>=6
+lark-oapi>=1.4
+claude-agent-sdk>=0.2.189  # Claude Code 外部队员（官方 Agent SDK）

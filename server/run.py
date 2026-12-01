@@ -5,10 +5,10 @@
 
 环境变量（都由 Tauri 壳注入，单独跑时可不设）：
     SA_API_TOKEN   设了就校验所有 /api/* 请求的令牌
-    SA_DATA_DIR    数据目录；冻结后没设时用 ~/Library/Application Support/cn.imoling.yip
+    SA_DATA_DIR    数据目录；冻结后没设时用 ~/Library/Application Support/cn.imoling.yip（Windows 是 %APPDATA%\\cn.imoling.yip）
     SA_PARENT_PID  壳的 PID；它没了本进程也退出
 
-父进程监视的做法参照 OpenWorker（MIT）的 coworker/server/run.py。
+壳没了本进程跟着退出（父进程监视）。
 模块顶层只导入标准库：--run-script 每跑一次技能都会走这里，不能拖慢。
 """
 from __future__ import annotations
@@ -66,6 +66,8 @@ def _data_dir() -> Path | None:
     if raw:
         return Path(raw).expanduser().resolve()
     if frozen():
+        if sys.platform == "win32":
+            return Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / APP_ID
         return Path.home() / "Library" / "Application Support" / APP_ID
     return None  # 源码运行：沿用 db.py 的 <仓库>/data
 

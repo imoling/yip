@@ -52,5 +52,19 @@
   "file-keeper": [
     "document-to-markdown",
     "document-asset-organization"
+  ],
+  "video-editor": [
+    "video-cut"
+  ],
+  "content-writer": [
+    "article-script"
+  ],
+  "copyeditor": [
+    "copyedit-check"
+  ],
+  "solution-architect": [
+    "solution-blueprint",
+    "consulting-analysis",
+    "diagram"
   ]
 }

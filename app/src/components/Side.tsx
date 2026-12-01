@@ -1,9 +1,10 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 import type { Settings } from "../types";
+import { Art, type ArtName } from "./Art";
 import { Icon } from "./Icon";
 import icon from "../assets/icon.webp";
 
-export type View = "chat" | "records" | "members" | "memory" | "automations" | "skills" | "connectors";
+export type View = "chat" | "studio" | "records" | "members" | "memory" | "automations" | "skills" | "connectors";
 
 interface Props {
   view: View;
@@ -13,23 +14,21 @@ interface Props {
   onSettings: () => void;
 }
 
-const ITEMS: [View, string, string][] = [
-  ["chat", "chat", "对话"],
-  ["records", "list", "记录"],
-  ["members", "team", "队员"],
-  ["memory", "brain", "记忆"],
-];
-const MORE: [View, string, string][] = [
-  ["automations", "timer", "跟进与定时"],
-  ["skills", "skill", "技能"],
-  ["connectors", "plug", "连接器"],
+// 三组：干活的地方 / 回看 / Yip 的家底（人、会什么、接了什么、记得什么）
+// 每项两套图标：线条（Icon）和毛绒（Art），按设置里的「图标」显示一套
+const GROUPS: [View, string, ArtName, string, string?][][] = [
+  [["chat", "chat", "chat", "对话", "⌘1"], ["studio", "folder", "folder", "项目", "⌘2"], ["automations", "target", "target", "目标", "⌘3"]],
+  [["records", "list", "list", "记录", "⌘4"]],
+  [["members", "team", "team", "队员"], ["skills", "skill", "skill", "技能"], ["connectors", "plug", "plug", "连接器"], ["memory", "brain", "memory", "记忆"]],
 ];
 
 export function Side({ view, waiting, settings, onView, onSettings }: Props) {
   const st = settings?.status;
-  const btn = ([v, ic, label]: [View, string, string]) => (
-    <button key={v} className={`nb ${view === v ? "on" : ""}`} onClick={() => onView(v)} title={label} aria-label={label}>
+  const btn = ([v, ic, art, label, key]: [View, string, ArtName, string, string?]) => (
+    <button key={v} className={`nb ${view === v ? "on" : ""}`} onClick={() => onView(v)} title={key ? `${label} ${key}` : label} aria-label={label}>
       <Icon name={ic} />
+      <Art name={art} size={26} />
+      <span className="nbl">{label}</span>
       {v === "chat" && waiting > 0 && <span className="badge">{waiting}</span>}
     </button>
   );
@@ -39,12 +38,14 @@ export function Side({ view, waiting, settings, onView, onSettings }: Props) {
         <img src={icon} alt="" />
         <b>Yip</b>
       </div>
-      {ITEMS.map(btn)}
-      <div className="sep" />
-      {MORE.map(btn)}
+      {GROUPS.map((g, i) => (
+        <div key={i} className="nbg">{i > 0 && <div className="sep" />}{g.map(btn)}</div>
+      ))}
       <span className="sp" data-tauri-drag-region />
-      <button className="nb" onClick={onSettings} title="设置" aria-label="设置">
+      <button className="nb" onClick={onSettings} title="设置 ⌘," aria-label="设置">
         <Icon name="gear" />
+        <Art name="gear" size={26} />
+        <span className="nbl">设置</span>
       </button>
       <button
         className={`mdl ${st?.state === "ok" ? "ok" : st?.state === "error" ? "error" : ""}`}

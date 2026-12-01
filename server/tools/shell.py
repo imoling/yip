@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from .. import artifacts
@@ -17,6 +18,8 @@ _PATH: str | None = None
 
 def login_path() -> str:
     global _PATH
+    if _PATH is None and sys.platform == "win32":  # Windows 没有登录 shell，PATH 就用系统的
+        _PATH = os.environ.get("PATH", "")
     if _PATH is None:
         try:
             shell = os.environ.get("SHELL") or "/bin/zsh"
@@ -79,7 +82,7 @@ async def run_shell(ctx: Ctx, command: str, timeout: int = 120) -> str:
     ctx.workspace.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "PATH": login_path()}
     if node_path():
-        env["NODE_PATH"] = ":".join(x for x in (os.environ.get("NODE_PATH", ""), node_path()) if x)
+        env["NODE_PATH"] = os.pathsep.join(x for x in (os.environ.get("NODE_PATH", ""), node_path()) if x)
     before = _snapshot(ctx.workspace)
     proc = await asyncio.create_subprocess_shell(
         command, cwd=str(ctx.workspace), env=env,

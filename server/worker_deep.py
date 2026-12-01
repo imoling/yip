@@ -310,6 +310,9 @@ async def build_agent(s: dict, counters: dict):
     from .worker import escalate
     daily, up = escalate(s)
     counters.update(up)
+    mod = settings.managed(settings.resolve(daily)["provider"])
+    if mod:  # 本机应用管的服务没开时先拉起，ChatOpenAI 建好后地址和密钥就定了
+        await mod.ensure()
     agent = create_deep_agent(
         model=_model(daily), tools=[_wrap(t, ctx) for t in tools], system_prompt=system_prompt(card, s, skills),
         backend=_backend(ctx), interrupt_on=gated or None, checkpointer=SAVER,

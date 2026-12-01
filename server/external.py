@@ -73,7 +73,7 @@ SPECS: list[ExternalSpec] = [
         default_cmd=["agy", "acp"],
         env_key="GEMINI_API_KEY",
         default_auth="cli",
-        safety_note="仅调用本机官方 agy acp 进程，不读取或代理任何登录凭证；重度自动化建议改填密钥。",
+        safety_note="只跑默认 agent；项目里的自定义 agent 按 4 倍扣配额，Yip 不会用",
         install_hint="需本机已安装 agy（1.5+ 版本）并完成 agy login",
         avatar="ext-agy",
     ),
@@ -103,23 +103,23 @@ SPECS: list[ExternalSpec] = [
     ExternalSpec(
         id="ext-codex",
         name="Codex",
-        protocol="cli",
+        protocol="app-server",
         status="ready",
         introduction="OpenAI Codex 编程智能体，擅长高质量代码生成、单元测试与精确补丁修复。",
         capabilities=[{
             "name": "代码生成与审查",
-            "description": "直接调用本机官方 codex exec 引擎完成编码、测试与修 Bug",
+            "description": "通过本机官方 codex app-server 完成编码、测试与修 Bug",
             "skills": [{"id": "acp-codex", "name": "精准编码与测试", "description": "按规格写代码、补测试并排查缺陷"}],
         }],
         inputs="功能规格、报错信息或目标代码文件",
         deliverable="干净的代码改动、测试通过记录与简要说明",
         personality=["代码干净", "重视单测", "遵守约束"],
         binary="codex",
-        default_cmd=["codex", "exec", "--skip-git-repo-check", "-"],
+        default_cmd=["codex", "app-server"],
         install_cmd="npm install -g @openai/codex",
         env_key="OPENAI_API_KEY",
         default_auth="api_key",
-        safety_note="推荐填入密钥以零风险运行；也可复用本机官方 Codex 登录态（仅限个人交互使用）。",
+        safety_note="在 Codex 沙箱里只写项目文件夹，越界的命令和改动逐条问你；密钥模式用 Yip 单独的 Codex 目录，不碰你的登录",
         install_hint="需本机已安装 codex（npm install -g @openai/codex）",
         avatar="ext-codex",
     ),
@@ -218,12 +218,12 @@ SPECS: list[ExternalSpec] = [
     ExternalSpec(
         id="ext-claude-code",
         name="Claude Code",
-        protocol="cli",
+        protocol="sdk",
         status="ready",
         introduction="Anthropic 官方编程智能体，擅长复杂架构重构与长上下文代码理解。",
         capabilities=[{
             "name": "复杂代码工程",
-            "description": "直接调用本机官方 claude -p 引擎完成架构与代码重构",
+            "description": "通过官方 Claude Agent SDK 完成架构与代码重构",
             "skills": [{"id": "acp-claude", "name": "架构与重构", "description": "跨模块深度分析与重构"}],
         }],
         inputs="仓库上下文与重构目标",
@@ -234,8 +234,8 @@ SPECS: list[ExternalSpec] = [
         install_cmd="npm install -g @anthropic-ai/claude-code",
         env_key="ANTHROPIC_API_KEY",
         default_auth="api_key",
-        safety_note="Anthropic 对订阅凭证风控极严，强烈建议仅使用 ANTHROPIC_API_KEY 密钥模式。",
-        install_hint="需本机已安装 claude（npm install -g @anthropic-ai/claude-code）",
+        safety_note="Anthropic 不允许第三方应用用 claude.ai 订阅登录，用本机登录态有封号风险；建议填 ANTHROPIC_API_KEY",
+        install_hint="Yip 自带 Claude Agent SDK；本机装了 claude 会优先用本机的",
         avatar="ext-claude-code",
     ),
     ExternalSpec(
@@ -289,6 +289,17 @@ SPECS: list[ExternalSpec] = [
 BY_ID: dict[str, ExternalSpec] = {s.id: s for s in SPECS}
 
 
+def add_spec(spec: ExternalSpec, own_env: tuple[str, ...] = ()) -> None:
+    """本机私有扩展追加一个外部队员，排在 Muse 前面。"""
+    if spec.id in BY_ID:
+        return
+    at = next((i for i, x in enumerate(SPECS) if x.id == "ext-muse"), len(SPECS))
+    SPECS.insert(at, spec)
+    BY_ID[spec.id] = spec
+    if own_env:
+        ENV_OWN_PREFIX[spec.id] = own_env
+
+
 def _path() -> Path:
     return db.DATA_DIR / "external_agents.json"
 
@@ -339,10 +350,29 @@ def probe(spec_id: str, custom_cmd: str = "") -> dict:
         parts = shlex.split(raw_cmd)
         if not parts:
             return {"installed": False, "path": "", "cmd": [], "reason": "启动命令为空"}
+        if spec_id == "ext-agy" and any(p in ("--agent", "-a") or p.startswith("--agent=") for p in parts[1:]):
+            return {"installed": False, "path": "", "cmd": [], "reason": "不能带 --agent：自定义 agent 按 4 倍扣配额"}
         exe = _find_bin(parts[0])
         if not exe:
             return {"installed": False, "path": "", "cmd": [], "reason": f"找不到命令：{parts[0]}"}
         return {"installed": True, "path": exe, "cmd": [exe, *parts[1:]], "reason": "已检测到自定义命令"}
+
+    if spec.protocol == "sdk":
+        ok, why = _sdk_ready()
+        if not ok:
+            return {"installed": False, "path": "", "cmd": [], "reason": why}
+        if spec.app_bins:  # 借本机应用自带的 claude 跑的队员：只用它带的，不用本机或 SDK 的
+            from . import apps
+            exe = next((c for c in spec.app_bins if _find_bin(c)), "")
+            if not exe:
+                return {"installed": False, "path": "", "cmd": [], "reason": f"本机没装 {spec.name}"}
+            why = apps.PREFLIGHT[spec_id]() if spec_id in apps.PREFLIGHT else ""
+            if why:
+                return {"installed": False, "path": exe, "cmd": [], "reason": why}
+            return {"installed": True, "path": exe, "cmd": [exe], "reason": f"已检测到 {spec.name}"}
+        local = _find_bin(spec.binary)  # 本机装了 claude 就用本机的（自己会更新），没有用 SDK 自带的
+        return {"installed": True, "path": local or "claude-agent-sdk", "cmd": [local] if local else [],
+                "reason": "已检测到本机命令" if local else "用 SDK 自带的 Claude Code"}
 
     if spec.alt_binary:
         alt = _find_bin(spec.alt_binary)
@@ -464,9 +494,18 @@ async def check_connection(spec_id: str, custom_cmd: str | None = None) -> dict:
     cur = get_entry(spec_id)
     cmd_str = cur["command"] if custom_cmd is None else str(custom_cmd or "").strip()
     pr = probe(spec_id, cmd_str)
-    if not pr["installed"] or not pr["cmd"]:
+    proto = protocol_of(spec_id, pr["cmd"])
+    if not pr["installed"] or (not pr["cmd"] and proto != "sdk"):
         ok, msg = False, pr["reason"]
-    elif spec.protocol == "cli":
+    elif proto == "app-server":
+        from . import settings, worker_codex
+        ws = settings.workspace().resolve()
+        ws.mkdir(parents=True, exist_ok=True)
+        ok, msg = await worker_codex.check(spec_id, pr["cmd"], ws)
+    elif proto == "sdk":
+        from . import worker_claude
+        ok, msg = await worker_claude.check(spec_id, pr["cmd"][0] if pr["cmd"] else "")
+    elif proto == "cli":
         # 原生 CLI 模式：直接运行 --version 验证二进制完整可用，毫秒级返回
         exe = pr["cmd"][0]
         try:
@@ -556,17 +595,94 @@ async def assist_install(spec_id: str) -> dict:
     return {"ok": ok, "message": msg, "output": out[-1200:], "item": public_item(spec)}
 
 
+# 外部队员只拿到这些环境变量：跑命令要的基础环境、代理和证书；别家的密钥、令牌一律不给
+ENV_PASS = {
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "TMPDIR", "TZ", "COLORTERM",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "SSH_AUTH_SOCK", "__CF_USER_TEXT_ENCODING",
+}
+ENV_PASS_PREFIX = ("LC_", "XDG_")
+# 各家自己的配置目录、开关（不含密钥）：认这一家的才给这一家
+ENV_OWN_PREFIX = {
+    "ext-agy": ("AGY_", "ANTIGRAVITY_"),
+    "ext-codex": ("CODEX_HOME",),
+    "ext-claude-code": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_"),
+    "ext-hermes": ("HERMES_",),
+    "ext-pi": ("PI_",),
+    "ext-openclaw": ("OPENCLAW_",),
+    "ext-grok": ("GROK_",),
+    "ext-workbuddy": ("CODEBUDDY_HOME",),
+    "ext-muse": ("MUSE_",),
+}
+SECRET_ENV = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+
+
+def _codex_env_keys() -> set[str]:
+    """Codex 的 config.toml 里自定义模型服务、连接器点名要的环境变量（env_key / bearer_token_env_var），照给。"""
+    import re
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        txt = (home / "config.toml").read_text("utf-8")
+    except OSError:
+        return set()
+    return set(re.findall(r'(?m)^\s*(?:env_key|bearer_token_env_var)\s*=\s*"([A-Za-z_][A-Za-z0-9_]*)"', txt))
+
+
 def runtime_env(spec_id: str) -> dict[str, str]:
-    """构造传给外部 ACP 子进程的环境变量：保留基础环境，按配置注入密钥。"""
+    """传给外部队员子进程的环境变量：白名单，不整份继承。
+
+    只给基础环境、代理证书和这一家自己的配置；这一家的密钥只在「密钥模式」下给。
+    本机登录模式下连本家的密钥也不给：shell 里恰好有 ANTHROPIC_API_KEY 时，Claude Code 会悄悄改走按量计费。
+    """
     spec = BY_ID[spec_id]
     cfg = get_entry(spec_id)
-    env = dict(os.environ)
+    own = ENV_OWN_PREFIX.get(spec_id, ())
+    passing = set(_codex_env_keys()) if spec_id == "ext-codex" else set()
+    env = {k: v for k, v in os.environ.items()
+           if k in ENV_PASS or k in passing or k.startswith(ENV_PASS_PREFIX)
+           or (own and k.startswith(own) and not any(s in k.upper() for s in SECRET_ENV))}
     extra = os.pathsep.join(str(d) for d in EXTRA_BIN_DIRS if d.exists())
     if extra:
         env["PATH"] = f"{extra}{os.pathsep}{env.get('PATH', '')}"
-    if spec.env_key and cfg["api_key"]:
-        env[spec.env_key] = cfg["api_key"]
+    if spec.env_key and cfg["auth_mode"] == "api_key":
+        key = cfg["api_key"] or os.environ.get(spec.env_key, "")
+        if key:
+            env[spec.env_key] = key
     return env
+
+
+def agy_custom_agents(folder: Path) -> list[str]:
+    """项目里的 Antigravity 自定义 agent（.agents/agents/*.md）。agy 1.5.17 起它们和它们的子 agent 按 4 倍扣配额。"""
+    d = Path(folder) / ".agents" / "agents"
+    if not d.is_dir():
+        return []
+    return sorted(p.stem for p in d.glob("*.md"))
+
+
+def protocol_of(spec_id: str, cmd: list[str] | None = None) -> str:
+    """这次实际走哪条路。主人自己填过老式命令（codex exec、claude -p）就照老路走，不硬改。"""
+    spec = BY_ID[spec_id]
+    cmd = cmd or []
+    if spec.protocol == "app-server" and cmd and "app-server" not in cmd:
+        return "cli"
+    if spec.protocol == "sdk" and len(cmd) > 1:
+        return "cli"
+    return spec.protocol
+
+
+def _sdk_ready() -> tuple[bool, str]:
+    try:
+        import claude_agent_sdk  # noqa: F401
+    except ImportError:
+        return False, "缺少 claude-agent-sdk"
+    return True, ""
+
+
+def blocked_env(spec_id: str) -> dict[str, str]:
+    """进程环境里会被子进程继承、但白名单不给的密钥类变量，置成空串（给只能「追加」环境变量的 SDK 用）。"""
+    keep = runtime_env(spec_id)
+    return {k: "" for k in os.environ if k not in keep and any(s in k.upper() for s in SECRET_ENV)}
 
 
 def to_worker_cards() -> list[WorkerCard]:

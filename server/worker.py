@@ -18,12 +18,13 @@ import asyncio
 import json
 import os
 import random
+from pathlib import Path
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from . import db, events, llm, memory, settings, team, textsim, verify
+from . import context_file, db, events, guard, llm, memory, settings, team, textsim, verify
 from .tools import Ctx, Tool, ToolError
 from .tools import ask as t_ask
 from .tools import files as t_files
@@ -59,6 +60,9 @@ class WorkerState(TypedDict, total=False):
     team_seen: int            # 小队频道里看到第几条了
     stuck: int                # 连着几轮工具全报错（卡住了）
     pro: bool                 # 已经换成难活模型
+    call_hist: list[dict]     # 最近工具调用指纹（安全阀打转检测）
+    budget_bonus: int         # 主人加额放宽的 Token 额度
+    force_finish: bool        # 主人选择“先交现有成果”
     # deep 模式（worker_deep.py）
     inbox: list[str]          # 下次进 Deep Agent 要塞进去的话（返工意见、复查请求）
     wait: list[int]           # 等人放行的 approvals id
@@ -84,11 +88,16 @@ def _main_of(task_id: str) -> dict:
 
 def ctx_of(s: WorkerState) -> Ctx:
     main = _main_of(s["task_id"])
+    pp = (main.get("project_path") or "").strip()
+    ws = Path(pp).expanduser().resolve() if pp else settings.workspace()
     return Ctx(task_id=s["task_id"], main_id=main.get("id", s["task_id"]), worker_id=s["worker_id"],
-               workspace=settings.workspace(), constraints=list(s.get("constraints") or []))
+               workspace=ws, constraints=list(s.get("constraints") or []))
 
 
 async def load_context(s: WorkerState) -> dict:
+    main = _main_of(s["task_id"])
+    if main.get("id"):
+        context_file.pull_user_edits(main["id"])
     t = db.task(s["task_id"]) or {}
     cons = list(t.get("constraints") or [])
     out: dict = {"constraints": cons}
@@ -149,11 +158,41 @@ def _relay(me: dict) -> str:
 def system_prompt(card, s: WorkerState, skills) -> str:
     y = settings.yip()
     main = _main_of(s["task_id"])
+    in_project = bool((main.get("project_path") or "").strip())
+    ws_dir = Path(main["project_path"]).expanduser().resolve() if in_project else settings.workspace()
     folder = (main.get("title") or "").replace("/", "-").strip()
     me = db.task(s["task_id"]) or {}
     title = (me.get("title") or "结果").replace("/", "-")
     mine = card.name.replace(" ", "")  # 笔记文件名带队员名：「整理成果-报告撰写员.md」，不用 A、B 代号
     cons = s.get("constraints") or []
+    is_light = not me.get("hard") and (not me.get("parent_id") or len(db.children(me["parent_id"])) <= 1)
+    if in_project:
+        from . import project
+        ctx_rel = project.context_file_rel(ws_dir)
+        is_code_proj = project.project_kind(str(ws_dir)) == "code"
+        ws_rules = (
+            f"- 当前处于项目工作台模式，工作目录是 {ws_dir}，所有文件工具与命令都直接定位在这里；请原地读写目录里的文件，不要额外套建任务名子文件夹\n"
+            + ("" if is_light else f"- 开工先 list_dir「.」看清目录现有结构（`{ctx_rel}` 里有项目最新上下文与约束）；接着已有文件改，不要另起一套\n")
+        )
+        code_rule = "- 代码、脚本、剪辑输出或网页直接写进当前目录合适的位置；写完自己检查能不能跑，有命令行就跑一下\n"
+        doc_rule = (
+            f"- 当前是软件工程代码仓：不要在代码仓里新建额外的 Markdown 汇报文件或工作笔记（如「{title}-{mine}.md」），"
+            f"除非主人明确要求写文档（如 README / 设计文档）；工程结构与开发约定直接更新到「{ctx_rel}」，"
+            "代码修改直接改源码并验证，最后在回复里简明交代改了哪些文件、跑了什么命令与结果；"
+            "编译出的可执行文件、日志、补丁这类临时东西放到 `.yip/tmp/`，不要留在仓库里\n"
+            if is_code_proj else
+            f"- 文字类结果（需求、调研、测试报告、审查意见）写成 Markdown：「{title}-{mine}.md」（或直接按目录现有规范命名）；写完不要整篇复述\n"
+        )
+    else:
+        ws_rules = (
+            f"- 工作文件夹是 {ws_dir}，文件工具的路径都相对它；这件事的项目文件夹是「{folder}/」，大家都在里面干活\n"
+            + ("" if is_light else f"- 开工先 list_dir「{folder}」看看已经有什么（`{context_file.FILENAME}` 里有项目最新上下文与约束）；接着前面的人的文件改，不要另起一套\n")
+        )
+        code_rule = (
+            f"- 代码、网页这类能运行的东西直接写进项目文件夹（网页入口是「{folder}/index.html」，双击能打开，不依赖构建和联网）；"
+            "写完要自己检查一遍能不能跑，有命令行就跑一下\n"
+        )
+        doc_rule = f"- 文字类结果（需求、调研、测试报告、审查意见）写成 Markdown：「{folder}/{title}-{mine}.md」；写完不要整篇复述\n"
     parts = [
         card.prompt[:4000],
         f"## 这次的活（今天是 {verify.today()}）\n{s['goal']}",
@@ -161,24 +200,24 @@ def system_prompt(card, s: WorkerState, skills) -> str:
         ("## 验收标准（交付后会逐条检查，不过会退回返工）\n" + "\n".join(f"- {a}" for a in me.get("accept") or []))
         if me.get("accept") else "",
         "## 必须遵守的要求（后来的说了算）\n" + ("\n".join(f"- {c}" for c in cons) if cons else "无"),
+        f"## 前任交接单（直接接着做，不要推倒重来）\n{me['handoff_note']}" if me.get("handoff_note") else "",
         _relay(me),
         team.roster(me),
         "## 工作方式\n"
-        f"- 工作文件夹是 {settings.workspace()}，文件工具的路径都相对它；这件事的项目文件夹是「{folder}/」，大家都在里面干活\n"
-        f"- 开工先 list_dir「{folder}」看看已经有什么；接着前面的人的文件改，不要另起一套\n"
-        "- 「附件/」里的文件只有任务里点名了才看\n"
+        + ws_rules
+        + ("- 这是一件轻量单兵任务：直奔主题，拿到事实或完成目标就立刻交付，不要为了走流程额外去列目录、加载重型报告模板、截图或写长篇报告（除非主人明确要求写文档或截图）\n" if is_light else "")
+        + "- 「附件/」里的文件只有任务里点名了才看\n"
         "- 公开信息先 web_search 再 web_fetch 看原文；只写查到的事实，不编数字，查不到写【待补充】\n"
         "- 报告、对比和文字类文档默认只写 Markdown（.md），不要额外生成 Word；只有主人或所用技能明确要求 PPT / Word / Excel / PDF 时，"
         "才用 make_pptx / make_docx / make_xlsx / make_pdf 直接生成对应格式（给了 Word 等真文件就不用再另写一份同内容的 .md）；"
         "不要自己写脚本；读这类文件用 read_file\n"
         "- web_fetch 读不出来、要点按钮翻页、要登录才能看的网站，用 browser_open 打开，按编号 browser_click / browser_type；"
-        "遇到登录页用 browser_login 请主人登录，不要自己猜账号密码；要网页截图用 browser_open 打开再 browser_screenshot，不要自己写脚本开浏览器\n"
+        "查京东、淘宝、小红书等平台商品或评价时，先用 web_search 搜公开商品页（如 site:item.jd.com）；如果仍被登录墙拦住，立刻调用 browser_login 弹出登录窗口请主人扫码，登完接着查，不要直接放弃让主人自己去 App 搜；不要自己猜账号密码；要网页截图用 browser_open 打开再 browser_screenshot，不要自己写脚本开浏览器\n"
         "- 要操作 Mac 上的应用（备忘录、日历、Finder…）：computer_open 打开，computer_look 看界面，按编号 computer_click / computer_type；"
         "每一步都会先问主人，所以步骤要少、要准\n"
-        f"- 代码、网页这类能运行的东西直接写进项目文件夹（网页入口是「{folder}/index.html」，双击能打开，不依赖构建和联网）；"
-        f"写完要自己检查一遍能不能跑，有命令行就跑一下\n"
-        f"- 文字类结果（需求、调研、测试报告、审查意见）写成 Markdown：「{folder}/{title}-{mine}.md」；写完不要整篇复述\n"
-        "- 日期：原文只写了月日、或者说「明天」「下周三」，年份和具体哪天按今天的日期推；写星期几前用 run_shell 跑 python3 -c 算一下，不要猜\n"
+        + code_rule
+        + doc_rule
+        + "- 日期：原文只写了月日、或者说「明天」「下周三」，年份和具体哪天按今天的日期推；写星期几前用 run_shell 跑 python3 -c 算一下，不要猜\n"
         f"- 最多 {int(y['max_rounds'])} 轮工具调用；够交付了就停\n"
         "- 遇到关键方向拿不准、有 2 到 5 个方案要主人拍板时，用 ask_user 出选项卡片让主人点一下再继续\n"
         "- 最后一条回复不调工具，用 3 到 6 行说清：做了什么、交了哪些文件、怎么用、还有什么没做好",
@@ -215,10 +254,41 @@ def escalate(s: dict) -> tuple[bool, dict]:
     return False, {"pro": True}
 
 
+WEB_TOOLS = {"web_fetch", "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_scroll", "browser_back"}
+
+
+def compact_messages(messages: list[dict], *, keep_recent_web: int = 2) -> list[dict]:
+    """发给模型前的滑动瘦身：只保留最近 N 次网页/浏览器工具的完整返回，更早的大段网页内容自动折叠为摘要，避免越跑越慢、Token 爆炸。"""
+    call_name: dict[str, str] = {}
+    for m in messages:
+        if m.get("role") == "assistant":
+            for c in m.get("tool_calls") or []:
+                cid = c.get("id")
+                fn = (c.get("function") or {}).get("name")
+                if cid and fn:
+                    call_name[cid] = fn
+    web_indices = [
+        i for i, m in enumerate(messages)
+        if m.get("role") == "tool" and call_name.get(m.get("tool_call_id") or "") in WEB_TOOLS and len(str(m.get("content") or "")) > 500
+    ]
+    to_fold = set(web_indices[:-keep_recent_web]) if len(web_indices) > keep_recent_web else set()
+    if not to_fold:
+        return messages
+    out = []
+    for i, m in enumerate(messages):
+        if i in to_fold:
+            raw = str(m.get("content") or "")
+            head = raw[:320].rstrip()
+            out.append({**m, "content": f"【已读网页摘要（历史内容已自动折叠，原长 {len(raw)} 字）】\n{head}…"})
+        else:
+            out.append(m)
+    return out
+
+
 async def agent(s: WorkerState) -> dict:
     card = registry.get(s["worker_id"]) or registry.general()
     tools, skills = await toolset(card, s)
-    msgs = [{"role": "system", "content": system_prompt(card, s, skills)}] + s["messages"]
+    msgs = [{"role": "system", "content": system_prompt(card, s, skills)}] + compact_messages(s["messages"])
     last = s["step"] >= int(settings.yip()["max_rounds"])
     if last:
         msgs.append({"role": "user", "content": "工具轮数用完了，不要再调工具，按现有信息直接交付。"})
@@ -229,10 +299,14 @@ async def agent(s: WorkerState) -> dict:
                                  fast=daily)
     if not _alive(s):
         raise asyncio.CancelledError()
+    used_now = int(reply.pop("_usage", 0) or 0)
+    if used_now > 0:
+        cur = db.task(s["task_id"]) or {}
+        db.update("tasks", s["task_id"], tokens_used=int(cur.get("tokens_used") or 0) + used_now)
     calls = reply.get("tool_calls") or []
     if reply.get("content") and calls:
         events.event(s["task_id"], "thought", reply["content"][:300])
-    out = {"messages": s["messages"] + [reply], "pending": calls, **up}
+    out = {"messages": s["messages"] + [reply], "pending": calls, "force_finish": False, **up}
     if not calls:
         out["result"] = reply.get("content") or ""
     return out
@@ -252,11 +326,56 @@ def _approval(s: WorkerState, call: dict) -> dict | None:
 
 
 async def gate(s: WorkerState) -> dict:
-    """要问人的调用落一条 approvals 记录（按 call id 去重），有没定的就停住等。"""
+    """要问人的调用落一条 approvals 记录（按 call id 去重），有没定的就停住等。先跑安全阀（预算 + 打转检测）。"""
     card = registry.get(s["worker_id"]) or registry.general()
     tools, _ = await toolset(card, s)
     by = {t.name: t for t in tools}
     main = _main_of(s["task_id"])
+    me = db.task(s["task_id"]) or {}
+
+    # 1. 安全阀检查：单任务 Token 预算 & 原地打转
+    base_limit = int(me.get("token_limit") or 0) or int(settings.yip().get("max_task_tokens") or 0)
+    eff_limit = (base_limit + int(s.get("budget_bonus") or 0)) if base_limit > 0 else 0
+    hit = guard.check_budget(int(me.get("tokens_used") or 0), eff_limit) or guard.check_loop(s.get("call_hist") or [])
+    if hit and hit["kind"] == "budget" and settings.yip()["approval"] == "allow_all":
+        # 全部放行：Token 到上限只在过程里记一笔，额度自动加一档接着做；打转照常停
+        events.event(s["task_id"], "step", f"{hit['reason']}，全部放行下接着做")
+        extra = {"budget_bonus": int(s.get("budget_bonus") or 0) + max(30000, eff_limit // 2)}
+        hit = guard.check_loop(s.get("call_hist") or [])
+    else:
+        extra = {}
+    if hit:
+        gid = f"guard:{s.get('step', 0)}:{hit['kind']}"
+        grow = db.q1("SELECT * FROM approvals WHERE task_id=? AND run_id=? AND json_extract(args, '$.call_id')=?",
+                     (s["task_id"], s["run_id"], gid))
+        if not grow:
+            aid = db.insert(
+                "approvals", task_id=s["task_id"], main_id=main["id"], run_id=s["run_id"],
+                worker_id=s["worker_id"], tool="guard_pause",
+                args={"call_id": gid, "kind": hit["kind"], "reason": hit["reason"],
+                      "used_tokens": int(me.get("tokens_used") or 0), "limit": eff_limit},
+                summary=hit["reason"], risk="guard", status="pending", created_at=db.now(),
+            )
+            grow = db.q1("SELECT * FROM approvals WHERE id=?", (aid,))
+            events.event(s["task_id"], "approval", f"触发安全阀：{hit['reason']}", approval_id=aid)
+            events.publish("approval", grow)
+        if grow["status"] == "pending":
+            db.update("tasks", s["task_id"], note=f"已暂停：{hit['reason'][:40]}")
+            events.task_changed(s["task_id"])
+            interrupt({"approvals": [grow["id"]]})
+        if grow["status"] == "denied" or str(grow.get("answer") or "").strip() == "finish":
+            events.event(s["task_id"], "step", "主人选择先交现有成果")
+            return {"force_finish": True, "pending": [], "result": s.get("result") or f"已按主人要求暂停收口（{hit['reason']}）。"}
+        # 主人点「加额 / 换思路继续」
+        up_state: dict = {"call_hist": []}
+        if hit["kind"] == "budget":
+            up_state["budget_bonus"] = int(s.get("budget_bonus") or 0) + max(30000, eff_limit // 2)
+        else:
+            up_state["messages"] = s["messages"] + [{"role": "user", "content": (
+                f"【系统提醒】检测到你刚才{hit['reason']}。不要再重复同样的操作，换一种方法或者直接整理现有成果交付。"
+            )}]
+        return up_state
+
     policy = settings.yip()["approval"]
     grants = list((db.task(main["id"]) or {}).get("grants") or [])
     waiting = []
@@ -279,7 +398,7 @@ async def gate(s: WorkerState) -> dict:
         db.update("tasks", s["task_id"], note=f"等你允许：{waiting[0]['summary']}")
         events.task_changed(s["task_id"])
         interrupt({"approvals": [w["id"] for w in waiting]})
-    return {}
+    return extra
 
 
 async def tools_node(s: WorkerState) -> dict:
@@ -288,6 +407,7 @@ async def tools_node(s: WorkerState) -> dict:
     by = {t.name: t for t in tools}
     ctx = ctx_of(s)
     msgs = list(s["messages"])
+    hist = list(s.get("call_hist") or [])
     errs = 0
     for call in s.get("pending") or []:
         if not _alive(s):
@@ -295,8 +415,10 @@ async def tools_node(s: WorkerState) -> dict:
         name, args = call["function"]["name"], _args(call)
         tool = by.get(name)
         row = _approval(s, call)
+        call_err = False
         if not tool:
             result = f"没有叫 {name} 的工具"
+            call_err = True
         elif name == "ask_user" and row:
             if row["status"] == "denied":
                 result = "主人跳过了这个问题，按你最稳妥的方案直接继续。"
@@ -317,20 +439,24 @@ async def tools_node(s: WorkerState) -> dict:
             except ToolError as e:
                 result = f"出错：{e}"
                 errs += 1
+                call_err = True
                 events.event(s["task_id"], "tool_error", f"{tool.brief(args)} 没成功：{e}", tool=name)
             except TypeError as e:
                 result = f"参数不对：{e}"
+                call_err = True
             except Exception as e:  # noqa: BLE001
                 errs += 1
+                call_err = True
                 result = f"出错：{type(e).__name__}: {str(e)[:200]}"
                 events.event(s["task_id"], "tool_error", f"{tool.brief(args)} 没成功", tool=name, detail=str(e)[:300])
+        hist.append({"fp": guard.fingerprint(name, args), "tool": name, "error": call_err})
         msgs.append({"role": "tool", "tool_call_id": call["id"], "content": result})
     step = s["step"] + 1
     rounds = int(settings.yip()["max_rounds"])
     db.update("tasks", s["task_id"], progress=round(min(step / max(rounds, 1), 0.95), 3))
     events.task_changed(s["task_id"])
     stuck = (s.get("stuck") or 0) + 1 if s.get("pending") and errs == len(s["pending"]) else 0
-    return {"messages": msgs, "pending": [], "step": step, "stuck": stuck}
+    return {"messages": msgs, "pending": [], "step": step, "stuck": stuck, "call_hist": hist[-16:]}
 
 
 async def verify_node(s: WorkerState) -> dict:
@@ -340,6 +466,13 @@ async def verify_node(s: WorkerState) -> dict:
     tid, n = s["task_id"], s.get("reworks") or 0
     deep = s.get("mode") in ("deep", "acp")
     me = db.task(tid) or {}
+    if s.get("mode") == "acp":  # 外部队员自己会拆步骤、跑测试、自查：Yip 不再套一层验收
+        return {"verdict": None}
+    if me.get("resident"):  # 驻场：主人就在边上看着，只做机器检查，结果显示出来，不自动返工
+        r = await verify.review(tid, s.get("result") or "", model=False)
+        if not r["pass"]:
+            events.event(tid, "verify_failed", f"机器检查有 {len(r['problems'])} 个问题", problems=r["problems"])
+        return {"verdict": r}
     if me.get("parent_id") and any(k.get("return_to") == tid and k["status"] not in db.TERMINAL
                                    for k in db.children(me["parent_id"])):
         events.event(tid, "verify_later", "退回的问题还在改，等复查时再验收")
@@ -393,6 +526,8 @@ async def finish_agent(s: WorkerState) -> dict:
                        "score": v.get("score"), **({"later": True} if v.get("later") else {})} if v else None)
     events.event(s["task_id"], "done", f"{card.name} 交付了结果")
     events.task_changed(s["task_id"])
+    if me.get("parent_id"):
+        context_file.sync_write(me["parent_id"])
     return {"result": result}
 
 
@@ -471,6 +606,9 @@ async def finish_demo(s: WorkerState) -> dict:
     db.update("tasks", s["task_id"], result=result, progress=1.0, status="done", note="已完成")
     events.event(s["task_id"], "done", f"{card.name} 交付了结果")
     events.task_changed(s["task_id"])
+    me = db.task(s["task_id"]) or {}
+    if me.get("parent_id"):
+        context_file.sync_write(me["parent_id"])
     return {"result": result}
 
 
@@ -484,6 +622,10 @@ def route_demo(s: WorkerState) -> str:
 
 def route_agent(s: WorkerState) -> str:
     return "gate" if s.get("pending") else "finish_agent"
+
+
+def route_gate(s: WorkerState) -> str:
+    return "finish_agent" if s.get("force_finish") else "tools"
 
 
 def build(checkpointer):
@@ -508,7 +650,7 @@ def build(checkpointer):
     g.add_edge("acp", "verify")
     g.add_conditional_edges("agent", route_agent, {"gate": "gate", "finish_agent": "verify"})
     g.add_conditional_edges("verify", route_verify, {"load_context": "load_context", "finish_agent": "finish_agent"})
-    g.add_edge("gate", "tools")
+    g.add_conditional_edges("gate", route_gate, {"tools": "tools", "finish_agent": "finish_agent"})
     g.add_edge("tools", "load_context")
     g.add_edge("finish_agent", END)
     g.add_conditional_edges("act", route_demo, {"finish_demo": "finish_demo", "load_context": "load_context"})

@@ -12,7 +12,7 @@ from langgraph.types import interrupt
 
 from types import SimpleNamespace
 
-from . import artifacts, db, events, llm, memory, runner, settings, soul, verify
+from . import artifacts, context_file, db, events, llm, memory, runner, settings, soul, verify
 from .workers import match as matcher
 from .workers import registry
 
@@ -57,15 +57,20 @@ def _note(text: str = "") -> str:
     n = settings.yip().get("note")
     out = f"\n主人的偏好：{n}" if n else ""
     mem = memory.block(text, 6)
-    return out + (f"\n\n{mem}" if mem else "")
+    wf = memory.workflow_block(text, 5)
+    roster = "、".join(c.name for c in registry.active())
+    parts = [p for p in (out.strip(), mem, wf, f"## 当前在岗队员\n{roster}" if wf and roster else "") if p]
+    return ("\n\n" + "\n\n".join(parts)) if parts else ""
 
 
 PLAN_PROMPT = """把用户的任务拆成 1 到 4 个子任务，交给不同队员。最后的汇总不用拆，系统会做。今天是 {today}。
 - 互不依赖的子任务同时开工；要用到前面结果的，用 after 写上它前面那几个子任务的序号（从 0 数），等它们交了再开工
-- 做软件、网页、小游戏、脚本这类要交付能运行的东西：按接力拆，后一步 after 前一步。
-  单页小游戏、小工具、单个脚本这种小东西只拆两步：「写出完整可运行的版本」→「测试并修好问题」；
-  多页面、多模块的项目才拆成「需求和验收标准」→「写出完整可运行的版本」→「测试并修好问题」→「代码审查」，审查只列问题不改代码，验收标准写「问题按严重程度列清、指到文件和位置」；
-  「写出完整可运行的版本」只交给一个人做完，不要把界面、逻辑、音效拆给不同的人；网页类入口统一是 index.html，能直接双击打开，不依赖构建工具和联网
+- 写代码分三档，拿不准就选轻的：
+  1）直接做（默认）：在已有项目里修问题、改一处功能、加参数、写单个脚本或单页小工具，只拆 1 个，由同一个人看代码、改、自己跑测试；
+  2）做完看一眼：动到对外接口、配置格式、安全边界，或者明显要改 5 个以上文件，拆 2 个：「改好并跑通测试」→「代码审查」；
+  3）全流程：从零做新功能、新模块、多页面的新项目，或者主人说了要走全流程，才拆成「需求和验收标准」→「写出完整可运行的版本」→「测试并修好问题」→「代码审查」；
+  审查只列问题不改代码，验收标准写「问题按严重程度列清、指到文件和位置」；接力的后一步 after 前一步；
+  写代码只交给一个人做完，不要把界面、逻辑、音效拆给不同的人；网页类入口统一是 index.html，能直接双击打开，不依赖构建工具和联网
 - 所有人在同一个项目文件夹里干活，后面的人能看到前面的人写的文件
 - 简单的活拆 1 个就行，不要为了拆而拆：写一份通知、一封信、一页文档这种只拆 1 个，交付前队员自己会检查
 - 查资料、问情况（某个球队的战绩、某家公司的近况、某个政策是什么）：交给 1 个人查完写成一份报告；
@@ -74,7 +79,7 @@ PLAN_PROMPT = """把用户的任务拆成 1 到 4 个子任务，交给不同队
 - 除了写软件，不要单独拆「检查 / 核实 / 验证」这一步：队员交付前自己会检查，系统还会再验收一遍
 - 报告和文字整理默认交付 Markdown（.md），不要主动要求生成 Word；只有主人或技能明确要 Word / Excel / PPT / PDF 时，交付物才是那个格式的真文件（.docx / .xlsx / .pptx / .pdf），goal 和验收标准里写明文件名和格式；
   写内容和生成文件交给同一个人一步做完（队员有现成的生成工具），不要拆成「写稿」→「做成文件」两步，也不要同时交 Word 和 Markdown 两份
-- 主人用中文：处理文本、做界面的默认要支持中文（比如统计词频要能切中文），这类隐含要求写进验收标准
+- 主人用中文：处理文本、做界面的默认要支持中文，这类隐含要求写进验收标准；按词处理中文（统计词频、关键词、分词）要真的切成词：装了 jieba 就用它，没装就按单字或相邻两字切，不能把一整串连续汉字当成一个词，验收标准里写一条拿中文句子核对的
 再给这件事起个名字（≤12 字，名词短语，像文件名，比如「DeepSeek 与 Kimi 定价对比」）。
 每块标一下难不难（hard）：多文件的软件、要多方核对的调研、复杂的数据分析写 true，会换更强的模型做；
 写一份通知、查一个事实、单页小工具这类写 false。
@@ -103,8 +108,26 @@ def _after(x: dict, i: int) -> list[int]:
 
 
 async def _plan_call(s: SupervisorState, *, fast: bool) -> dict:
+    from . import project
+    main = db.task(s["main_id"]) or {}
+    proj = project.summary_for_plan(main.get("project_path") or "")
+    extra = (f"\n\n{proj}" if proj else "") + _note(s["goal"])
     return await asyncio.wait_for(llm.chat_json([{"role": "user", "content": PLAN_PROMPT.format(
-        today=verify.today(), goal=s["goal"], constraints=s["constraints"] or "无") + _note(s["goal"])}], fast=fast, timeout=45), 45)
+        today=verify.today(), goal=s["goal"], constraints=s["constraints"] or "无") + extra}], fast=fast, timeout=45), 45)
+
+
+LIGHT = re.compile(r"别(?:这么|太)重|不用(?:那么|这么)?(?:麻烦|重)|直接(?:改|做|修)|一个人(?:做|改|干)|不用(?:审|审查|测试员|走流程)|别走(?:全)?流程")
+
+
+def wants_light(goal: str, constraints: list[str] | None) -> bool:
+    """主人说了「别这么重」「直接改」：不管模型拆成几块，都并成一个人做。"""
+    return bool(LIGHT.search(" ".join([goal or "", *(constraints or [])])))
+
+
+def light_plan(goal: str, subs: list[dict]) -> dict:
+    accept = list(dict.fromkeys(a for x in subs for a in x.get("accept") or []))[:4]
+    return {"title": subs[0]["title"], "goal": goal, "steps": max(x.get("steps", DEFAULT_STEPS) for x in subs),
+            "after": [], "hard": any(x.get("hard") for x in subs), "accept": accept}
 
 
 async def plan(s: SupervisorState) -> dict:
@@ -140,23 +163,42 @@ async def plan(s: SupervisorState) -> dict:
             subs = None
     if subs is None:
         subs = rule_plan(s["goal"])
+    if len(subs) > 1 and wants_light(s["goal"], s["constraints"]):
+        subs = [light_plan(s["goal"], subs)]
     events.event(s["main_id"], "planned", f"拆成 {len(subs)} 个子任务")
     return {"subtasks": subs}
 
 
 async def match(s: SupervisorState) -> dict:
+    from . import project
     main = db.task(s["main_id"]) or {}
     if main.get("worker_id") and registry.get(main["worker_id"]):
         wid = main["worker_id"]
         return {"subtasks": [{**st, "worker_id": wid, "reason": "你指定的"} for st in s["subtasks"]]}
-    res = await matcher.match(s["subtasks"])
-    return {"subtasks": [{**st, **m} for st, m in zip(s["subtasks"], res)]}
+    pref = project.squad_for(main.get("project_path") or "")
+    res = await matcher.match(s["subtasks"], goal=s["goal"], preferred_ids=pref)
+    subs = [{**st, **m} for st, m in zip(s["subtasks"], res)]
+    return {"subtasks": whole_to_external(subs, s["goal"])}
 
 
-def human_plan(lines: list[dict]) -> str:
-    """派活时说的那句话：像人一样，不报「分几步」「几个子任务」。同时做的说「分头」，接力的说「接着」。"""
+def whole_to_external(subs: list[dict], goal: str) -> list[dict]:
+    """接力里有外部队员（Codex、Antigravity 这类自己会拆步骤、跑测试、自查的）：整件交给它，前后不再接测试员、审查员。"""
+    if len(subs) < 2 or not any(x.get("after") for x in subs):
+        return subs
+    ext = next((x for x in subs if (registry.get(x.get("worker_id") or "") or SimpleNamespace(kind="")).kind == "acp"), None)
+    if not ext:
+        return subs
+    one = light_plan(goal, subs)
+    return [{**one, "title": ext["title"], "worker_id": ext["worker_id"], "reason": "外部队员自己会拆步骤和自查，整件交给它"}]
+
+
+def human_plan(lines: list[dict], *, code: bool = False) -> str:
+    """派活时说的那句话：像人一样，不报「分几步」「几个子任务」。同时做的说「分头」，接力的说「接着」。
+    code=True 是在代码工程目录里：一个人做说「改完跑一遍测试」，开发加审查说「改完让谁看一眼」。"""
     if len(lines) == 1:
-        return f"好，交给{lines[0]['worker']}，弄好叫你"
+        return f"好，交给{lines[0]['worker']}，" + ("改完跑一遍测试" if code else "弄好叫你")
+    if code and len(lines) == 2 and lines[1]["after"] and "审" in lines[1]["title"]:
+        return f"好，交给{lines[0]['worker']}，改完让{lines[1]['worker']}看一眼"
     pos = {x["label"]: i for i, x in enumerate(lines)}
     level: list[int] = []
     for x in lines:
@@ -274,8 +316,19 @@ async def dispatch(s: SupervisorState) -> dict:
                       "reason": st["reason"], "after": [lines[j]["label"] for j in st.get("after") or [] if j < len(lines)]})
         ids.append(tid)
     db.update("tasks", mid, status="running", note="执行中")
+    context_file.sync_write(mid)
     events.event(mid, "dispatched", f"派发 {len(ids)} 个子任务")
-    events.message(mid, "assistant", human_plan(lines), kind="plan", items=lines)
+    from . import codechange, project
+    main_row = db.task(mid) or {}
+    pp = main_row.get("project_path") or ""
+    code = bool(pp) and project.project_kind(pp) == "code"
+    if code:
+        codechange.ensure_tmp(Path(pp))
+    if code and not main_row.get("code_base"):  # 开工前拍快照，收尾时比出这件事改了什么；推翻重跑沿用第一次的
+        base = await asyncio.to_thread(codechange.snapshot, Path(pp))
+        if base:
+            db.update("tasks", mid, code_base=base)
+    events.message(mid, "assistant", human_plan(lines, code=code), kind="plan", items=lines)
     r = runner.get()
     for tid, st in zip(ids, s["subtasks"]):
         if not st.get("after"):
@@ -363,7 +416,9 @@ def deliverables(made: list[dict], goal: str) -> list[dict]:
         suf = Path(a["path"]).suffix.lower()
         return (0 if suf in want else 1 if suf in OFFICE else 2 if a["name"].lower() == "index.html"
                 else 3 if suf in (".md", ".csv", ".txt", ".html") else 4)
-    out = [a for a in made if not (has_office and Path(a["path"]).suffix.lower() in SCRIPT)]
+    from . import artifacts
+    out = [a for a in made if not (has_office and Path(a["path"]).suffix.lower() in SCRIPT)
+           and not artifacts.is_partial(Path(a["path"]))]  # 老记录里的下载中间文件也不列
     return sorted(out, key=rank)
 
 
@@ -386,7 +441,7 @@ async def summarize(s: SupervisorState) -> dict:
                         + ("\n\n".join(docs) + "\n\n" if docs else "")
                         + f"<sub>{card.name if card else k['worker_id']}</sub>")
     body = "\n\n".join(sections)
-    folder = settings.workspace() / (main["title"].replace("/", "-").strip() or mid)
+    folder = context_file.project_dir(mid)
     live = {mid} | {k["id"] for k in kids}  # 推翻前那一轮的队员已经删了，他们写的文件不算这次的交付
     made = [a for a in artifacts.listing(mid) if Path(a["path"]).exists() and a["task_id"] in live]
     files = sorted({str(Path(a["path"]).relative_to(folder)) if Path(a["path"]).is_relative_to(folder) else a["name"]
@@ -401,7 +456,37 @@ async def summarize(s: SupervisorState) -> dict:
     has_doc_file = any(Path(a["path"]).suffix.lower() in {".docx", ".pdf"} for a in others)
     if report and (has_doc_file or (others and artifacts.is_note(report["name"]))):
         report = None  # 已交 Word/PDF 成品时不再同时附 .md 报告；交图片、网页等时队员自己的笔记也不列给主人
-    if report or others:  # 有报告、或者交的是能直接用的东西：直接交付，不再让模型另写一份汇总文档
+    from . import project
+    in_code_project = bool((main.get("project_path") or "").strip()) and project.project_kind(main["project_path"]) == "code"
+    wants_doc = bool(re.search(r"文档|报告|方案|简报|README|CHANGELOG|markdown|\.md", main.get("goal") or "", re.I))
+    # 代码工程目录下，除非主人明确要求写文档，否则不要额外在代码仓里硬写「xxx.md」汇总报告污染 Git
+    extra: dict = {}
+    if in_code_project and not wants_doc:
+        # 代码工程交「改动」：改了哪些文件、各加减几行、跑过的测试；编译产物、补丁、日志不交。审查意见有的话附一份报告
+        from . import codechange
+        root = Path(main["project_path"])
+        changed = await asyncio.to_thread(codechange.changes, root, main.get("code_base") or "")
+        junk = [c for c in changed if codechange.is_junk(root / c["path"])]
+        changed = [c for c in changed if c not in junk]
+        if not changed and not junk:  # 不是 git 仓库或没拍到快照：按队员写过的源码文件列
+            changed = [{"path": f, "add": None, "del": None, "status": "M"} for f in files
+                       if not codechange.is_junk(root / f) and Path(f).suffix.lower() not in DOCS][:30]
+        codechange.clean_tmp(root)
+        ran = codechange.checks(kids, lambda tid: db.q("SELECT type, payload FROM task_events WHERE task_id=? ORDER BY id", (tid,)))
+        review = next((a for a in made if Path(a["path"]).suffix.lower() == ".md"
+                       and "审" in ((db.task(a["task_id"]) or {}).get("title") or "")), None)
+        text = "\n\n".join(f"**{k['title']}**\n{(k['result'] or '已完成').strip()}" for k in kids) or "已完成"
+        report_text = text
+        gaps = await goal_check(main, all_kids, [c["path"] for c in changed] or files, text)
+        if gaps:
+            text += "\n\n还差：\n" + "\n".join(f"- {g}" for g in gaps)
+        db.update("tasks", mid, artifact=review["path"] if review else None, result=text, progress=1.0,
+                  note=f"做完了，还差 {len(gaps)} 处" if gaps else "已完成", verdict={"pass": not gaps, "problems": gaps})
+        events.event(mid, "summarized", f"改了 {len(changed)} 个文件")
+        aid, give, report = (review["id"] if review else None), [], review
+        extra = {"changes": {"files": changed[:50], "total": len(changed), "checks": ran, "gaps": gaps[:4],
+                               "junk": [c["path"] for c in junk][:10]}}
+    elif report or others:  # 有报告、或者交的是能直接用的东西：直接交付，不再让模型另写一份汇总文档
         # 最后一个人已经写好了报告（或者交的是能直接用的东西）：不再让模型重写一遍汇总（要一分钟）
         text = f"# {main['title']}\n\n" + "\n\n".join(f"## {k['title']}\n{k['result'] or ''}" for k in kids)
         report_text = Path(report["path"]).read_text("utf-8", errors="replace") if report else text
@@ -442,7 +527,10 @@ async def summarize(s: SupervisorState) -> dict:
     entry = next((a for a in give if a["name"].lower() == "index.html"), None)
     say = await brief(main, report_text, gaps, entry is not None, bool(aid))
     if not say:  # 快模型没回：按模板说
-        if gaps:
+        if extra:
+            last = re.sub(r"\s+", " ", (kids[-1]["result"] or "") if kids else "").strip()[:200]
+            say = (f"改完了，还差 {len(gaps)} 处：" + "；".join(gaps[:2])) if gaps else (last or "改完了")
+        elif gaps:
             say = f"做完了，但还差 {len(gaps)} 处：" + "；".join(gaps[:2]) + ("；详细的在报告里" if aid else "")
         elif entry:
             say = "做完了，打开 index.html 就能用"
@@ -452,8 +540,8 @@ async def summarize(s: SupervisorState) -> dict:
             say = "做完了"
     if s.get("again"):
         say = "改好了，" + say
-    events.message(mid, "assistant", say, kind="file", final=True, files=[a["id"] for a in give],
-                   **({"artifact_id": aid} if aid else {}))
+    events.message(mid, "assistant", say, kind="changes" if extra else "file", final=True, files=[a["id"] for a in give],
+                   **({"artifact_id": aid} if aid else {}), **extra)
     db.update("tasks", mid, status="done")  # 交付那句话说完才算做完
     for d in db.q("SELECT id FROM decisions WHERE task_id=? AND status='pending_confirm'", (mid,)):
         db.update("decisions", d["id"], status="cancelled")
@@ -462,7 +550,9 @@ async def summarize(s: SupervisorState) -> dict:
         from . import goals as _goals
         _goals.record_progress(main["goal_id"], say, task_id=mid)
     events.task_changed(mid)
-    if any((k.get("verdict") or {}).get("later") and not k.get("reviewed") for k in all_kids):
+    # 只有多子任务或标记为 hard 的复杂工程才做交后后台细看，简单单兵活做完直接交，不鸡蛋里挑骨头返工
+    need_post = len(all_kids) > 1 or any(k.get("hard") for k in all_kids)
+    if need_post and any((k.get("verdict") or {}).get("later") and not k.get("reviewed") for k in all_kids):
         asyncio.create_task(post_review(mid))  # 先交了：模型评审在后台跑
     return {"artifacts": [a["path"] for a in give] + ([report["path"]] if report else [])}
 
@@ -585,14 +675,15 @@ def rule_memories(mid: str) -> list[dict]:
 
 
 async def memorize(s: SupervisorState) -> dict:
+    from . import project
     mid = s["main_id"]
+    main = db.task(mid) or {}
+    decs = db.q("SELECT utterance, intent, final_action, overridden FROM decisions WHERE task_id=?", (mid,))
     mems = rule_memories(mid)
     if llm.configured():
         try:
-            main = db.task(mid)
-            decs = db.q("SELECT utterance, intent, final_action, overridden FROM decisions WHERE task_id=?", (mid,))
             r = await llm.chat_json(fast=True, messages=[{"role": "user", "content": MEM_PROMPT.format(
-                goal=main["goal"], decisions=json.dumps(decs, ensure_ascii=False), summary=(main["result"] or "")[:3000])}],
+                goal=main["goal"], decisions=json.dumps(decs, ensure_ascii=False), summary=(main.get("result") or "")[:3000])}],
                 timeout=30)
             got = [m for m in r.get("memories", []) if m.get("kind") in ("conclusion", "state", "lesson", "preference") and m.get("content")]
             if got:
@@ -601,6 +692,14 @@ async def memorize(s: SupervisorState) -> dict:
             pass
     for m in mems:
         memory.add(m["kind"], m["content"], source="job", task_id=mid, worker_id=m.get("worker_id"), confirmed=0)
+    # 目录工作台任务：把项目专属的架构认知、踩坑与规矩自动沉淀回 .yip/CONTEXT.md（Self-Improving）
+    if main.get("project_path"):
+        asyncio.create_task(project.evolve_context_bg(
+            main["project_path"],
+            goal=main.get("goal") or "",
+            result=main.get("result") or "",
+            decisions=decs,
+        ))
     events.event(mid, "memorized", f"沉淀 {len(mems)} 条记忆")
     events.task_changed(mid)
     return {"memories": mems}

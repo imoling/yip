@@ -4,13 +4,16 @@
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from . import db, events
 
-KIND = {".md": "doc", ".txt": "doc", ".docx": "doc", ".pdf": "doc", ".html": "doc",
+KIND = {".md": "doc", ".txt": "doc", ".docx": "doc", ".pdf": "doc", ".html": "doc", ".srt": "doc",
         ".csv": "sheet", ".tsv": "sheet", ".xlsx": "sheet", ".xls": "sheet", ".json": "sheet",
-        ".pptx": "slides", ".ppt": "slides", ".key": "slides"}
+        ".pptx": "slides", ".ppt": "slides", ".key": "slides",
+        ".mp4": "media", ".mov": "media", ".mkv": "media", ".webm": "media", ".mp3": "media", ".m4a": "media", ".wav": "media",
+        ".py": "code", ".ts": "code", ".tsx": "code", ".js": "code", ".jsx": "code", ".rs": "code", ".go": "code"}
 
 
 def kind_of(p: Path) -> str:
@@ -31,6 +34,8 @@ def preview(p: Path, n: int = 2) -> str:
 def record(ctx, path: Path, *, announce: bool = False) -> int:
     """ctx 只要有 task_id / main_id / worker_id。返回产物 id。"""
     path = Path(path)
+    if _code_junk(ctx, path) or is_partial(path):
+        return 0
     size = path.stat().st_size if path.exists() else 0
     row = db.q1("SELECT * FROM artifacts WHERE path=?", (str(path),))
     pv = preview(path)
@@ -50,6 +55,24 @@ def record(ctx, path: Path, *, announce: bool = False) -> int:
     events.event(ctx.task_id, "artifact", f"写入 {path.name}", artifact_id=aid)
     events.publish("artifact", {"id": aid})
     return aid
+
+
+_PARTIAL = re.compile(r"\.f\d{2,4}\.(?:mp4|webm|m4a|mp3|opus|mkv)$|\.(?:part|ytdl|temp)$|\.part-Frag\d+$|\.temp\.\w+$", re.I)
+
+
+def is_partial(path: Path) -> bool:
+    """下载器、转码器的中间文件（yt-dlp 分开下的画面 / 声音轨、没下完的 .part）不当产物；下完合并后它们本来也会被删掉。"""
+    return bool(_PARTIAL.search(Path(path).name))
+
+
+def _code_junk(ctx, path: Path) -> bool:
+    """代码工程里的日志、补丁、编译产物不当产物：改动按 git 算，这些只是中间物。"""
+    from . import codechange, project
+    if not codechange.is_junk(path):
+        return False
+    main = db.task(getattr(ctx, "main_id", None) or "") or {}
+    pp = main.get("project_path") or ""
+    return bool(pp) and project.project_kind(pp) == "code"
 
 
 def listing(main_id: str | None = None) -> list[dict]:

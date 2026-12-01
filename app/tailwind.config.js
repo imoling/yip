@@ -1,6 +1,6 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 // 颜色都指向 styles.css 里的 CSS 变量，深浅色只在一处定义。
-// 写法借自 OpenWorker（MIT）的 surfaces/gui/tailwind.config.js：用 color-mix 让 bg-accent/15 这类透明度写法可用。
+// 用 color-mix 让 bg-accent/15 这类透明度写法可用。
 const tok = (name) => ({ opacityValue }) =>
   opacityValue === undefined
     ? `var(${name})`

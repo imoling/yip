@@ -59,26 +59,40 @@ async def read_file(ctx: Ctx, path: str) -> str:
 
 
 async def write_file(ctx: Ctx, path: str, content: str) -> str:
+    from .. import project
     p = inside(ctx, path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content or "", "utf-8")
-    artifacts.record(ctx, p)
-    return f"已写入 {p.relative_to(ctx.workspace)}（{p.stat().st_size} 字节）"
+    conflict = project.mark_write_start(p, ctx.task_id, ctx.worker_id)
+    if conflict:
+        raise ToolError(conflict)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content or "", "utf-8")
+        artifacts.record(ctx, p)
+        return f"已写入 {p.relative_to(ctx.workspace)}（{p.stat().st_size} 字节）"
+    finally:
+        project.mark_write_end(p, ctx.task_id)
 
 
 async def edit_file(ctx: Ctx, path: str, old: str, new: str) -> str:
+    from .. import project
     p = inside(ctx, path)
     if not p.is_file():
         raise ToolError(f"没有这个文件：{path}")
-    text = p.read_text("utf-8")
-    n = text.count(old)
-    if n == 0:
-        raise ToolError("没找到要替换的原文")
-    if n > 1:
-        raise ToolError(f"原文出现了 {n} 次，多带点上下文让它唯一")
-    p.write_text(text.replace(old, new, 1), "utf-8")
-    artifacts.record(ctx, p)
-    return f"已修改 {p.relative_to(ctx.workspace)}"
+    conflict = project.mark_write_start(p, ctx.task_id, ctx.worker_id)
+    if conflict:
+        raise ToolError(conflict)
+    try:
+        text = p.read_text("utf-8")
+        n = text.count(old)
+        if n == 0:
+            raise ToolError("没找到要替换的原文")
+        if n > 1:
+            raise ToolError(f"原文出现了 {n} 次，多带点上下文让它唯一")
+        p.write_text(text.replace(old, new, 1), "utf-8")
+        artifacts.record(ctx, p)
+        return f"已修改 {p.relative_to(ctx.workspace)}"
+    finally:
+        project.mark_write_end(p, ctx.task_id)
 
 
 def _size(a: dict) -> str:

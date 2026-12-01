@@ -15,7 +15,8 @@ export const AVATAR_IDS = [
 const DEFAULT: Record<string, string> = {
   "requirements-analyst": "business", developer: "coder", tester: "inspector", "code-reviewer": "teacher",
   "meeting-secretary": "support", "document-clerk": "accountant", "report-assistant": "marketer", "ppt-designer": "designer",
-  "file-keeper": "generic-1",
+  "file-keeper": "generic-1", "video-editor": "extra-3", "content-writer": "extra-2", "copyeditor": "generic-2",
+  "solution-architect": "extra-1",
 };
 const SPARE = AVATAR_IDS.filter((k) => !["intel-researcher", "data-analyst", "report-writer", "general-assistant", "mail-assistant"].includes(k));
 

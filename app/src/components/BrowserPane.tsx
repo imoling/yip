@@ -36,7 +36,9 @@ const SPECIAL_KEYS = new Set([
   "Home", "End", "PageUp", "PageDown",
 ]);
 
-export function BrowserPane({ onClose, onError }: { onClose: () => void; onError: (m: string) => void }) {
+export function BrowserPane({ jumpUrl, onClearJump, onClose, onError }: {
+  jumpUrl?: string | null; onClearJump?: () => void; onClose: () => void; onError: (m: string) => void;
+}) {
   const [st, setSt] = useState<BrowserState>({
     open: false, url: "", title: "", headed: false, who: "",
     viewport: { w: 1280, h: 800 }, tabs: [], action: null,
@@ -46,6 +48,14 @@ export function BrowserPane({ onClose, onError }: { onClose: () => void; onError
   const [connected, setConnected] = useState(false);
   const [hasFrame, setHasFrame] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [forceBuiltIn, setForceBuiltIn] = useState(false);
+
+  useEffect(() => {
+    if (jumpUrl) {
+      setForceBuiltIn(false);
+      setAddr(jumpUrl);
+    }
+  }, [jumpUrl]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -55,6 +65,9 @@ export function BrowserPane({ onClose, onError }: { onClose: () => void; onError
   const vpRef = useRef({ w: 1280, h: 800 });
   const editingRef = useRef(false);
   editingRef.current = editing;
+  const hadTabsRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   function send(msg: Record<string, unknown>) {
     const ws = wsRef.current;
@@ -103,6 +116,14 @@ export function BrowserPane({ onClose, onError }: { onClose: () => void; onError
           img.src = `data:image/jpeg;base64,${m.data}`;
         } else if (m.type === "state" && m.data) {
           const d = m.data as BrowserState;
+          const had = hadTabsRef.current;
+          hadTabsRef.current = (d.tabs?.length || 0) > 0;
+          if (had && !hadTabsRef.current) {  // 网页都关了：右栏跟着收起，不留一张空白页
+            setSt(d);
+            setHasFrame(false);
+            onCloseRef.current();
+            return;
+          }
           setSt(d);
           if (d.viewport) vpRef.current = d.viewport;
           if (!editingRef.current) setAddr(d.url || "");
@@ -166,9 +187,26 @@ export function BrowserPane({ onClose, onError }: { onClose: () => void; onError
   function openUrl(raw: string) {
     const u = raw.trim();
     if (!u) return;
+    onClearJump?.();
+    setForceBuiltIn(false);
     setLoading(true);
     setEditing(false);
     send({ type: "navigate", url: u });
+  }
+
+  async function openExternal(overrideUrl?: string) {
+    const raw = (overrideUrl || jumpUrl || addr || st.url || "").trim();
+    const fallback = (window as unknown as { __yipLastUrl?: string }).__yipLastUrl || "";
+    // 若当前页已被重定向到风控/频控拦截页，优先用主人刚才点的原始链接在系统浏览器打开
+    let target = /frequent|reason=403|passport|login|punish|baxia|waf/i.test(raw) && fallback ? fallback : raw;
+    if (!target || target === "about:blank") return;
+    if (!/^https?:\/\//i.test(target)) target = `https://${target}`;
+    try {
+      await api("/api/browser/open_external", { body: { url: target } });
+    } catch {
+      const w = window.open(target, "_blank", "noopener,noreferrer");
+      if (!w) onError("没打开系统浏览器，请重启下后端后再试");
+    }
   }
 
   async function toggleHeaded() {
@@ -195,6 +233,10 @@ export function BrowserPane({ onClose, onError }: { onClose: () => void; onError
     }
   }
 
+  const curUrl = (st.url || addr || "").trim();
+  const isBlocked = !forceBuiltIn && /(?:pc-frequent|frequent-pro|reason=403|punish|baxia|sec\.taobao|\/waf\/|captcha|anti-?bot|riskcontrol)/i.test(curUrl);
+  const jumpTarget = jumpUrl || (isBlocked ? ((window as unknown as { __yipLastUrl?: string }).__yipLastUrl || curUrl) : "");
+  const showJumpPage = Boolean(jumpTarget) && !forceBuiltIn;
   const action = st.action;
   const box = action?.box;
   const boxStyle = box && vpRef.current.w > 0 && vpRef.current.h > 0 ? {
@@ -246,16 +288,54 @@ export function BrowserPane({ onClose, onError }: { onClose: () => void; onError
         />
         <button
           type="button"
+          className="icon-btn"
+          disabled={!(jumpTarget || addr || st.url)}
+          onClick={() => openExternal()}
+          title="用系统默认浏览器打开"
+        >
+          <Icon name="globe" size={14} />
+        </button>
+        <button
+          type="button"
           className={`icon-btn ${st.headed ? "on" : ""}`}
           onClick={toggleHeaded}
-          title={st.headed ? "收回后台" : "在 Chrome 窗口打开"}
+          title={st.headed ? "收回后台" : "弹出内置 Chrome 窗口"}
         >
           <Icon name="external" size={14} />
         </button>
       </form>
 
       <div className="bstage" ref={stageRef}>
-        {st.open ? (
+        {showJumpPage ? (
+          <div className="bempty" style={{ textAlign: "center" }}>
+            <Icon name="globe" size={30} />
+            <div style={{ color: "var(--ink)", fontWeight: 600, fontSize: 15 }}>
+              目标站点限制内置预览
+            </div>
+            <div className="sel" style={{ fontSize: 12, wordBreak: "break-all", opacity: 0.78, maxWidth: "100%" }}>
+              {jumpTarget}
+            </div>
+            <button type="button" className="btn p" onClick={() => openExternal(jumpTarget)}>
+              在系统浏览器中打开
+            </button>
+            <button
+              type="button"
+              className="lk"
+              style={{ fontSize: 12 }}
+              onClick={() => {
+                setForceBuiltIn(true);
+                if (jumpUrl) {
+                  const u = jumpUrl;
+                  onClearJump?.();
+                  setLoading(true);
+                  send({ type: "navigate", url: u });
+                }
+              }}
+            >
+              仍要在内置浏览器查看
+            </button>
+          </div>
+        ) : st.open ? (
           <>
             <canvas
               ref={canvasRef}

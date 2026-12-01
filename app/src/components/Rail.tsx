@@ -33,6 +33,7 @@ export function WorkLine({ t, state, workers, menuable, onError, onChanged }: {
   t: Task; state: AppState; workers: Worker[]; menuable?: boolean; onError: (m: string) => void; onChanged: () => void;
 }) {
   const [menu, setMenu] = useState(false);
+  const [pick, setPick] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ wid: string; progress: number } | null>(null);
   const w = workers.find((x) => x.id === t.worker_id);
   const hold = waitingFor(state, t);
@@ -42,15 +43,25 @@ export function WorkLine({ t, state, workers, menuable, onError, onChanged }: {
   const done = Math.floor(t.progress * 5);
   const canMove = menuable && ["running", "pending", "waiting", "failed"].includes(t.status) && !hold;
 
-  async function assign(wid: string, ok = false) {
+  async function assign(wid: string, mode: "handoff" | "restart" = "handoff", ok = false) {
     setMenu(false);
+    setPick(null);
     try {
-      const r = await api<{ need_confirm?: boolean; progress?: number }>(`/api/tasks/${t.id}/assign`, { body: { worker_id: wid, confirm: ok } });
+      const r = await api<{ need_confirm?: boolean; progress?: number }>(`/api/tasks/${t.id}/assign`, { body: { worker_id: wid, mode, confirm: ok } });
       if (r.need_confirm) return setConfirm({ wid, progress: r.progress || 0 });
       setConfirm(null);
       onChanged();
     } catch (e) {
       onError(`改派失败：${(e as Error).message}`);
+    }
+  }
+
+  function pickWorker(wid: string) {
+    if (t.status === "running" && t.progress > 0) {
+      setMenu(false);
+      setPick(wid);
+    } else {
+      assign(wid, "handoff");
     }
   }
 
@@ -89,19 +100,28 @@ export function WorkLine({ t, state, workers, menuable, onError, onChanged }: {
         <div className="menu" role="menu">
           {t.assign_reason && <div className="why">{t.assign_reason}</div>}
           {workers.filter((x) => x.enabled && x.id !== t.worker_id).map((x) => (
-            <button key={x.id} role="menuitem" onClick={() => assign(x.id)}>
+            <button key={x.id} role="menuitem" onClick={() => pickWorker(x.id)}>
               <img src={avatarOf(x.id, workers)} alt="" />
               {x.name}
             </button>
           ))}
         </div>
       )}
+      {pick && (
+        <div className="confirm-line">
+          交给{workers.find((x) => x.id === pick)?.name || "新队员"}：
+          <span className="sp" />
+          <button className="btn sm" onClick={() => setPick(null)}>取消</button>
+          <button className="btn sm" onClick={() => assign(pick, "restart")}>从头重做</button>
+          <button className="btn sm p" onClick={() => assign(pick, "handoff")}>接着做</button>
+        </div>
+      )}
       {confirm && (
         <div className="confirm-line">
-          已跑 {pct(confirm.progress)}，改派会丢弃
+          已跑 {pct(confirm.progress)}，从头重做会丢弃
           <span className="sp" />
           <button className="btn sm" onClick={() => setConfirm(null)}>不改了</button>
-          <button className="btn sm d" onClick={() => assign(confirm.wid, true)}>确认改派</button>
+          <button className="btn sm d" onClick={() => assign(confirm.wid, "restart", true)}>确认重做</button>
         </div>
       )}
     </div>

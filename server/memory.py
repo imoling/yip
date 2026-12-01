@@ -16,11 +16,13 @@ import re
 
 from . import db, events, llm, textsim
 
-KINDS = {"persona": "关于 Yip", "preference": "偏好", "fact": "关于你", "conclusion": "结论", "lesson": "经验", "state": "进展"}
+KINDS = {"persona": "关于 Yip", "preference": "偏好", "fact": "关于你", "workflow": "协作套路",
+         "conclusion": "结论", "lesson": "经验", "state": "进展"}
 ALWAYS = ("persona", "preference", "fact")
 REMEMBER = re.compile(r"^(?:请)?(?:帮我)?(?:记住|记一下|记下|记着|别忘了)[：:，,\s]*(.+)$", re.S)
 HINT = re.compile(r"我是|我叫|我在|我们公司|我负责|我喜欢|我不喜欢|我习惯|以后|今后|每次|总是|不要再|别再|偏好|记得"
-                  r"|你叫|叫你|你的名字|你就叫|你是|称呼|喊你|你说话|你的口吻|语气|别叫")
+                  r"|你叫|叫你|你的名字|你就叫|你是|称呼|喊你|你说话|你的口吻|语气|别叫"
+                  r"|先让|再让|先给|再给|交给|分工|协作|套路|流程|过一遍|审查|复查")
 # 助理这边答应了改称呼 / 改做法，也值得提炼
 AGREED = re.compile(r"叫我|称呼我|以后我会|我会记住|记住了|好的，我(会|以后)|没问题，以后")
 NAME = re.compile(r"(?:叫|名字是|称呼)(?:我|你)?(?:为)?[「“\"']?([\u4e00-\u9fa5A-Za-z]{1,8})[」”\"']?")
@@ -96,12 +98,31 @@ def block(text: str, n: int = 8) -> str:
     return f"## 你记得的事（主人教过你的，照着做；和这次要求冲突时以这次为准）\n{lines}"
 
 
+def workflow_block(goal: str = "", limit: int = 5) -> str:
+    """协作套路（workflow 记忆）：优先按和当前目标的相关度排序，供拆活与派活遵循。"""
+    rows = listing("workflow")
+    if not rows:
+        return ""
+    said = textsim.grams(goal or "")
+    ranked = sorted(rows, key=lambda m: (-len(said & textsim.grams(m["content"])), -(m.get("updated_at") or m.get("created_at") or 0)))
+    picked = ranked[:limit]
+    ids = ",".join(str(m["id"]) for m in picked)
+    db.ex(f"UPDATE memories SET used_at=? WHERE id IN ({ids})", (db.now(),))
+    lines = "\n".join(f"- {m['content']}" for m in picked)
+    return "## 主人定下的小队协作套路（命中同类任务时严格按此先后顺序拆活与派活）\n" + lines
+
+
 def explicit(text: str) -> str | None:
     m = REMEMBER.match(text.strip())
     return m.group(1).strip() if m else None
 
 
+WORKFLOW_HINT = re.compile(r"(?:先让|再让|先给|再给|先派|再派|分工|协作套路|派活|交给.{1,10}(?:做|写|查|审|处理)|再由.{1,10}(?:审|查|改|汇总))")
+
+
 def guess_kind(content: str) -> str:
+    if WORKFLOW_HINT.search(content or ""):
+        return "workflow"
     if re.search(r"^你|叫你|你的名字|你说话|Yip", content):
         return "persona"
     return "fact" if re.search(r"^我(是|叫|在|们|负责)|我的", content) else "preference"
@@ -140,9 +161,10 @@ def assistant_name() -> str:
 
 EXTRACT = """下面是主人和助理的一来一回。把以后用得上的东西提炼出来；没有就返回空数组。
 - persona：主人对助理本身的要求——给它起的名字、怎么称呼、说话口吻（例：「主人给我起名叫茉莉」）
+- workflow：主人对小队分工与配合顺序的长期规矩（例：「写代码的活先让 Antigravity 实现，再让代码审查员过一遍」）
 - preference：主人希望以后怎么做事（格式、习惯、不要做什么）
 - fact：主人是谁、在哪、做什么
-只记主人明确说出来、或者助理已经答应的，不猜；一条一句话。只输出 JSON：{{"memories": [{{"kind": "persona|preference|fact", "content": "…"}}]}}
+只记主人明确说出来、或者助理已经答应的，不猜；一条一句话。只输出 JSON：{{"memories": [{{"kind": "persona|workflow|preference|fact", "content": "…"}}]}}
 
 主人：{text}
 助理：{reply}"""

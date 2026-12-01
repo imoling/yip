@@ -11,6 +11,10 @@
   "meeting-secretary": "办公小队",
   "document-clerk": "办公小队",
   "report-assistant": "办公小队",
-  "ppt-designer": "办公小队",
-  "file-keeper": "办公小队"
+  "ppt-designer": "创作小队",
+  "file-keeper": "办公小队",
+  "video-editor": "创作小队",
+  "content-writer": "创作小队",
+  "copyeditor": "创作小队",
+  "solution-architect": "调研小队"
 }

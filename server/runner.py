@@ -48,13 +48,14 @@ class Runner:
         return self._sem
 
     # ---------- worker ----------
-    async def start(self, task_id: str) -> str:
+    async def start(self, task_id: str, *, preserve_progress: bool = False) -> str:
         await self.cancel(task_id)
         t = db.task(task_id)
         run_id = uuid.uuid4().hex[:8]
         self.void_approvals(task_id)
-        db.update("tasks", task_id, run_id=run_id, status="running", progress=0, thread_id=f"task:{task_id}",
-                  note="排队等开工", result=None)
+        init_prog = min(float(t.get("progress") or 0), 0.9) if preserve_progress else 0
+        db.update("tasks", task_id, run_id=run_id, status="running", progress=init_prog, thread_id=f"task:{task_id}",
+                  note="接力开工" if preserve_progress else "排队等开工", result=None)
         events.task_changed(task_id)
         cons = list(t["constraints"] or [])
         state = {
@@ -111,6 +112,10 @@ class Runner:
                 self.runs.pop(task_id, None)
         t = db.task(task_id)
         if t and t["run_id"] == run_id and t["status"] in TERMINAL:
+            if t.get("resident"):  # 驻场模式：这一轮做完，队员自己回一句，不叫 Supervisor 汇总
+                from . import resident
+                await resident.turn_done(t)
+                return
             if t.get("redeliver") and t.get("parent_id"):  # 后台细看退回的改好了：再交一版
                 db.update("tasks", task_id, redeliver=0)
                 from .graph import redeliver
@@ -173,7 +178,7 @@ class Runner:
             card = registry.get(nxt[0]["worker_id"])
             me = registry.get(t["worker_id"])
             who = "" if card and me and card.id == me.id else (card.name if card else "")
-            events.message(t["parent_id"], "assistant", f"{t['title']}好了，{who}接着{nxt[0]['title']}")
+            events.message(t["parent_id"], "assistant", f"{t['title']}好了，{who}接着{nxt[0]['title']}", kind="relay")
 
     async def plan_go(self, main_id: str) -> None:
         """计划模式：主人说开工。"""

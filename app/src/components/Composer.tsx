@@ -8,20 +8,32 @@ import { pickFolder } from "../tauri";
 import type { Worker } from "../types";
 import { size } from "../util";
 import { avatarOf } from "./Avatar";
+import yipIcon from "../assets/icon.webp";
 import { Icon } from "./Icon";
 
 export interface ComposerHandle {
   focus: () => void;
   fill: (text: string) => void;
+  append: (snippet: string) => void;
 }
 
 interface Props {
   sending: boolean;
   error: string;
   workspace: string;
+  defaultWorkspace?: string;
+  recentWorkspaces?: string[];
   connectors: number;
   workers: Worker[];
+  preferredWorkerIds?: string[];
+  projectFiles?: string[];
+  projectMode?: boolean;
   tray?: ReactNode;
+  /** 驻场选择器：value 是选中的队员 id，"yip" 表示 Yip 派活；talking 是这个目录里还在聊的队员和轮数 */
+  resident?: { value: string; talking: Record<string, number>; onChange: (wid: string) => void };
+  /** 选中的驻场队员正在干活：发送键变成停下 */
+  running?: boolean;
+  onStop?: () => void;
   onSend: (text: string, attachments: number[]) => Promise<boolean>;
   onFolderChanged: () => void;
   onFolderSettings: () => void;
@@ -36,16 +48,17 @@ export const MODES: [Mode, string, string][] = [
   ["allow_all", "全部放行", "除了发邮件，什么都不问"],
 ];
 export const SLASH: [string, string][] = [
+  ["/init", "扫描当前项目，自动提炼项目结构、常用命令与协作上下文"],
   ["/新事", "不插进正在做的事，另起一件"],
   ["/自动化", "到点自动做，比如每个工作日 9 点"],
-  ["/记住", "记一条偏好或事实"],
+  ["/记住", "记一条偏好或事实（项目里同步沉淀进项目上下文）"],
   ["/停下", "停下正在做的事"],
   ["/计划", "这件事先给我看计划"],
   ["/清屏", "界面清空，聊天记录和 Yip 的记忆都还在"],
 ];
 
 type Att = Upload & { local?: string; busy?: boolean; key: number };
-type Menu = "" | "plus" | "folder" | "mode";
+type Menu = "" | "plus" | "folder" | "mode" | "whom";
 let seq = 0;
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, "~");
 
@@ -66,6 +79,16 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
     focus: () => ta.current?.focus(),
     fill: (t: string) => {
       setText(t);
+      requestAnimationFrame(() => ta.current?.focus());
+    },
+    append: (snippet: string) => {
+      setText((prev) => {
+        const s = snippet.trim();
+        if (!s) return prev;
+        if (!prev.trim()) return `${s} `;
+        const sep = prev.endsWith(" ") || prev.endsWith("\n") ? "" : " ";
+        return `${prev}${sep}${s} `;
+      });
       requestAnimationFrame(() => ta.current?.focus());
     },
   }));
@@ -102,17 +125,34 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
     return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", esc); };
   }, [menu]);
 
-  // 斜杠命令：开头是 / 且还没打空格时弹出；@ 队员：开头是 @ 且还没打空格时弹出
-  const slash = /^\/\S*$/.test(text) ? SLASH.filter(([c]) => c.startsWith(text)) : [];
-  const mentionQ = /^@(\S*)$/.exec(text)?.[1]?.toLowerCase();
+  // 斜杠命令：开头是 / 且还没打空格时弹出（非目录模式隐藏 /init）；@ 队员：句首或空格后打 @ 弹出（驻场推荐小队置顶）；# 文件：目录模式下句首或空格后打 # 弹出
+  const availSlash = p.projectMode ? SLASH : SLASH.filter(([c]) => c !== "/init");
+  const slash = /^\/\S*$/.test(text) ? availSlash.filter(([c]) => c.startsWith(text)) : [];
+  const prefIds = p.preferredWorkerIds || [];
+  const prefRank = (id: string) => {
+    const idx = prefIds.indexOf(id);
+    return idx >= 0 ? idx : 999;
+  };
+  const mentionMatch = /(?:^|\s)@(\S*)$/.exec(text);
+  const mentionQ = mentionMatch ? mentionMatch[1].toLowerCase() : undefined;
   const mentions = mentionQ !== undefined
-    ? p.workers.filter((w) => w.enabled && (w.name.toLowerCase().includes(mentionQ) || w.id.toLowerCase().includes(mentionQ)))
+    ? [...p.workers]
+      .filter((w) => w.enabled && (w.name.toLowerCase().includes(mentionQ) || w.id.toLowerCase().includes(mentionQ)))
+      .sort((a, b) => prefRank(a.id) - prefRank(b.id))
+    : [];
+  const recMentions = mentions.filter((w) => prefIds.includes(w.id));
+  const otherMentions = mentions.filter((w) => !prefIds.includes(w.id));
+
+  const fileMatch = p.projectFiles?.length ? /(?:^|\s)#(\S*)$/.exec(text) : null;
+  const fileQ = fileMatch ? fileMatch[1].toLowerCase() : undefined;
+  const fileHits = fileQ !== undefined
+    ? (p.projectFiles || []).filter((f) => f.toLowerCase().includes(fileQ)).slice(0, 10)
     : [];
   useEffect(() => setPick(0), [text]);
   useEffect(() => {
-    const el = mentionBox.current?.children[pick] as HTMLElement | undefined;
-    el?.scrollIntoView({ block: "nearest" });
-  }, [pick, mentions.length]);
+    const opts = mentionBox.current?.querySelectorAll<HTMLElement>('[role="option"]');
+    opts?.[pick]?.scrollIntoView({ block: "nearest" });
+  }, [pick, mentions.length, fileHits.length]);
 
   async function add(files: File[]) {
     setErr("");
@@ -145,13 +185,22 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
     ta.current?.focus();
   }
 
+  async function switchFolder(target: string) {
+    setMenu("");
+    try {
+      await api("/api/settings", { method: "PUT", body: { yip: { workspace: target } } });
+      p.onFolderChanged();
+    } catch (e) {
+      setErr(`切换文件夹失败：${(e as Error).message}`);
+    }
+  }
+
   async function changeFolder() {
     setMenu("");
     const picked = await pickFolder();
     if (picked === undefined) return p.onFolderSettings();
     if (!picked) return;
-    await api("/api/settings", { method: "PUT", body: { yip: { workspace: picked } } });
-    p.onFolderChanged();
+    await switchFolder(picked);
   }
 
   async function choose(m: Mode) {
@@ -169,6 +218,11 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
 
   function complete(cmd: string) {
     setText(`${cmd} `);
+    requestAnimationFrame(() => ta.current?.focus());
+  }
+
+  function completeTail(re: RegExp, token: string) {
+    setText((prev) => prev.replace(re, (m) => (m.startsWith(" ") || m.startsWith("\n") ? `${m[0]}${token} ` : `${token} `)));
     requestAnimationFrame(() => ta.current?.focus());
   }
 
@@ -194,12 +248,42 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
         )}
         {mentions.length > 0 && (
           <div ref={mentionBox} className="pmenu mentionm" role="listbox" aria-label="指定队员">
-            {mentions.map((w, i) => (
-              <button key={w.id} role="option" aria-selected={i === pick} className={i === pick ? "on" : ""}
-                onMouseDown={(e) => { e.preventDefault(); complete(`@${w.name}`); }}>
-                <img src={avatarOf(w.id, p.workers)} alt="" />
-                <code>@{w.name}</code>
-                <small>{w.source === "external" ? "外部队员" : w.introduction}</small>
+            {recMentions.length > 0 && (
+              <>
+                <div className="h">推荐驻场小队（按 1–{Math.min(recMentions.length, 9)} 或 Enter 快选）</div>
+                {recMentions.map((w, i) => (
+                  <button key={w.id} role="option" aria-selected={i === pick} className={`rec ${i === pick ? "on" : ""}`}
+                    onMouseDown={(e) => { e.preventDefault(); completeTail(/(?:^|\s)@\S*$/, `@${w.name}`); }}>
+                    <img src={avatarOf(w.id, p.workers)} alt="" />
+                    <code>@{w.name}</code>
+                    <span className="m-rec-tag">驻场</span>
+                    <small>{w.source === "external" ? "外部队员" : w.introduction}</small>
+                    {mentionQ === "" && i < 9 && <kbd>{i + 1}</kbd>}
+                  </button>
+                ))}
+                {otherMentions.length > 0 && <div className="h m-sep">其他在岗队员</div>}
+              </>
+            )}
+            {otherMentions.map((w, j) => {
+              const idx = recMentions.length + j;
+              return (
+                <button key={w.id} role="option" aria-selected={idx === pick} className={idx === pick ? "on" : ""}
+                  onMouseDown={(e) => { e.preventDefault(); completeTail(/(?:^|\s)@\S*$/, `@${w.name}`); }}>
+                  <img src={avatarOf(w.id, p.workers)} alt="" />
+                  <code>@{w.name}</code>
+                  <small>{w.source === "external" ? "外部队员" : w.introduction}</small>
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {fileHits.length > 0 && (
+          <div ref={mentionBox} className="pmenu mentionm" role="listbox" aria-label="引用项目文件">
+            {fileHits.map((rel, i) => (
+              <button key={rel} role="option" aria-selected={i === pick} className={i === pick ? "on" : ""}
+                onMouseDown={(e) => { e.preventDefault(); completeTail(/(?:^|\s)#\S*$/, `#${rel}`); }}>
+                <Icon name="doc" size={14} />
+                <code>#{rel}</code>
               </button>
             ))}
           </div>
@@ -228,10 +312,55 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
                   <Icon name="folder" /><span className="t">在访达中打开</span>
                 </button>
                 <button role="menuitem" onClick={changeFolder}><Icon name="swap" /><span className="t">换一个文件夹…</span></button>
+                {p.defaultWorkspace && p.workspace !== p.defaultWorkspace && (
+                  <button role="menuitem" onClick={() => switchFolder("~/Documents/Yip")}>
+                    <Icon name="restart" />
+                    <span className="t">回到默认文件夹<small>~/Documents/Yip</small></span>
+                  </button>
+                )}
+                {(p.recentWorkspaces || []).filter((x) => x !== p.workspace && x !== p.defaultWorkspace).length > 0 && (
+                  <>
+                    <div className="h" style={{ padding: "6px 10px 2px", fontSize: 11, color: "var(--muted)" }}>最近用过</div>
+                    {(p.recentWorkspaces || [])
+                      .filter((x) => x !== p.workspace && x !== p.defaultWorkspace)
+                      .slice(0, 4)
+                      .map((dir) => (
+                        <button key={dir} role="menuitem" onClick={() => switchFolder(dir)} title={dir}>
+                          <Icon name="clock" />
+                          <span className="t">{home(dir)}</span>
+                        </button>
+                      ))}
+                  </>
+                )}
               </>
             )}
           </div>
         )}
+        {menu === "whom" && p.resident && (() => {
+          const rs = p.resident;
+          const pref = (p.preferredWorkerIds || []).map((id) => p.workers.find((w) => w.id === id && w.enabled)).filter((w): w is Worker => !!w);
+          const others = p.workers.filter((w) => w.enabled && !pref.some((x) => x.id === w.id));
+          const row = (w: Worker) => (
+            <button key={w.id} role="menuitemradio" aria-checked={rs.value === w.id}
+              onClick={() => { setMenu(""); rs.onChange(w.id); ta.current?.focus(); }}>
+              <img src={avatarOf(w.id, p.workers)} alt="" />
+              <span className="t">{w.name}</span>
+              {rs.talking[w.id] ? <small>在聊 · {rs.talking[w.id]} 轮</small> : null}
+            </button>
+          );
+          return (
+            <div className="pmenu whom" role="menu" aria-label="这句话交给谁">
+              <button role="menuitemradio" aria-checked={rs.value === "yip"}
+                onClick={() => { setMenu(""); rs.onChange("yip"); ta.current?.focus(); }}>
+                <img src={yipIcon} alt="" />
+                <span className="t">Yip 派活</span>
+                <small>按需拆给几个人</small>
+              </button>
+              {pref.length > 0 && <><hr /><div className="h">驻场</div>{pref.map(row)}</>}
+              {others.length > 0 && <><hr /><div className="h">其他队员</div><div className="whom-more">{others.map(row)}</div></>}
+            </div>
+          );
+        })()}
         {menu === "mode" && (
           <div className="pmenu modem" role="menu" aria-label="动手前要不要问你">
             <div className="h">动手前要不要问你</div>
@@ -261,7 +390,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
           rows={1}
           value={text}
           autoFocus
-          placeholder={drag ? "松手就加进来" : "跟 Yip 说点什么，输入 @ 可指定队员…"}
+          placeholder={drag ? "松手就加进来" : p.resident && p.resident.value !== "yip" ? "接着说，或 #文件…" : p.projectMode ? "交代项目里的任务，@队员 #文件…" : "跟 Yip 说点什么，输入 @ 可指定队员…"}
           onChange={(e) => setText(e.target.value)}
           onPaste={(e) => {
             const fs = Array.from(e.clipboardData.files);
@@ -292,6 +421,15 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
               }
             }
             if (mentions.length) {
+              // 刚打出 `@` 尚未输入字母时，按数字 1–9 直接秒选推荐驻场队员
+              if (mentionQ === "" && /^[1-9]$/.test(e.key)) {
+                const numIdx = Number(e.key) - 1;
+                if (numIdx < recMentions.length) {
+                  e.preventDefault();
+                  completeTail(/(?:^|\s)@\S*$/, `@${recMentions[numIdx].name}`);
+                  return;
+                }
+              }
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
                 setPick((i) => (i + (e.key === "ArrowDown" ? 1 : mentions.length - 1)) % mentions.length);
@@ -299,12 +437,29 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
               }
               if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
                 e.preventDefault();
-                complete(`@${mentions[pick].name}`);
+                completeTail(/(?:^|\s)@\S*$/, `@${mentions[pick].name}`);
                 return;
               }
               if (e.key === "Escape") {
                 e.preventDefault();
-                setText("");
+                setText((prev) => prev.replace(/(?:^|\s)@\S*$/, ""));
+                return;
+              }
+            }
+            if (fileHits.length) {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                setPick((i) => (i + (e.key === "ArrowDown" ? 1 : fileHits.length - 1)) % fileHits.length);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                completeTail(/(?:^|\s)#\S*$/, `#${fileHits[pick]}`);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setText((prev) => prev.replace(/(?:^|\s)#\S*$/, ""));
                 return;
               }
             }
@@ -320,14 +475,31 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
             <Icon name="plus" />
           </button>
           <input ref={fileIn} type="file" multiple hidden onChange={(e) => { add(Array.from(e.target.files || [])); e.target.value = ""; }} />
+          {p.resident && (() => {
+            const w = p.workers.find((x) => x.id === p.resident!.value);
+            return (
+              <button className={`whom-pick ${w ? "" : "yip"} ${menu === "whom" ? "on" : ""}`} aria-expanded={menu === "whom"}
+                onClick={() => setMenu(menu === "whom" ? "" : "whom")}>
+                <img src={w ? avatarOf(w.id, p.workers) : yipIcon} alt="" />
+                {w ? w.name : "Yip 派活"}
+                <Icon name="chev" />
+              </button>
+            );
+          })()}
           <span className="sp" />
           <button className={`mode ${mode} ${menu === "mode" ? "on" : ""}`} aria-expanded={menu === "mode"} title={cur[2]}
             onClick={() => setMenu(menu === "mode" ? "" : "mode")}>
             <Icon name="shield" />{cur[1]}<Icon name="chev" />
           </button>
-          <button className="go" disabled={(!text.trim() && !atts.length) || p.sending || busy} onClick={send} aria-label="发送">
-            <Icon name="send" />
-          </button>
+          {p.running && p.onStop && !text.trim() && !atts.length ? (
+            <button className="go stop" onClick={p.onStop} aria-label="停下">
+              <i className="stop-sq" />
+            </button>
+          ) : (
+            <button className="go" disabled={(!text.trim() && !atts.length) || p.sending || busy} onClick={send} aria-label="发送">
+              <Icon name="send" />
+            </button>
+          )}
         </div>
       </div>
     </div>

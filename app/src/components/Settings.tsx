@@ -1,28 +1,32 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 // 设置浮层：通用（Yip 自己的规矩）、模型、关于。标题固定，正文滚动。
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, rawUrl } from "../api";
-import type { MailConfig, Preset, Settings as S, Soul, YipSettings } from "../types";
+import type { FeishuConfig, MailConfig, Preset, Settings as S, Soul, YipSettings } from "../types";
 import { MODES } from "./Composer";
+import { Art, type ArtName } from "./Art";
 import { Icon } from "./Icon";
 import { MailLogo, ProviderLogo } from "./Logo";
 import { Sheet } from "./Sheet";
 import icon from "../assets/icon.webp";
 
-type Tab = "general" | "soul" | "model" | "mail" | "about";
+type Tab = "general" | "soul" | "model" | "mail" | "feishu" | "about";
 
 export function SettingsSheet({ settings, initial = "general", onClose, onSaved }: {
   settings: S; initial?: Tab; onClose: () => void; onSaved: () => void;
 }) {
   const [tab, setTab] = useState<Tab>(initial);
-  const nav: [Tab, string, string][] = [["general", "gear", "通用"], ["soul", "spark", "性格"], ["model", "cpu", "模型"], ["mail", "mail", "邮箱"], ["about", "info", "关于"]];
+  const nav: [Tab, string, ArtName, string][] = [
+    ["general", "gear", "gear", "通用"], ["soul", "spark", "soul", "性格"], ["model", "cpu", "model", "模型"],
+    ["mail", "mail", "mail", "邮箱"], ["feishu", "chat", "approval", "飞书审批"], ["about", "info", "info", "关于"],
+  ];
   return (
     <Sheet title="设置" wide tall flush onClose={onClose}>
       <div className="settings">
         <nav>
-          {nav.map(([t, ic, label]) => (
+          {nav.map(([t, ic, art, label]) => (
             <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
-              <Icon name={ic} />{label}
+              <Icon name={ic} /><Art name={art} size={20} />{label}
             </button>
           ))}
         </nav>
@@ -31,6 +35,7 @@ export function SettingsSheet({ settings, initial = "general", onClose, onSaved 
           {tab === "soul" && <SoulPane y={settings.yip} onSaved={onSaved} />}
           {tab === "model" && <Model s={settings} onSaved={onSaved} />}
           {tab === "mail" && <Mail cfg={settings.mail || {}} onSaved={onSaved} />}
+          {tab === "feishu" && <FeishuPane cfg={settings.feishu || {}} onSaved={onSaved} />}
           {tab === "about" && <About />}
         </div>
       </div>
@@ -155,7 +160,7 @@ function General({ y, onSaved }: { y: YipSettings; onSaved: () => void }) {
   const mode = MODES.find(([m]) => m === f.approval) || MODES[0];
   return (
     <>
-      <div className="sgroup">干活</div>
+      <div className="sgroup art-t"><Art name="team" size={20} />干活</div>
       <div className="field">
         <span>模式</span>
         <div className="seg big" style={{ justifySelf: "start" }}>
@@ -184,10 +189,15 @@ function General({ y, onSaved }: { y: YipSettings; onSaved: () => void }) {
         </label>
       </div>
 
-      <div className="sgroup">文件和搜索</div>
+      <div className="sgroup art-t"><Art name="folder" size={20} />文件和搜索</div>
       <label className="field">
         <span>工作文件夹</span>
-        <input className="input" value={f.workspace} onChange={(e) => set("workspace", e.target.value)} />
+        <div style={{ display: "flex", gap: 8 }}>
+          <input className="input" style={{ flex: 1 }} value={f.workspace} onChange={(e) => set("workspace", e.target.value)} />
+          {f.workspace !== "~/Documents/Yip" && (
+            <button type="button" className="btn sm" onClick={() => set("workspace", "~/Documents/Yip")}>恢复默认</button>
+          )}
+        </div>
         <small>队员只在这里读写，产物也放这里</small>
       </label>
       <div className="grid2">
@@ -209,12 +219,23 @@ function General({ y, onSaved }: { y: YipSettings; onSaved: () => void }) {
         )}
       </div>
 
-      <div className="sgroup">给 Yip 的说明</div>
+      <div className="sgroup art-t"><Art name="chat" size={20} />给 Yip 的说明</div>
       <label className="field">
         <textarea className="input" value={f.note} onChange={(e) => set("note", e.target.value)}
           placeholder="比如：先结论后论据；数据标来源；给领导看的材料不写营销词" />
         <small>拆活、汇总、聊天时都会照这个来</small>
       </label>
+
+      <div className="sgroup art-t"><Art name="soul" size={20} />外观</div>
+      <div className="field">
+        <span>图标</span>
+        <div className="seg big" style={{ justifySelf: "start" }}>
+          {([["simple", "简洁"], ["plush", "毛绒"]] as const).map(([v, label]) => (
+            <button key={v} className={(f.icons || "simple") === v ? "on" : ""} onClick={() => set("icons", v)}>{label}</button>
+          ))}
+        </div>
+        <small>只换侧栏、设置页签和分组标题；各页卡片一直用毛绒</small>
+      </div>
 
       <details className="smore">
         <summary>更多</summary>
@@ -234,6 +255,12 @@ function General({ y, onSaved }: { y: YipSettings; onSaved: () => void }) {
             <span>没把握的门槛</span>
             <input className="input" type="number" min={0} max={1} step={0.05} value={f.low_confidence} onChange={(e) => set("low_confidence", Number(e.target.value))} />
             <small>低于它先排着</small>
+          </label>
+          <label className="field">
+            <span>单任务 Token 上限</span>
+            <input className="input" type="number" min={0} max={2000000} step={10000} value={f.max_task_tokens ?? 300000}
+              onChange={(e) => set("max_task_tokens", Math.max(0, Number(e.target.value) || 0))} />
+            <small>到了先问你，全部放行时不停；0 表示不限</small>
           </label>
         </div>
       </details>
@@ -256,6 +283,24 @@ function Model({ s, onSaved }: { s: S; onSaved: () => void }) {
   const [fast, setFast] = useState("");
   const [vision, setVision] = useState("");
   const [note, setNote] = useState<{ cls: string; text: string; detail?: string }>({ cls: "", text: "" });
+  const [models, setModels] = useState<string[]>([]);
+  // 彩蛋：标了 egg 的服务平时不露面，连着点 Switchboard 10 下才出来（解锁后记住）；正在用它时照常显示
+  const [egg, setEgg] = useState(() => localStorage.getItem("yip.egg") === "1");
+  const taps = useRef({ n: 0, at: 0 });
+  const inUse = (id: string) => [s.model, s.fast_model, s.vision_model || ""].some((r) => r.startsWith(`${id}:`));
+  const shown = s.presets.filter((p) => !p.egg || egg || inUse(p.id));
+  function pick(id: string) {
+    setPid(id);
+    if (id !== "switchboard" || egg) return;
+    const now = Date.now();
+    taps.current = { n: now - taps.current.at < 1500 ? taps.current.n + 1 : 1, at: now };
+    if (taps.current.n >= 10) {
+      localStorage.setItem("yip.egg", "1");
+      setEgg(true);
+      const hidden = s.presets.find((p) => p.egg);
+      if (hidden) setPid(hidden.id);
+    }
+  }
   const ref = (r: string) => (r.startsWith(`${pid}:`) ? r.slice(pid.length + 1) : "");
   useEffect(() => {
     setBase(saved?.base_url || preset.base_url);
@@ -264,8 +309,17 @@ function Model({ s, onSaved }: { s: S; onSaved: () => void }) {
     setFast(ref(s.fast_model) || (ref(s.model) ? "" : preset.fast_model));
     setVision(ref(s.vision_model || ""));
     setNote({ cls: "", text: "" });
+    setModels([]);
+    if (preset.managed || saved?.has_key || !preset.needs_key) void loadModels(saved?.base_url || preset.base_url, "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pid]);
+
+  // 模型名下拉：拉这个服务的 /models，拉不到就空着，照样能手填
+  async function loadModels(b = base, k = key) {
+    const r = await api<{ models: string[] }>("/api/settings/models", { body: { provider: pid, base_url: b, api_key: k } })
+      .catch(() => ({ models: [] as string[] }));
+    setModels(r.models);
+  }
   const using = s.model.startsWith(`${pid}:`);
 
   async function test() {
@@ -273,11 +327,12 @@ function Model({ s, onSaved }: { s: S; onSaved: () => void }) {
     const r = await api<{ ok: boolean; error?: string; detail?: string }>("/api/settings/test",
       { body: { provider: pid, base_url: base, api_key: key, model: main } });
     setNote(r.ok ? { cls: "ok", text: "已连上" } : { cls: "bad", text: r.error || "连不上", detail: r.detail });
+    if (r.ok) void loadModels();
   }
   async function save() {
     try {
       await api("/api/settings", { method: "PUT", body: {
-        providers: { [pid]: { base_url: base, api_key: key } },
+        providers: { [pid]: preset.managed ? {} : { base_url: base, api_key: key } },
         model: main ? `${pid}:${main}` : s.model,
         fast_model: fast ? `${pid}:${fast}` : "",
         vision_model: vision ? `${pid}:${vision}` : (s.vision_model || "").startsWith(`${pid}:`) ? "" : s.vision_model || "",
@@ -292,44 +347,47 @@ function Model({ s, onSaved }: { s: S; onSaved: () => void }) {
   return (
     <>
       <div className="pwall">
-        {s.presets.map((p) => (
-          <button key={p.id} className={`pcard ${pid === p.id ? "on" : ""}`} onClick={() => setPid(p.id)}>
+        {shown.map((p) => (
+          <button key={p.id} className={`pcard ${pid === p.id ? "on" : ""}`} onClick={() => pick(p.id)}>
             {s.model.startsWith(`${p.id}:`) && <span className="dot" title="正在用" />}
             <ProviderLogo id={p.id} size={22} />
             <span>
               <b>{p.name}</b>
-              <small style={{ display: "block" }}>{s.providers[p.id]?.has_key || (s.providers[p.id] && !p.needs_key) ? "已配置" : p.needs_key ? "填密钥" : "本机"}</small>
+              <small style={{ display: "block" }}>{s.providers[p.id]?.has_key || (s.providers[p.id] && !p.needs_key) ? "已配置" : p.managed ? "免填" : p.needs_key ? "填密钥" : "本机"}</small>
             </span>
           </button>
         ))}
       </div>
       {preset.note && <div className="note" style={{ marginBottom: 10 }}>{preset.note}</div>}
-      <label className="field">
-        <span>服务地址</span>
-        <input className="input" value={base} onChange={(e) => setBase(e.target.value)} placeholder="https://…/v1" />
-      </label>
-      {preset.needs_key && (
+      {!preset.managed && (
+        <label className="field">
+          <span>服务地址</span>
+          <input className="input" value={base} onChange={(e) => setBase(e.target.value)} onBlur={() => void loadModels()} placeholder="https://…/v1" />
+        </label>
+      )}
+      {preset.needs_key && !preset.managed && (
         <label className="field">
           <span>密钥</span>
-          <input className="input" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} />
+          <input className="input" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} onBlur={() => void loadModels()} />
           {preset.key_url && <small>去 <a href={preset.key_url} target="_blank" rel="noreferrer" style={{ color: "var(--accent)" }}>{preset.name} 控制台</a> 拿</small>}
         </label>
       )}
+      <datalist id="model-names">{models.map((m) => <option key={m} value={m} />)}</datalist>
       <div className="grid2">
         <label className="field">
           <span>日常模型</span>
-          <input className="input" value={fast} onChange={(e) => setFast(e.target.value)} placeholder="不填就都用难活模型" />
+          <input className="input" list="model-names" value={fast} onChange={(e) => setFast(e.target.value)} placeholder="不填就都用难活模型" />
           <small>聊天、拆活、队员干活都先用它，越快越好</small>
         </label>
         <label className="field">
           <span>难活模型</span>
-          <input className="input" value={main} onChange={(e) => setMain(e.target.value)} />
+          <input className="input" list="model-names" value={main} onChange={(e) => setMain(e.target.value)} />
           <small>难的活、返工、卡住时换它；验收也用它</small>
         </label>
       </div>
       <label className="field">
         <span>看图模型（可选）</span>
-        <input className="input" value={vision} onChange={(e) => setVision(e.target.value)} placeholder="上面两个都看不了图时用，比如 qwen-vl-max、glm-4v" />
+        <input className="input" list="model-names" value={vision} onChange={(e) => setVision(e.target.value)} placeholder="上面两个都看不了图时用，比如 qwen-vl-max、glm-4v" />
         <small>上面有一个能看图就不用填</small>
       </label>
       <div className="acts pfoot">
@@ -396,6 +454,78 @@ function Mail({ cfg, onSaved }: { cfg: MailConfig; onSaved: () => void }) {
       <div className="note" style={{ marginBottom: 12 }}>队员发信前每封都会先问你，「全部放行」也一样</div>
       <div className="acts pfoot">
         <button className="btn" onClick={test}>测试连接</button>
+        <button className="btn p" onClick={save}>保存</button>
+        <span className={`note ${note.cls}`}>{note.text}</span>
+      </div>
+    </>
+  );
+}
+
+function FeishuPane({ cfg, onSaved }: { cfg: FeishuConfig; onSaved: () => void }) {
+  const [f, setF] = useState<FeishuConfig>({ enabled: false, receive_id_type: "open_id", ...cfg });
+  const [note, setNote] = useState<{ cls: string; text: string }>({ cls: "", text: "" });
+  const set = <K extends keyof FeishuConfig>(k: K, v: FeishuConfig[K]) => setF({ ...f, [k]: v });
+
+  async function test() {
+    setNote({ cls: "", text: "正在发测试卡片…" });
+    try {
+      const r = await api<{ ok: boolean; error?: string }>("/api/settings/feishu/test", { body: f });
+      setNote(r.ok ? { cls: "ok", text: "已发到飞书，去手机上看看" } : { cls: "bad", text: r.error || "发送失败" });
+    } catch (e) {
+      setNote({ cls: "bad", text: (e as Error).message });
+    }
+  }
+
+  async function save() {
+    try {
+      await api("/api/settings", { method: "PUT", body: { feishu: f } });
+      setNote({ cls: "ok", text: "已保存" });
+      onSaved();
+    } catch (e) {
+      setNote({ cls: "bad", text: `保存失败：${(e as Error).message}` });
+    }
+  }
+
+  return (
+    <>
+      <div className="acts" style={{ marginBottom: 12, alignItems: "center" }}>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+          <input type="checkbox" checked={Boolean(f.enabled)} onChange={(e) => set("enabled", e.target.checked)} />
+          <span>启用飞书长连接审批（免公网 IP）</span>
+        </label>
+        <span className="sp" />
+        <span className={`note ${cfg.connected ? "ok" : cfg.error ? "bad" : ""}`}>
+          {cfg.connected ? "长连接在线" : cfg.error || (f.enabled ? "保存后自动连接" : "未启用")}
+        </span>
+      </div>
+      <div className="grid2">
+        <label className="field">
+          <span>App ID</span>
+          <input className="input" value={f.app_id || ""} onChange={(e) => set("app_id", e.target.value)} placeholder="cli_xxxxxxxx" />
+        </label>
+        <label className="field">
+          <span>App Secret</span>
+          <input className="input" type="password" autoComplete="off" value={f.app_secret || ""} onChange={(e) => set("app_secret", e.target.value)} />
+        </label>
+      </div>
+      <div className="grid2">
+        <label className="field">
+          <span>接收类型</span>
+          <select className="input" value={f.receive_id_type || "open_id"} onChange={(e) => set("receive_id_type", e.target.value as "open_id" | "chat_id")}>
+            <option value="open_id">个人（open_id）</option>
+            <option value="chat_id">群聊（chat_id）</option>
+          </select>
+        </label>
+        <label className="field">
+          <span>接收人 / 群 ID</span>
+          <input className="input" value={f.receive_id || ""} onChange={(e) => set("receive_id", e.target.value)} placeholder="ou_xxx 或 oc_xxx" />
+        </label>
+      </div>
+      <div className="note" style={{ marginBottom: 12 }}>
+        在飞书开放平台开启「使用长连接接收事件」，订阅卡片回调与消息事件即可；手机点一下允许或直接回复「允许」/「不行」都能放行。
+      </div>
+      <div className="acts pfoot">
+        <button className="btn" onClick={test}>发测试卡片</button>
         <button className="btn p" onClick={save}>保存</button>
         <span className={`note ${note.cls}`}>{note.text}</span>
       </div>

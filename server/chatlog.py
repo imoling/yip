@@ -23,27 +23,32 @@ def _meta(m: dict) -> dict:
     return v if isinstance(v, dict) else (json.loads(v) if v else {})
 
 
-def last_clear() -> dict | None:
-    for m in db.q("SELECT * FROM messages ORDER BY id DESC LIMIT 2000"):
+def last_clear(project_path: str = "") -> dict | None:
+    for m in db.q("SELECT * FROM messages WHERE COALESCE(project_path,'')=? ORDER BY id DESC LIMIT 2000", (project_path,)):
         if _meta(m).get("kind") == "clear":
             return m
     return None
 
 
-def since_clear_id() -> int:
-    m = last_clear()
+def since_clear_id(project_path: str = "") -> int:
+    m = last_clear(project_path)
     return m["id"] if m else 0
 
 
-def recent(limit: int) -> list[dict]:
-    """清屏后的对话（新的在前），给 Yip 聊天、判断一句话用。"""
-    return db.q("SELECT role, content FROM messages WHERE role IN ('user','assistant') AND id>? ORDER BY id DESC LIMIT ?",
-                (since_clear_id(), limit))
+def recent(limit: int, project_path: str = "") -> list[dict]:
+    """清屏后的对话（新的在前），按 project_path 隔离，给 Yip 聊天、判断一句话用。"""
+    return db.q(
+        "SELECT role, content FROM messages WHERE COALESCE(project_path,'')=? AND role IN ('user','assistant') AND id>? ORDER BY id DESC LIMIT ?",
+        (project_path, since_clear_id(project_path), limit),
+    )
 
 
-def earlier(n: int = 3) -> str:
+def earlier(n: int = 3, project_path: str = "") -> str:
     """最近几次清屏前的前情，拼进系统提示：清了屏也记得之前聊过什么。"""
-    marks = [m for m in db.q("SELECT * FROM messages ORDER BY id DESC LIMIT 2000") if _meta(m).get("kind") == "clear"][:n]
+    marks = [
+        m for m in db.q("SELECT * FROM messages WHERE COALESCE(project_path,'')=? ORDER BY id DESC LIMIT 2000", (project_path,))
+        if _meta(m).get("kind") == "clear"
+    ][:n]
     lines = [f"- {dt.datetime.fromtimestamp(m['created_at'] / 1000).strftime('%m-%d %H:%M')} 之前：{_meta(m).get('summary')}"
              for m in reversed(marks) if _meta(m).get("summary")]
     return ("## 之前聊过（主人清了屏，界面上看不到，但你要记得）\n" + "\n".join(lines)) if lines else ""

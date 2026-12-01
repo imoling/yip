@@ -5,6 +5,7 @@ import { api, rawUrl, viewUrl } from "../api";
 import type { Artifact } from "../types";
 import { fileBadge, size, fileTone } from "../util";
 import { Icon } from "./Icon";
+import { Markdown } from "./Markdown";
 import { Sheet } from "./Sheet";
 import icon from "../assets/icon.webp";
 
@@ -113,7 +114,11 @@ export function History({ name = "Yip", onClose, onOpenFile }: { name?: string; 
                   {r.role === "assistant" ? <img className="hav" src={icon} alt="" /> : <span className="hav me"><Icon name="user" size={16} /></span>}
                   <div className="hbody">
                     <div className="hmeta"><b>{r.role === "assistant" ? name : "我"}</b><span>{hm(r.created_at)}</span></div>
-                    {r.content && <div className="htext sel">{r.content.replace(/\n{2,}/g, "\n").trim()}</div>}
+                    {r.content && (
+                      <div className="htext sel">
+                        {r.role === "assistant" ? <Markdown text={r.content} /> : r.content.trim()}
+                      </div>
+                    )}
                     {r.images.length > 0 && (
                       <div className="himgs">
                         {r.images.map((m) => (
@@ -128,7 +133,16 @@ export function History({ name = "Yip", onClose, onOpenFile }: { name?: string; 
                         <span>{f.name}{f.size ? ` · ${size(f.size)}` : ""}</span>
                       </button>
                     ))}
-                    {kind === "link" && r.links.map((l) => <a key={l} className="hlink" href={l} target="_blank" rel="noreferrer">{l}</a>)}
+                    {kind === "link" && r.links.map((l) => (
+                      <a key={l} className="hlink" href={l} target="_blank" rel="noreferrer"
+                        onClick={(e) => {
+                          if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                            e.preventDefault();
+                            onClose();
+                            window.dispatchEvent(new CustomEvent("yip:open-url", { detail: l }));
+                          }
+                        }}>{l}</a>
+                    ))}
                   </div>
                 </div>
               ))}

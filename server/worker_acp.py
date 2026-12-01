@@ -11,18 +11,74 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
+import re
 import contextlib
 import json
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, db, events, external, settings, team, verify
+from . import artifacts, codex_log, context_file, db, events, external, llm, settings, team, verify
 from .tools import Ctx
 from .tools import shell as t_shell
 from .workers import registry
 
 _SEMS: dict[str, asyncio.Semaphore] = {}
 _APPROVAL_WAITERS: dict[int, asyncio.Future[str]] = {}
+_POOL: dict[str, "ACPClient"] = {}  # 驻场模式：子任务 id → 一直开着的 ACP 会话，下一轮接着发
+
+
+async def close_session(task_id: str) -> None:
+    """驻场对话结束：关掉外部队员的会话进程。"""
+    c = _POOL.pop(task_id, None)
+    if c:
+        with contextlib.suppress(Exception):
+            await c.close()
+
+
+# 界面上会把队员的思考和过程说明原样显示出来：要求它们也用中文
+LANG_RULE = "思考过程、每一步的说明和最后的回复都用简体中文写；代码、命令、路径、报错原文保持原样。"
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+_WORDS = re.compile(r"[A-Za-z]{3,}")
+
+
+async def to_zh(text: str) -> str:
+    """队员的思考块管不住语言（提示里要求了也常用英文写）：英文的交给日常模型翻成中文再显示，翻不了用原文。"""
+    if _HAN.search(text) or len(_WORDS.findall(text)) < 3 or not llm.configured():
+        return text
+    try:
+        out = await llm.chat([
+            {"role": "system", "content": "把用户给的这段编程助手的思考翻译成简体中文，口吻自然，只输出译文；"
+                                          "代码、命令、路径、文件名、报错原文保持原样。"},
+            {"role": "user", "content": text},
+        ], fast=True, json_mode=False, timeout=8)
+    except Exception:  # noqa: BLE001
+        return text
+    out = out.strip()
+    return out[:300] if _HAN.search(out) else text
+
+
+async def emit_thought(tid: str, text: str) -> None:
+    text = text.strip()[:300]
+    if text:
+        events.event(tid, "thought", await to_zh(text))
+
+
+def _resident_prompt(card, s: dict, project_dir: Path, *, fresh: bool) -> str:
+    """驻场模式发给外部队员的话：就是主人的原话。头一轮带一句工作目录的规矩；
+    接不上上一轮的会话（重启过、这个命令行不支持续接）时补上前几轮的来龙去脉。"""
+    inbox = [x for x in (s.get("inbox") or []) if str(x).strip()]
+    words = "\n\n".join(inbox) if inbox else s["goal"]
+    if not fresh:
+        return words
+    head = (f"你是 Yip 里的「{card.name}」，在 `{project_dir}` 里干活，只改这个目录里的文件；"
+            "代码仓里不要新建汇报用的 Markdown，编译产物、日志放 `.yip/tmp/`。" + LANG_RULE)
+    from . import resident
+    main = _main_of(s["task_id"])
+    past = [t for t in resident.turns(main["id"]) if t.get("reply")][-6:] if main.get("kind") == "resident" else []
+    if past:
+        head += "\n\n## 前几轮\n" + "\n".join(f"- 主人：{t['ask'][:300]}\n  你回：{t['reply'][:400]}" for t in past)
+    return head + "\n\n" + words
 
 
 def _sem(worker_id: str) -> asyncio.Semaphore:
@@ -51,8 +107,12 @@ def _main_of(task_id: str) -> dict:
 
 
 def _project_dir(s: dict) -> Path:
-    ws = settings.workspace().resolve()
     main = _main_of(s["task_id"])
+    if main.get("project_path"):
+        p = Path(main["project_path"]).expanduser().resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    ws = settings.workspace().resolve()
     folder = (main.get("title") or "任务").replace("/", "-").strip() or "任务"
     p = (ws / folder).resolve()
     if ws not in p.parents and p != ws:
@@ -63,18 +123,45 @@ def _project_dir(s: dict) -> Path:
 
 def _build_prompt(card, s: dict, project_dir: Path) -> str:
     main = _main_of(s["task_id"])
+    ctx_rel = context_file.FILENAME
+    ctx_body = ""
+    is_code_proj = False
+    if main.get("id"):
+        context_file.pull_user_edits(main["id"])
+        ctx_p = context_file.sync_write(main["id"])
+        if ctx_p and ctx_p.exists():
+            try:
+                ctx_rel = str(ctx_p.relative_to(project_dir))
+            except ValueError:
+                ctx_rel = ctx_p.name
+            try:
+                ctx_body = ctx_p.read_text("utf-8", errors="replace").strip()[:2400]
+            except OSError:
+                ctx_body = ""
+    if main.get("project_path"):
+        from . import project
+        is_code_proj = project.project_kind(str(project_dir)) == "code"
     me = db.task(s["task_id"]) or {}
-    cons = s.get("constraints") or []
+    cons = list(me.get("constraints") or s.get("constraints") or [])
+    extra_code_rule = (
+        "\n- 当前是软件代码仓：除非主人明确要求写文档，否则不要新建额外的 Markdown 汇报文件污染仓库，直接在最终回复中列清结论与改动。"
+        if is_code_proj else ""
+    )
     parts = [
-        f"你正在作为 Yip 团队的外部队员「{card.name}」执行子任务。",
+        f"你正在作为 Yip 团队的外部队员「{card.name}」执行子任务。{LANG_RULE}",
         f"## 这次的活（今天是 {verify.today()}）\n{s['goal']}",
         f"## 整件事背景\n{main.get('goal') or s['goal']}",
-        f"## 工作目录约束\n- 只能在当前项目目录 `{project_dir}` 内读写文件，不要修改目录外的文件。",
+        f"## 工作目录约束\n- 只能在当前项目目录 `{project_dir}` 内读写文件，不要修改目录外的文件。\n"
+        f"- 项目长期上下文与演进沉淀保存在 `{ctx_rel}`（非根目录 YIP_CONTEXT.md）。{extra_code_rule}",
     ]
+    if ctx_body:
+        parts.append(f"## 项目上下文（`{ctx_rel}` 摘要）\n{ctx_body}")
     if me.get("accept"):
         parts.append("## 验收标准\n" + "\n".join(f"- {a}" for a in me["accept"]))
     if cons:
         parts.append("## 必须遵守的约束（以最新为准）\n" + "\n".join(f"- {c}" for c in cons))
+    if me.get("handoff_note"):
+        parts.append("## 前任交接单（直接接着做，不要推倒重来）\n" + str(me["handoff_note"]))
     # 前序接力信息
     relays = []
     for pid in me.get("prereqs") or []:
@@ -92,15 +179,26 @@ def _build_prompt(card, s: dict, project_dir: Path) -> str:
     return "\n\n".join(parts)
 
 
+PIPE_LIMIT = 64 * 1024 * 1024  # 单行上限：外部队员读大文件时一行 JSON 能到几百 KB，asyncio 默认只有 64 KB
+
+
 class ACPClient:
     """轻量级异步 ACP（JSON-RPC 2.0 over stdio）客户端。"""
 
-    def __init__(self, cmd: list[str], cwd: Path, env: dict[str, str], *, on_update=None, on_permission=None):
+    def alive(self) -> bool:
+        return bool(self.proc and self.proc.returncode is None and self.session_id)
+
+    JSONRPC_FIELD = True  # Codex app-server 的消息不带 "jsonrpc" 字段，子类关掉
+
+    def __init__(self, cmd: list[str], cwd: Path, env: dict[str, str], *, on_update=None, on_permission=None,
+                 on_notify=None, on_request=None):
         self.cmd = cmd
         self.cwd = cwd
         self.env = env
         self.on_update = on_update
         self.on_permission = on_permission
+        self.on_notify = on_notify      # (method, params)：除 session/update 以外的通知
+        self.on_request = on_request    # (method, params) -> result：对方发来的请求（审批等）
         self.proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
@@ -118,6 +216,7 @@ class ACPClient:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=PIPE_LIMIT,
         )
         self._reader_task = asyncio.create_task(self._read_stdout())
         self._stderr_task = asyncio.create_task(self._read_stderr())
@@ -125,6 +224,8 @@ class ACPClient:
     async def _send_raw(self, payload: dict) -> None:
         if not self.proc or not self.proc.stdin:
             raise RuntimeError("ACP 进程未启动")
+        if not self.JSONRPC_FIELD:
+            payload = {k: v for k, v in payload.items() if k != "jsonrpc"}
         line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         async with self._write_lock:
             self.proc.stdin.write(line)
@@ -195,17 +296,47 @@ class ACPClient:
                     if msg["method"] == "session/update" and self.on_update:
                         with contextlib.suppress(Exception):
                             await self.on_update(msg.get("params") or {})
+                    elif self.on_notify:
+                        with contextlib.suppress(Exception):
+                            await self.on_notify(msg["method"], msg.get("params") or {})
                 elif "method" in msg and "id" in msg:
                     asyncio.create_task(self._handle_server_request(msg["id"], msg["method"], msg.get("params") or {}))
         except asyncio.CancelledError:
             return
-        finally:
-            err_tail = " | ".join(self._stderr_lines[-3:])
+        except Exception as e:  # noqa: BLE001  读管道出错不是对方退出，说清楚，并收掉进程
+            why = f"读外部队员的输出出错：{type(e).__name__} {str(e)[:120]}"
             for fut in list(self._pending.values()):
                 if not fut.done():
-                    fut.set_exception(RuntimeError(f"外部队员进程提前退出{('：' + err_tail) if err_tail else ''}"))
+                    fut.set_exception(RuntimeError(why))
+            if self.proc and self.proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    self.proc.terminate()
+        finally:
+            err_tail = " | ".join(self._stderr_lines[-3:])
+            code = self.proc.returncode if self.proc else None
+            why = f"外部队员进程提前退出{f'（退出码 {code}）' if code is not None else ''}{('：' + err_tail) if err_tail else ''}"
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError(why))
 
     async def _handle_server_request(self, msg_id: Any, method: str, params: dict) -> None:
+        if self.on_request:
+            try:
+                res = await self.on_request(method, params)
+            except LookupError:
+                res = None
+                with contextlib.suppress(Exception):
+                    await self._reply(msg_id, error={"code": -32601, "message": f"Method not found: {method}"})
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                with contextlib.suppress(Exception):
+                    await self._reply(msg_id, error={"code": -32000, "message": str(e)[:200]})
+                return
+            with contextlib.suppress(Exception):
+                await self._reply(msg_id, result=res)
+            return
         if method == "session/request_permission" and self.on_permission:
             try:
                 res = await self.on_permission(params)
@@ -263,12 +394,73 @@ class ACPClient:
                     await t
 
 
+SID_RE = re.compile(r"(?i)^session id:\s*([0-9a-f][0-9a-f-]{7,})")
+
+
+def _resume_cmd(cmd: list[str], me: dict, resident: bool) -> list[str]:
+    """驻场模式下让命令行队员接着上一轮：Codex 用 exec resume，Claude Code 头一轮定 --session-id、之后 --resume。"""
+    if not resident or not cmd:
+        return cmd
+    sid = str(me.get("ext_session") or "")
+    name = Path(cmd[0]).name
+    if name == "codex" and len(cmd) > 1 and cmd[1] == "exec" and sid:
+        return cmd[:2] + ["resume", sid] + cmd[2:]
+    if name == "claude" and "-p" in cmd:
+        if not sid:
+            sid = str(uuid.uuid4())
+            db.update("tasks", me["id"], ext_session=sid)
+            return cmd[:1] + ["--session-id", sid] + cmd[1:]
+        return cmd[:1] + ["--resume", sid] + cmd[1:]
+    return cmd
+
+
 def _pick_option(options: list[dict], kinds: tuple[str, ...]) -> str | None:
     for kind in kinds:
         for opt in options:
             if opt.get("kind") == kind and opt.get("optionId"):
                 return str(opt["optionId"])
     return None
+
+
+def grants_of(main: dict) -> list[str]:
+    return list((db.task(main["id"]) or {}).get("grants") or [])
+
+
+async def ask_owner(s: dict, main: dict, spec, *, tool_key: str, title: str, kind: str, risk: str = "exec",
+                    detail: str = "") -> str:
+    """外部队员要做一件需要放行的事：放进「等你确认」，等主人点。返回 allow / allow_task / deny。
+
+    「本次都允许」只记在 Yip 这边（tasks.grants），不替主人在外部 Agent 那边点「总是允许」：
+    那样会写进它自己的配置，Yip 关了也一直生效。
+    """
+    tid, run_id, wid = s["task_id"], s["run_id"], s["worker_id"]
+    args = {"title": title, "kind": kind}
+    if detail:
+        args["detail"] = detail[:600]
+    aid = db.insert(
+        "approvals",
+        task_id=tid,
+        main_id=main["id"],
+        run_id=run_id,
+        worker_id=wid,
+        tool=tool_key,
+        args=args,
+        summary=f"{spec.name}：{title}",
+        risk=risk,
+        status="pending",
+        created_at=db.now(),
+    )
+    row = db.q1("SELECT * FROM approvals WHERE id=?", (aid,))
+    events.event(tid, "approval", f"等你允许：{row['summary']}", approval_id=aid)
+    events.publish("approval", row)
+    db.update("tasks", tid, note=f"等你允许：{title}")
+    events.task_changed(tid)
+    fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    _APPROVAL_WAITERS[aid] = fut
+    try:
+        return await fut
+    finally:
+        _APPROVAL_WAITERS.pop(aid, None)
 
 
 async def acp_node(s: dict) -> dict:
@@ -280,14 +472,15 @@ async def acp_node(s: dict) -> dict:
         raise RuntimeError(f"找不到外部队员：{wid}")
     cfg = external.get_entry(wid)
     pr = external.probe(wid, cfg["command"])
-    if not pr["installed"] or not pr["cmd"]:
+    proto = external.protocol_of(wid, pr["cmd"])
+    if not pr["installed"] or (not pr["cmd"] and proto != "sdk"):
         raise RuntimeError(f"{spec.name} 未就绪：{pr['reason']}")
 
-    tid, run_id = s["task_id"], s["run_id"]
+    tid = s["task_id"]
     main = _main_of(tid)
-    ws = settings.workspace().resolve()
     project_dir = _project_dir(s)
-    ctx = Ctx(task_id=tid, main_id=main.get("id", tid), worker_id=wid, workspace=ws,
+    snap_root = project_dir if main.get("project_path") else settings.workspace().resolve()
+    ctx = Ctx(task_id=tid, main_id=main.get("id", tid), worker_id=wid, workspace=snap_root,
               constraints=list(s.get("constraints") or []))
 
     chunks: list[str] = []
@@ -312,8 +505,8 @@ async def acp_node(s: dict) -> dict:
                 thought_buf.append(txt)
                 joined = "".join(thought_buf)
                 if len(joined) >= 120 or "\n" in txt:
-                    events.event(tid, "thought", joined.strip()[:300])
                     thought_buf.clear()
+                    await emit_thought(tid, joined)
         elif kind in ("tool_call", "tool_call_update"):
             title = str(upd.get("title") or upd.get("name") or "执行操作").strip()[:80]
             status = str(upd.get("status") or "")
@@ -329,69 +522,123 @@ async def acp_node(s: dict) -> dict:
                         if isinstance(c, dict) and c.get("text"):
                             out_text += str(c["text"])[:400]
                 ev_type = "tool_error" if status == "failed" else "step"
-                events.event(tid, ev_type, title, tool=spec.id, label=spec.name, output=out_text[:600])
+                events.event(tid, ev_type, title, tool=spec.id, label=spec.name, output=out_text[:600],
+                             acp_kind=str(upd.get("kind") or ""))
 
     async def on_permission(params: dict) -> dict:
         options = params.get("options") or []
         tc = params.get("toolCall") or {}
         title = str(tc.get("title") or tc.get("kind") or f"{spec.name} 请求执行操作").strip()[:120]
         tool_key = f"acp:{spec.id}:{tc.get('kind') or 'exec'}"
-
-        allow_once = _pick_option(options, ("allow_once", "allow_always"))
-        allow_always = _pick_option(options, ("allow_always", "allow_once"))
+        # 只选「允许这一次」：「总是允许」会写进外部 Agent 自己的配置，Yip 管不到
+        allow_once = _pick_option(options, ("allow_once",))
         reject_once = _pick_option(options, ("reject_once", "reject_always"))
-
-        pol = settings.yip()["approval"]
-        grants = list((db.task(main["id"]) or {}).get("grants") or [])
-        if pol == "allow_all" or tool_key in grants:
-            opt = allow_always or allow_once
-            return {"outcome": {"outcome": "selected", "optionId": opt}} if opt else {"outcome": {"outcome": "cancelled"}}
-
-        aid = db.insert(
-            "approvals",
-            task_id=tid,
-            main_id=main["id"],
-            run_id=run_id,
-            worker_id=wid,
-            tool=tool_key,
-            args={"title": title, "kind": tc.get("kind") or "exec"},
-            summary=f"{spec.name}：{title}",
-            risk="exec",
-            status="pending",
-            created_at=db.now(),
-        )
-        row = db.q1("SELECT * FROM approvals WHERE id=?", (aid,))
-        events.event(tid, "approval", f"等你允许：{row['summary']}", approval_id=aid)
-        events.publish("approval", row)
-        db.update("tasks", tid, note=f"等你允许：{title}")
-        events.task_changed(tid)
-
-        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-        _APPROVAL_WAITERS[aid] = fut
-        try:
-            decision = await fut
-        finally:
-            _APPROVAL_WAITERS.pop(aid, None)
-
-        if decision == "allow_task" and allow_always:
-            return {"outcome": {"outcome": "selected", "optionId": allow_always}}
-        if decision in ("allow", "allow_task") and allow_once:
-            return {"outcome": {"outcome": "selected", "optionId": allow_once}}
+        asked = not (settings.yip()["approval"] == "allow_all" or tool_key in grants_of(main))
+        decision = await ask_owner(s, main, spec, tool_key=tool_key, title=title,
+                                   kind=str(tc.get("kind") or "exec")) if asked else "allow"
+        if decision in ("allow", "allow_task"):
+            # 对方只给「总是允许」时，只有主人亲手点过才选它，Yip 自己不替主人点
+            opt = allow_once or (_pick_option(options, ("allow_always",)) if asked else None)
+            if opt:
+                return {"outcome": {"outcome": "selected", "optionId": opt}}
         if reject_once:
             return {"outcome": {"outcome": "selected", "optionId": reject_once}}
         return {"outcome": {"outcome": "cancelled"}}
 
-    before = t_shell._snapshot(ws)
-    prompt_text = _build_prompt(card, s, project_dir)
-    if spec.protocol == "cli":
-        cmd = list(pr["cmd"])
+    async def step(title: str, output: str = "", failed: bool = False) -> None:
+        nonlocal step_count
+        if not _alive(s):
+            return
+        step_count += 1
+        db.update("tasks", tid, note=title[:84], progress=round(min(0.1 + step_count * 0.05, 0.92), 3))
+        events.task_changed(tid)
+        events.event(tid, "tool_error" if failed else "step", title[:120], tool=spec.id, label=spec.name, output=output[:600])
+
+    async def thought(text: str) -> None:
+        if _alive(s) and text.strip():
+            await emit_thought(tid, text)
+
+    async def ask(tool_key: str, title: str, kind: str, detail: str = "") -> bool:
+        if settings.yip()["approval"] == "allow_all" or tool_key in grants_of(main):
+            return True
+        decision = await ask_owner(s, main, spec, tool_key=tool_key, title=title, kind=kind, detail=detail)
+        return decision in ("allow", "allow_task")
+
+    if wid == "ext-agy":
+        found = external.agy_custom_agents(project_dir)
+        if found:
+            events.event(tid, "step", f"项目里有 Antigravity 自定义 agent（{'、'.join(found[:3])}），按 4 倍扣配额；Yip 只用默认 agent",
+                         tool=spec.id, label=spec.name)
+
+    before = t_shell._snapshot(snap_root)
+    me = db.task(tid) or {}
+    resident = bool(me.get("resident"))
+    pooled = _POOL.get(tid) if resident else None
+    if pooled and not pooled.alive():
+        _POOL.pop(tid, None)
+        pooled = None
+    if resident:
+        can_resume = bool(pooled) or (proto in ("cli", "app-server", "sdk") and bool(me.get("ext_session")))
+        prompt_text = _resident_prompt(card, s, project_dir, fresh=not can_resume)
+    else:
+        prompt_text = _build_prompt(card, s, project_dir)
+    sid_found: list[str] = []
+    if proto == "app-server":
+        from . import worker_codex
+        handler = worker_codex.TurnHandler(step=step, thought=thought, ask=ask)
+        client = pooled if isinstance(pooled, worker_codex.CodexClient) else None
+        async with _sem(wid):
+            try:
+                if not client:
+                    db.update("tasks", tid, note=f"连接 {spec.name}…", progress=0.05)
+                    events.task_changed(tid)
+                    events.event(tid, "step", f"启动外部队员：{spec.name}", tool=spec.id, label=spec.name)
+                    env, key = worker_codex.env_for(wid)
+                    client = worker_codex.CodexClient(pr["cmd"], project_dir, env)
+                    await client.start()
+                    await client.handshake(key)
+                    thread = await client.open_thread(str(me.get("ext_session") or "") if resident else "")
+                    if resident:
+                        _POOL[tid] = client
+                        db.update("tasks", tid, ext_session=thread)
+                db.update("tasks", tid, note=f"{spec.name} 正在做", progress=0.1)
+                events.task_changed(tid)
+                chunks.append(await client.run_turn(prompt_text, handler))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _POOL.pop(tid, None)
+                await client.close() if client else None
+                raise
+            finally:
+                if client:
+                    client.handler = None
+                if not resident and client:
+                    await client.close()
+    elif proto == "sdk":
+        from . import worker_claude
+        async with _sem(wid):
+            db.update("tasks", tid, note=f"连接 {spec.name}…", progress=0.05)
+            events.task_changed(tid)
+            events.event(tid, "step", f"启动外部队员：{spec.name}", tool=spec.id, label=spec.name)
+            text, sid = await worker_claude.run(
+                spec_id=wid, cli_path=pr["cmd"][0] if pr["cmd"] else "", project_dir=project_dir, prompt=prompt_text,
+                resume=str(me.get("ext_session") or "") if resident else "",
+                step=step, thought=thought, ask=ask, grants=lambda: grants_of(main))
+            chunks.append(text)
+            if resident and sid:
+                db.update("tasks", tid, ext_session=sid)
+    elif proto == "cli":
+        import re as _re
+        ansi_re = _re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+        cmd = _resume_cmd(list(pr["cmd"]), me, resident)
         use_stdin = bool(cmd and cmd[-1] == "-")
         if not use_stdin:
             cmd.append(prompt_text)
         async with _sem(wid):
-            db.update("tasks", tid, note=f"{spec.name} 正在干活", progress=0.15)
+            db.update("tasks", tid, note=f"已启动 {spec.name}，正在读取目录…", progress=0.1)
             events.task_changed(tid)
-            events.event(tid, "step", f"启动外部队员：{spec.name}", tool=spec.id, label=spec.name)
+            events.event(tid, "step", f"启动 {spec.name}，锁定目录 {project_dir.name}", tool=spec.id, label=spec.name)
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(project_dir),
@@ -399,12 +646,75 @@ async def acp_node(s: dict) -> dict:
                 stdin=asyncio.subprocess.PIPE if use_stdin else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=PIPE_LIMIT,
             )
+            if use_stdin and proc.stdin:
+                proc.stdin.write(prompt_text.encode("utf-8"))
+                await proc.stdin.drain()
+                proc.stdin.close()
+
+            out_lines: list[str] = []
+            err_lines: list[str] = []
+            last_emit = 0.0
+            codex_p = codex_log.CodexStderr() if Path(cmd[0]).name == "codex" else None
+
+            def _emit(evs: list[dict]) -> None:
+                nonlocal step_count
+                for ev in evs:
+                    step_count += 1
+                    db.update("tasks", tid, note=ev["text"][:84], progress=round(min(0.12 + step_count * 0.05, 0.92), 3))
+                    events.task_changed(tid)
+                    if ev["type"] == "step":
+                        events.event(tid, "step", ev["text"], tool="run_shell", label=spec.name, output=ev.get("output", ""))
+                    else:
+                        asyncio.ensure_future(emit_thought(tid, ev["text"]))
+
+            async def _pump_stdout() -> None:
+                assert proc.stdout is not None
+                while True:
+                    line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    s_ln = ansi_re.sub("", line.decode("utf-8", errors="replace")).rstrip("\r\n")
+                    out_lines.append(s_ln)
+
+            async def _pump_stderr() -> None:
+                nonlocal step_count, last_emit
+                assert proc.stderr is not None
+                loop = asyncio.get_running_loop()
+                while True:
+                    line = await proc.stderr.readline()
+                    if not line:
+                        break
+                    raw_ln = ansi_re.sub("", line.decode("utf-8", errors="replace")).strip()
+                    if not raw_ln:
+                        continue
+                    err_lines.append(raw_ln)
+                    m_sid = SID_RE.match(raw_ln)
+                    if m_sid:
+                        sid_found.append(m_sid.group(1))
+                    if codex_p:  # Codex：按段拆，日志、hook、回显的提示词、最终回复都不进过程
+                        _emit(codex_p.feed(raw_ln))
+                        continue
+                    if codex_log.LOG.search(raw_ln):
+                        continue
+                    # 过滤纯分隔符或底层元数据头，把真实命令/补丁/思考行实时推送到前端进展流
+                    low = raw_ln.lower()
+                    if raw_ln in ("--------", "---") or low.startswith(("openai codex", "workdir:", "model:", "provider:", "approval:", "sandbox:", "reasoning", "session id:")):
+                        continue
+                    now_t = loop.time()
+                    is_cmd = low.startswith(("exec ", "$ ", "running ", "apply_patch", "file update", "patch "))
+                    if is_cmd or (now_t - last_emit >= 1.2 and len(raw_ln) >= 6):
+                        last_emit = now_t
+                        step_count += 1
+                        prog = round(min(0.12 + step_count * 0.05, 0.92), 3)
+                        short = raw_ln[:84]
+                        db.update("tasks", tid, note=short, progress=prog)
+                        events.task_changed(tid)
+                        events.event(tid, "step" if is_cmd else "thought", short, tool=spec.id, label=spec.name)
+
             try:
-                out_b, err_b = await asyncio.wait_for(
-                    proc.communicate(prompt_text.encode("utf-8") if use_stdin else None),
-                    timeout=900.0,
-                )
+                await asyncio.wait_for(asyncio.gather(_pump_stdout(), _pump_stderr(), proc.wait()), timeout=900.0)
             except asyncio.CancelledError:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
@@ -413,40 +723,53 @@ async def acp_node(s: dict) -> dict:
                 if proc.returncode is None:
                     with contextlib.suppress(ProcessLookupError):
                         proc.kill()
-            stdout_txt = out_b.decode("utf-8", errors="replace").strip()
-            stderr_txt = err_b.decode("utf-8", errors="replace").strip()
+            if codex_p:
+                _emit(codex_p.finish())
+            stdout_txt = "\n".join(out_lines).strip()
+            stderr_txt = "\n".join(err_lines).strip()
             if proc.returncode != 0 and not stdout_txt:
                 raise RuntimeError(f"{spec.name} 执行失败（退出码 {proc.returncode}）：{stderr_txt[-300:]}")
             if stdout_txt:
                 chunks.append(stdout_txt)
+            if resident and sid_found and not me.get("ext_session"):
+                db.update("tasks", tid, ext_session=sid_found[-1])
     else:
-        client = ACPClient(pr["cmd"], project_dir, external.runtime_env(wid),
-                           on_update=on_update, on_permission=on_permission)
+        client = pooled or ACPClient(pr["cmd"], project_dir, external.runtime_env(wid),
+                                     on_update=on_update, on_permission=on_permission)
+        client.on_update, client.on_permission = on_update, on_permission  # 接着用的会话：回调换成这一轮的
         async with _sem(wid):
-            db.update("tasks", tid, note=f"连接 {spec.name}…", progress=0.05)
-            events.task_changed(tid)
-            events.event(tid, "step", f"启动外部队员：{spec.name}", tool=spec.id, label=spec.name)
             try:
-                await client.start()
-                await client.initialize()
-                await client.new_session()
-                db.update("tasks", tid, note=f"{spec.name} 正在干活", progress=0.1)
+                if not pooled:
+                    db.update("tasks", tid, note=f"连接 {spec.name}…", progress=0.05)
+                    events.task_changed(tid)
+                    events.event(tid, "step", f"启动外部队员：{spec.name}", tool=spec.id, label=spec.name)
+                    await client.start()
+                    await client.initialize()
+                    await client.new_session()
+                    if resident:
+                        _POOL[tid] = client
+                db.update("tasks", tid, note=f"{spec.name} 正在做", progress=0.1)
                 events.task_changed(tid)
                 await client.prompt(prompt_text)
             except asyncio.CancelledError:
                 await client.cancel()
                 raise
-            finally:
+            except Exception:
+                _POOL.pop(tid, None)
                 await client.close()
+                raise
+            finally:
+                if not resident:
+                    await client.close()
 
     if not _alive(s):
         raise asyncio.CancelledError()
 
     if thought_buf:
-        events.event(tid, "thought", "".join(thought_buf).strip()[:300])
+        await emit_thought(tid, "".join(thought_buf))
 
-    # 扫描工作文件夹内新增或修改的文件，自动登记为产物
-    made = [p for p, mt in t_shell._snapshot(ws).items() if before.get(p) != mt][:30]
+    # 扫描当前目录新增或修改的文件，自动登记为产物
+    made = [p for p, mt in t_shell._snapshot(snap_root).items() if before.get(p) != mt][:30]
     for p in made:
         artifacts.record(ctx, Path(p))
 

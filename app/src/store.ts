@@ -7,10 +7,18 @@ import type { AppState, Settings, Worker } from "./types";
 
 const EMPTY: AppState = { jobs: [], messages: [], decisions: [], approvals: [], artifacts: [], workspace: "", connectors: 0 };
 
+export interface ChatStream {
+  text: string;
+  status: string;
+  done?: boolean;
+}
+
 export function useData(ready: boolean, onBrowser?: () => void) {
   const [state, setState] = useState<AppState>(EMPTY);
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [stream, setStream] = useState<ChatStream>({ text: "", status: "" });
+  const [fsTick, setFsTick] = useState(0);
 
   const reload = useCallback(async () => {
     const [st, ws, se] = await Promise.all([
@@ -21,6 +29,7 @@ export function useData(ready: boolean, onBrowser?: () => void) {
     setState(st);
     setWorkers(ws);
     setSettings(se);
+    setStream((prev) => (prev.done ? { text: "", status: "" } : prev));
   }, []);
 
   useEffect(() => {
@@ -30,7 +39,44 @@ export function useData(ready: boolean, onBrowser?: () => void) {
     const es = new EventSource(streamUrl());
     es.onmessage = (ev) => {
       try {
-        if (onBrowser && JSON.parse(ev.data)?.type === "browser") onBrowser();
+        const msg = JSON.parse(ev.data);
+        if (msg?.type === "fs_changed" || msg?.type === "project_updated") {
+          setFsTick((n) => n + 1);
+          return;
+        }
+        if (msg?.type === "chat_stream") {
+          const d = msg.data || {};
+          if (d.done) {
+            // 保留已吐出的文本顶住画面，等正式 message 落位后再同一帧替换，避免闪烁
+            setStream((prev) => (prev.text ? { text: prev.text, status: "", done: true } : { text: "", status: "" }));
+          } else {
+            setStream((prev) => ({
+              text: d.reset ? "" : (prev.done ? "" : prev.text) + (typeof d.delta === "string" ? d.delta : ""),
+              status: typeof d.status === "string" ? d.status : (d.delta ? "" : prev.status),
+              done: false,
+            }));
+          }
+          return;  // 流式增量不触发全量 /api/state 重拉
+        }
+        if (msg?.type === "message" && msg.data?.id) {
+          const row = msg.data;
+          if (!row.project_path) {
+            setState((prev) => (
+              prev.messages.some((m) => m.id === row.id)
+                ? prev
+                : { ...prev, messages: [...prev.messages, row] }
+            ));
+            if (row.role === "assistant") {
+              setStream({ text: "", status: "" });
+            }
+          } else {
+            setFsTick((n) => n + 1);
+          }
+        }
+        if (msg?.type === "task" || msg?.type === "event" || msg?.type === "decision" || msg?.type === "approval" || msg?.type === "artifact") {
+          setFsTick((n) => n + 1);
+        }
+        if (onBrowser && msg?.type === "browser") onBrowser();
       } catch { /* ignore */ }
       window.clearTimeout(timer);
       timer = window.setTimeout(() => reload().catch(() => {}), 120);
@@ -41,7 +87,7 @@ export function useData(ready: boolean, onBrowser?: () => void) {
     };
   }, [ready, reload, onBrowser]);
 
-  return { state, workers, settings, reload };
+  return { state, workers, settings, stream, fsTick, reload };
 }
 
 export type Data = ReturnType<typeof useData>;

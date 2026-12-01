@@ -35,3 +35,4 @@ class Override(BaseModel):
 class Assign(BaseModel):
     worker_id: str
     confirm: bool = False
+    mode: Literal["handoff", "restart"] = "handoff"

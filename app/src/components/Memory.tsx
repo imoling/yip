@@ -4,21 +4,24 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { MemoryItem } from "../types";
 import { when } from "../util";
+import { Art, type ArtName } from "./Art";
 import { Icon } from "./Icon";
 import { Sheet } from "./Sheet";
 
 const KINDS: [MemoryItem["kind"], string, string][] = [
   ["persona", "关于 Yip", "你给我起的名字、要我怎么说话"],
   ["preference", "偏好", "你希望我以后怎么做，每次都会照着做"],
+  ["workflow", "协作套路", "哪类活先交给谁、再由谁审查或接力"],
   ["fact", "关于你", "你是谁、在做什么，每次都会带上"],
   ["lesson", "经验", "哪条路试过不行，下次绕开"],
   ["conclusion", "结论", "某件事定下的结论"],
   ["state", "进展", "做到哪一步、卡在哪"],
 ];
-const GROUPS: { id: string; title: string; hint: string; kinds: MemoryItem["kind"][] }[] = [
-  { id: "about", title: "关于你与偏好", hint: "每次对话都会带上", kinds: ["fact", "preference"] },
-  { id: "active", title: "正在投入的事", hint: "阶段进展与定下的结论", kinds: ["state", "conclusion"] },
-  { id: "rules", title: "经验与说话规矩", hint: "关于 Yip 的约定和踩过的坑", kinds: ["persona", "lesson"] },
+const GROUPS: { id: string; title: string; hint: string; kinds: MemoryItem["kind"][]; art: ArtName }[] = [
+  { id: "about", title: "关于你与偏好", hint: "每次对话都会带上", kinds: ["fact", "preference"], art: "soul" },
+  { id: "workflow", title: "小队协作套路", hint: "拆活和派活时按这套规矩来", kinds: ["workflow"], art: "team" },
+  { id: "active", title: "正在投入的事", hint: "阶段进展与定下的结论", kinds: ["state", "conclusion"], art: "list" },
+  { id: "rules", title: "经验与说话规矩", hint: "关于 Yip 的约定和踩过的坑", kinds: ["persona", "lesson"], art: "idea" },
 ];
 const KIND_LABEL: Record<string, string> = Object.fromEntries(KINDS.map(([k, l]) => [k, l]));
 const SRC: Record<string, string> = { manual: "你教的", chat: "聊天里记的", job: "做事时记的" };
@@ -78,14 +81,14 @@ export function Memory() {
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); add(); } }} />
           <div className="row">
             <div className="seg big">
-              {KINDS.slice(0, 4).map(([k, label]) => <button key={k} className={kind === k ? "on" : ""} onClick={() => setKind(k)}>{label}</button>)}
+              {KINDS.slice(0, 5).map(([k, label]) => <button key={k} className={kind === k ? "on" : ""} onClick={() => setKind(k)}>{label}</button>)}
             </div>
             <span className="sp" />
             <button className="go" disabled={!text.trim()} onClick={add} aria-label="记下"><Icon name="plus" /></button>
           </div>
         </div>
         {list.length === 0 && (
-          <div className="list"><div className="li"><span className="ico"><Icon name="brain" /></span>
+          <div className="list"><div className="li"><Art name="memory" size={36} />
             <div className="tx"><b>还没有记忆</b><div className="d">在对话里说「记住：…」，或点右上角「导入资料」把个人简介一次带进来</div></div></div></div>
         )}
         {GROUPS.map((g) => {
@@ -93,7 +96,7 @@ export function Memory() {
           if (!rows.length) return null;
           return (
             <div key={g.id}>
-              <div className="sec-t">{g.title}<span style={{ fontWeight: 400, marginLeft: 8 }}>{g.hint}</span></div>
+              <div className="sec-t art-t"><Art name={g.art} size={22} />{g.title}<span style={{ fontWeight: 400, marginLeft: 8 }}>{g.hint}</span></div>
               <div className="list">
                 {rows.map((m) => (
                   <div className="mem-row" key={m.id}>

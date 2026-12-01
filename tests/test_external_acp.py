@@ -223,3 +223,4 @@ def test_external_check_connection_handshake(fresh_db, tmp_path):
         fail = c.post("/api/external-agents/ext-hermes/check", json={"command": "/nonexistent/hermes-xyz"}).json()
         assert fail["ok"] is False
         assert fail["item"]["checked_ok"] is False
+

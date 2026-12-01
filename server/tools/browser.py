@@ -28,7 +28,7 @@ SNAP_JS = r"""
   const sel = 'a[href], button, input:not([type=hidden]), textarea, select, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [contenteditable=true], [onclick]';
   const out = []; let n = 0;
   for (const el of document.querySelectorAll(sel)) {
-    if (!vis(el) || n >= 120) continue;
+    if (!vis(el) || n >= 60) continue;
     n += 1; el.setAttribute('data-yip-ref', String(n));
     const tag = el.tagName.toLowerCase();
     const kind = tag === 'a' ? '链接' : tag === 'button' || el.getAttribute('role') === 'button' ? '按钮'
@@ -38,7 +38,7 @@ SNAP_JS = r"""
     const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 80) : '';
     out.push(`[${n}] ${kind}${type && type !== 'text' ? '(' + type + ')' : ''}「${label}」${href ? ' → ' + href : ''}`);
   }
-  const text = (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').slice(0, 5000);
+  const text = (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').slice(0, 3500);
   return { title: document.title, url: location.href, items: out, text };
 }
 """
@@ -203,6 +203,23 @@ class Browser:
         await self.ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         self.headed = headed
         self.ctx.on("close", lambda *_: self._closed())
+        self.ctx.on("page", lambda p: asyncio.create_task(self._on_new_page(p)))
+
+    async def _on_new_page(self, page) -> None:
+        """接管网页自己弹出的新标签页 / OAuth 登录窗，自动切到它并直播画面。"""
+        if any(x is page for x in self.pages.values()):
+            return
+        self._tab_seq += 1
+        key = f"pop-{self._tab_seq}"
+        self.pages[key] = page
+        self._bind_page_events(key, page)
+        self.active = key
+        with contextlib.suppress(Exception):
+            await page.wait_for_load_state("domcontentloaded", timeout=8000)
+            self.titles[key] = await page.title() or "新窗口"
+        await self._sync_screencast()
+        self.broadcast_state()
+        await self.push_frame()
 
     async def fetch_text(self, url: str, key: str = "fetch") -> str:
         """用本机 Chrome 打开网页并提取渲染后的正文（适合公众号、小红书、JS 渲染页）。"""
@@ -214,12 +231,20 @@ class Browser:
         is_wx = "mp.weixin.qq.com" in (url or "").lower()
         if is_wx:
             with contextlib.suppress(Exception):
-                await p.wait_for_selector("#js_content, #activity-name, .rich_media_title, #js_image_desc", timeout=6000)
-            await asyncio.sleep(1.2)
-        else:
-            with contextlib.suppress(Exception):
-                await p.wait_for_load_state("networkidle", timeout=5000)
+                await p.wait_for_selector("#js_content, #activity-name, .rich_media_title, #js_image_desc", timeout=4000)
             await asyncio.sleep(0.5)
+        else:
+            # 放弃 networkidle 5 秒死等：轮询正文长度稳定即可（最长 1.2s）
+            prev_len = -1
+            for _ in range(6):
+                await asyncio.sleep(0.2)
+                try:
+                    cur_len = int(await p.evaluate("() => (document.body && document.body.innerText ? document.body.innerText.trim().length : 0)"))
+                except Exception:  # noqa: BLE001
+                    break
+                if cur_len >= 200 and cur_len == prev_len:
+                    break
+                prev_len = cur_len
         await self._refresh_meta(key, p)
         await self.push_frame()
         data = await p.evaluate(r"""() => {
@@ -512,13 +537,17 @@ async def _snap(page, task_id: str | None = None) -> str:
         await page.wait_for_load_state("domcontentloaded", timeout=10000)
     except Exception:  # noqa: BLE001
         pass
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.15)
     d = await page.evaluate(SNAP_JS)
     if task_id and d.get("title"):
         B.titles[task_id] = d["title"]
         B.broadcast_state()
     items = "\n".join(d["items"]) or "（这页上没有能点或能填的东西）"
-    return clip(f"{d['title']}\n{d['url']}\n\n## 能点、能填的（按编号操作）\n{items}\n\n## 页面文字\n{d['text']}", 12000)
+    out = clip(f"{d['title']}\n{d['url']}\n\n## 能点、能填的（按编号操作）\n{items}\n\n## 页面文字\n{d['text']}", 6000)
+    from . import web as t_web
+    if t_web.LOGIN_URL.search(d.get("url") or "") or (len(d.get("text") or "") < 1200 and t_web.LOGIN_TEXT.search(d.get("text") or "")):
+        out += "\n\n【提示：当前页面要求登录，请直接调用 browser_login 传入当前网址和网站名，弹出登录窗口请主人扫码，登完接着查，不要放弃。】"
+    return out
 
 
 async def _el(page, ref: int | str):
@@ -646,20 +675,21 @@ async def browser_screenshot(ctx: Ctx, path: str = "", full_page: bool = False) 
 
 
 async def browser_login(ctx: Ctx, url: str, site: str = "") -> str:
-    """要登录才能看：在右侧浏览器面板打开登录页（也可弹出窗口），在「等你确认」里请主人登录，登好了点一下再接着做。"""
+    """要登录才能看：自动展开右侧内置浏览器打开登录页，在「等你确认」里请主人登录，登好了点一下再接着做。"""
     page = await B.page(ctx.task_id)
     try:
         await page.goto(_norm_url(url), wait_until="domcontentloaded", timeout=30000)
     except Exception:  # noqa: BLE001
         pass
     await B.push_frame()
+    events.publish("browser", {"task_id": ctx.task_id, "login": True})
     from .. import worker
     t = db.task(ctx.task_id) or {}
     main = worker._main_of(ctx.task_id)
     name = site or url
     aid = db.insert("approvals", task_id=ctx.task_id, main_id=main.get("id", ctx.task_id), run_id=t.get("run_id"),
                     worker_id=ctx.worker_id, tool="browser_login", args={"url": url, "site": name},
-                    summary=f"请在右侧浏览器里登录「{name}」，登好了选「登好了」", risk="external",
+                    summary=f"请在右侧浏览器里登录「{name}」，登好了点一下「登好了」", risk="external",
                     status="pending", created_at=db.now())
     row = db.q1("SELECT * FROM approvals WHERE id=?", (aid,))
     events.publish("approval", row)
@@ -671,6 +701,12 @@ async def browser_login(ctx: Ctx, url: str, site: str = "") -> str:
         st = (db.q1("SELECT status FROM approvals WHERE id=?", (aid,)) or {}).get("status")
         if st and st != "pending":
             break
+        # 若等待期间浏览器或标签页被意外关闭，自动重新拉起登录页避免右侧变空白
+        if B.ctx is None or page.is_closed():
+            with contextlib.suppress(Exception):
+                page = await B.page(ctx.task_id)
+                await page.goto(_norm_url(url), wait_until="domcontentloaded", timeout=30000)
+                await B.push_frame()
     else:
         db.update("approvals", aid, status="cancelled", decided_at=db.now())
         st = "timeout"

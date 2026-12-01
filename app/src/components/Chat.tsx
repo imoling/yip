@@ -3,10 +3,11 @@
 import { forwardRef, useEffect, useRef, useState, type RefObject } from "react";
 import { api, rawUrl } from "../api";
 import type { AppState, Artifact, Message, StarterPack, Worker } from "../types";
-import { dayLabel, isLive } from "../util";
+import { dayLabel, echoed, isLive, openDirPage } from "../util";
 import { Composer, type ComposerHandle } from "./Composer";
 import { Icon } from "./Icon";
 import { MessageRow, Say } from "./Messages";
+import { Markdown } from "./Markdown";
 import { Tray } from "./Tray";
 import icon from "../assets/icon.webp";
 import wave from "../assets/wave.webp";
@@ -24,6 +25,7 @@ interface Props {
   pending: string | null;
   thinking: boolean;
   sending: boolean;
+  stream?: { text: string; status: string };
   error: string;
   railOpen: boolean;
   onToggleRail: () => void;
@@ -83,9 +85,10 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
   useEffect(() => {
     const el = box.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [msgs.length, p.pending, p.thinking, p.state.approvals.length]);
+  }, [msgs.length, p.pending, p.thinking, p.state.approvals.length, p.stream?.text, p.stream?.status]);
 
-  const ctx = { state: p.state, workers: p.workers, onOpenFile: p.onOpenFile, onError: p.onError, onChanged: p.onChanged, onMemory: p.onMemory, onAutomations: p.onAutomations, onMember: p.onMember, onSay: (t: string) => { p.onSend(t, []); } };
+  // 卡片上的选项：上一句还在路上就不再发，免得连点发出好几遍
+  const ctx = { state: p.state, workers: p.workers, onOpenFile: p.onOpenFile, onError: p.onError, onChanged: p.onChanged, onMemory: p.onMemory, onAutomations: p.onAutomations, onMember: p.onMember, onSay: (t: string) => { if (!p.sending) p.onSend(t, []); } };
   const rows: JSX.Element[] = [];
   let last = 0;
   // 主人又说了话，之前消息下的按钮就收起来
@@ -167,9 +170,13 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
         ) : (
           <div className="col">
             {rows}
-            {p.pending && <div className="you pend"><span>{p.pending}</span></div>}
-            {(p.pending || p.thinking) && <Say think>正在想<span className="dots"><i /><i /><i /></span></Say>}
-            {!p.pending && !p.thinking && planning && <Say think>正在拆成几块，挑对口的队员<span className="dots"><i /><i /><i /></span></Say>}
+            {p.pending && !echoed(msgs, p.pending) && <div className="you pend"><span>{p.pending}</span></div>}
+            {p.stream?.text ? (
+              <Say><Markdown text={p.stream.text} /></Say>
+            ) : (p.pending || p.thinking || p.stream?.status) ? (
+              <Say think>{p.stream?.status || "正在想"}<span className="dots"><i /><i /><i /></span></Say>
+            ) : null}
+            {!p.pending && !p.thinking && !p.stream?.text && !p.stream?.status && planning && <Say think>正在拆成几块，挑对口的队员<span className="dots"><i /><i /><i /></span></Say>}
             <div style={{ height: 24 }} />
           </div>
         )}
@@ -179,13 +186,26 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
         sending={p.sending}
         error={p.error}
         workspace={p.state.workspace}
+        defaultWorkspace={p.state.default_workspace}
+        recentWorkspaces={p.state.recent_workspaces}
         connectors={p.state.connectors}
         workers={p.workers}
         onSend={p.onSend}
         onFolderSettings={p.onFolder}
         onFolderChanged={p.onFolderChanged}
         onConnectors={p.onConnectors}
-        tray={<Tray state={p.state} workers={p.workers} onError={p.onError} onChanged={p.onChanged} />}
+        tray={<>
+          {(p.state.elsewhere || []).length > 0 && (
+            <div className="fchips elsewhere">
+              {(p.state.elsewhere || []).map((e) => (
+                <button key={e.path} className="fchip" onClick={() => openDirPage(e.path)}>
+                  <Icon name={e.goal ? "target" : "folder"} />「{e.title}」里 {e.count} 件事等你确认
+                </button>
+              ))}
+            </div>
+          )}
+          <Tray state={p.state} workers={p.workers} onError={p.onError} onChanged={p.onChanged} />
+        </>}
       />
     </main>
   );

@@ -8,8 +8,6 @@
 - ask_all：每一步都问（老设置，界面上不再给）
 - allow_all：除了发邮件，什么都不问
 发邮件不管哪种模式、不管「本次都允许」，每次都问（主人定的）。
-
-参照 OpenWorker（MIT）的 coworker/risk.py 和 permissions.py。
 """
 from __future__ import annotations
 
