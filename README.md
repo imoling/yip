@@ -60,7 +60,9 @@
 
 ## 跑起来
 
-桌面版（macOS）：
+直接装：到 [GitHub Releases](https://github.com/imoling/yip/releases) 下载 macOS 的 dmg，或 Windows 安装包（预览版）。国内访问 GitHub 慢的话，代码可以从 [Gitee 镜像](https://gitee.com/imoling/yip) 拉，`git clone https://gitee.com/imoling/yip.git`。
+
+从源码跑桌面版（macOS）：
 
 ```bash
 git clone https://github.com/imoling/yip.git && cd yip
