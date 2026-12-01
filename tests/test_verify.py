@@ -93,7 +93,7 @@ async def test_rework_until_machine_check_passes(model, monkeypatch):
         {"title": "开发", "goal": "写一个网页小游戏", "steps": 3, "accept": ["index.html 能打开"]}])
 
     async def tools(msgs, tools):
-        last = msgs[-1]
+        last = [m for m in msgs if not str(m.get("content") or "").startswith("【当前状态")][-1]  # 最后那条是每轮的当前状态
         reworks = sum("验收没过" in str(m.get("content")) for m in msgs if m["role"] == "user")
         if last["role"] == "tool":
             return {"role": "assistant", "content": "做完了，入口是 index.html"}
@@ -124,7 +124,7 @@ async def test_gives_up_after_max_rework_and_says_so(model, monkeypatch):
 
     async def tools(msgs, tools):
         n["calls"] += 1
-        if msgs[-1]["role"] == "tool":
+        if [m for m in msgs if not str(m.get("content") or "").startswith("【当前状态")][-1]["role"] == "tool":
             return {"role": "assistant", "content": "写好了"}
         return {"role": "assistant", "content": "", "tool_calls": [call("write_file", {"path": "简报.md", "content": "# 简报\n价格 100"})]}
     st["tools"] = tools
@@ -241,7 +241,7 @@ async def test_easy_job_delivers_first_then_reviews(model, monkeypatch):
     monkeypatch.setattr(llm, "chat_json", judge)
 
     async def tools(msgs, tools):
-        if msgs[-1]["role"] == "tool":
+        if [m for m in msgs if not str(m.get("content") or "").startswith("【当前状态")][-1]["role"] == "tool":
             return {"role": "assistant", "content": "写好了"}
         return {"role": "assistant", "content": "", "tool_calls": [call("write_file", {"path": "简报.md", "content": "# 简报\n价格 100"})]}
     st["tools"] = tools

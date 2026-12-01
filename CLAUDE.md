@@ -32,7 +32,11 @@
 | 操作电脑 | `tools/computer.py` | 用「辅助功能」看应用界面、按编号点和打字；任何模式都问，可以选「这件事里的电脑操作都允许」；命令行里的 osascript 在自动模式下也要问 |
 | 外部队员的安全规矩 | `external.runtime_env`、`worker_acp.ask_owner` | 环境变量走白名单，别家密钥不给，本机登录模式连本家密钥也不给；越界的命令和改动逐条进「等你确认」；只替主人选「允许这一次」，不选会写进外部 Agent 配置的「总是允许」；Antigravity 不带 `--agent`（自定义 agent 按 4 倍扣配额） |
 | 打码 | `server/setup.py` | 主人在对话里贴的 key 一进来就换成「【密钥 tvly-…a3F9】」，库、模型、记忆里只有占位符；Yip 用聊天里的工具自己写进设置 |
-| 干活的方式 | 设置 `engine`（`worker_deep.py`） | 标准 `classic` / Deep Agents（试验）`deep` |
+| 干活的方式 | 设置 `engine`（`worker_deep.py`、`worker_sdk.py`） | 标准 `classic` / Deep Agents（试验）`deep` / Agent SDK（试验）`sdk`：队员用 Claude Code 的工具干活，模型照旧用设置里的，要这家服务有 Anthropic 兼容入口（`providers.Preset.anthropic_url`，本机应用管的服务走它的 `anthropic_env`，比如 Switchboard）；用不了时按标准方式干并在进度里记一笔；用量按 `worker_claude.tokens_of` 记（缓存读到的按十分之一），到上限时在下一次调工具前（PreToolUse 钩子）停下，照样进「等你确认」 |
+| 标准方式的提速 | `worker.prompt_parts`、`parallel_ok`、`compact_messages`、`squash_history` | 系统提示分固定段和每轮变化段（变化段是对话最后那条「当前状态」），按前缀缓存的服务能命中；连着的只读调用同时跑；模型边出边推 `task_stream`（不落库）；几轮前的读文件和命令输出只留头尾，太长压成前情；有 `grep`、`glob`、`write_todos`（步骤只在右栏） |
+| 生图 / 生视频 | 设置 `image_model` / `video_model`（`server/media.py`、`tools/media.py`） | 「设置 · 模型」最下面：自动（本机有 Switchboard 就走它的 MCP）/ 指定 `服务:模型` / 关；生视频第一版只走 Switchboard；队员按 `workers/_skills.json` 的 `_media` 名单带这两个工具，出的文件进 `assets/` 记成产物 |
+| 第一次见面 | `Welcome.tsx`、`/api/welcome`、设置 `welcomed` / `welcome_chat` | 没走过欢迎、又没配模型或没起名时弹：称呼 → 模型（一键用本机 Switchboard / Ollama）→ 文件夹和模式 → 外部队员上岗；配好模型后能换「在对话里聊着配」，Yip 按 `soul.welcome_hint` 一件件问，问完调 `finish_welcome` |
+| 默认上岗 | `ExternalSpec.default_on`、`external.get_entry` | 主人没动过开关、本机检测到命令就默认上岗（私有扩展里的队员用）；测试里一律当没装（`conftest.no_local_agents`） |
 | 本次都允许 | `allow_task` / `tasks.grants` | 这件事里同一个工具不再问 |
 | 产物 | `artifacts` | 队员写进工作文件夹的文件和汇总文档 |
 | 改动 | `server/codechange.py`、消息 `kind=changes`、右栏「改动」页签 | 代码工程不交附件，交这件事改了哪些文件（开工前给 git 工作区拍树快照，收尾比对）、跑过的测试、还差什么；日志、补丁、编译产物、缓存不列；队员的临时文件放 `.yip/tmp/`（自带忽略，收尾清掉） |

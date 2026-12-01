@@ -20,23 +20,26 @@ class Preset:
     note: str = ""          # 界面副文案：只写不填会怎样 / 例外
     managed: bool = False   # 地址和密钥由本机应用管（server/apps.py）：界面不让填，每次请求现读
     egg: bool = False       # 彩蛋：平时不露面，连点 Switchboard 10 下才出来
+    anthropic_url: str = "" # Anthropic 兼容入口：有它才能用 Agent SDK 引擎（worker_sdk.py）
 
 
 PRESETS: list[Preset] = [
     Preset("deepseek", "DeepSeek", "https://api.deepseek.com", "deepseek-v4-pro", "deepseek-flash",
-           "https://platform.deepseek.com/api_keys"),
+           "https://platform.deepseek.com/api_keys", anthropic_url="https://api.deepseek.com/anthropic"),
     Preset("xfyun", "讯飞星火", "https://spark-api-open.xf-yun.com/v1", "4.0Ultra", "lite",
            "https://console.xfyun.cn/services/bm4"),
     Preset("qwen", "通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "qwen-turbo",
-           "https://bailian.console.aliyun.com/?apiKey=1"),
+           "https://bailian.console.aliyun.com/?apiKey=1",
+           anthropic_url="https://dashscope.aliyuncs.com/apps/anthropic"),
     Preset("zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-5.2", "glm-4-flash",
-           "https://open.bigmodel.cn/usercenter/apikeys"),
+           "https://open.bigmodel.cn/usercenter/apikeys", anthropic_url="https://open.bigmodel.cn/api/anthropic"),
     Preset("kimi", "Kimi", "https://api.moonshot.cn/v1", "kimi-k2.6", "kimi-k2.6",
-           "https://platform.moonshot.cn/console/api-keys"),
+           "https://platform.moonshot.cn/console/api-keys", anthropic_url="https://api.moonshot.cn/anthropic"),
     Preset("doubao", "豆包", "https://ark.cn-beijing.volces.com/api/v3", "", "",
            "https://console.volcengine.com/ark", note="模型名填方舟里的推理接入点 ID"),
     Preset("minimax", "MiniMax", "https://api.minimaxi.com/v1", "MiniMax-M2.5", "MiniMax-M2.5",
-           "https://platform.minimaxi.com/user-center/basic-information/interface-key"),
+           "https://platform.minimaxi.com/user-center/basic-information/interface-key",
+           anthropic_url="https://api.minimaxi.com/anthropic"),
     Preset("openai", "OpenAI", "https://api.openai.com/v1", "gpt-5.6-sol", "gpt-5.6-sol",
            "https://platform.openai.com/api-keys"),
     Preset("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "z-ai/glm-5.2", "z-ai/glm-5.2",

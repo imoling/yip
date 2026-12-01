@@ -26,8 +26,12 @@ def _mode(worker_id: str | None = None) -> str:
         return "acp"
     if not llm.configured():
         return "demo"
-    from . import worker_deep
-    return "deep" if worker_deep.engine() == "deep" and worker_deep.available() else "agent"
+    from . import worker_deep, worker_sdk
+    eng = worker_deep.engine()
+    if eng == "sdk":
+        why = worker_sdk.why_not()
+        return "sdk" if not why else "agent"
+    return "deep" if eng == "deep" and worker_deep.available() else "agent"
 
 
 class Runner:
@@ -62,9 +66,14 @@ class Runner:
             "task_id": task_id, "run_id": run_id, "worker_id": t["worker_id"], "goal": t["goal"],
             "constraints": cons, "seen": len(cons), "scratchpad": [], "step": 0,
             "max_steps": max(2, min(int(t["steps"] or 4), 8)), "result": None,
-            "mode": _mode(t["worker_id"]), "deep_thread": run_id,
+            "mode": (mode := _mode(t["worker_id"])), "deep_thread": run_id,
             "messages": [{"role": "user", "content": t["goal"]}], "pending": [],
         }
+        if mode == "agent":
+            from . import worker_deep, worker_sdk
+            why = worker_sdk.why_not() if worker_deep.engine() == "sdk" else ""
+            if why:
+                events.event(task_id, "step", f"Agent SDK 这次用不了：{why}；按标准方式干")
         job = asyncio.create_task(self._run(task_id, run_id, state))
         self.runs[task_id] = (job, run_id)
         return run_id

@@ -819,12 +819,15 @@ async def browse_project_dirs(path: str = ""):
 
 
 @app.get("/api/projects/tree")
-async def project_tree(path: str):
+async def project_tree(path: str, sub: str = ""):
+    """sub：只要这个子文件夹的一层（前端展开 partial 文件夹时用）"""
     try:
         root = project.resolve_project(path)
+        tree = project.scan_tree(root, sub=sub) if sub else project.scan_tree(root)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    tree = project.scan_tree(root)
+    if sub:
+        return {"path": str(root), "sub": sub, "tree": tree}
     return {"path": str(root), "tree": tree, "files": project.flat_files(tree)}
 
 
@@ -853,7 +856,12 @@ async def set_resident(body: dict):
     from . import resident
     try:
         pp = str(project.resolve_project(str(body.get("path") or "")))
-        return {"resident_worker": resident.set_choice(pp, str(body.get("worker_id") or ""))}
+        out = {}
+        if "worker_id" in body:
+            out["resident_worker"] = resident.set_choice(pp, str(body.get("worker_id") or ""))
+        if "model" in body:  # 驻场时临时换模型，下一轮生效
+            out["resident_model"] = resident.set_model(pp, str(body.get("model") or ""))
+        return out
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
 
@@ -2008,6 +2016,15 @@ async def update_external_agent(aid: str, body: dict):
     return item
 
 
+@app.get("/api/external-agents/{aid}/models")
+async def external_agent_models(aid: str):
+    """队员页和输入框的模型下拉：从它自己那里读能用哪些模型；读不到就空着，照样能手填"""
+    from . import external
+    if aid not in external.BY_ID:
+        _404("外部队员")
+    return await external.list_models(aid)
+
+
 @app.post("/api/external-agents/{aid}/probe")
 async def probe_external_agent(aid: str, body: dict | None = None):
     from . import external
@@ -2047,7 +2064,12 @@ async def install_external_agent(aid: str):
 async def get_settings():
     s = settings.public()
     s["feishu"] = {**(s.get("feishu") or {}), **remote_approval.BRIDGE.status()}
-    return {**s, "status": llm.status()}
+    from . import media, worker_sdk
+    why = worker_sdk.why_not()
+    if why.startswith("还没测过"):  # 当前服务没测过：后台补测，下次打开设置就有结果
+        asyncio.create_task(worker_sdk.probe_current())
+    return {**s, "status": llm.status(), "sdk_why": why,
+            "media": {k: media.why_off(k) for k in media.KINDS}}
 
 
 @app.get("/api/mail/presets")
@@ -2075,7 +2097,12 @@ async def put_settings(body: dict):
     if "feishu" in body:
         remote_approval.BRIDGE.restart_client()
     s["feishu"] = {**(s.get("feishu") or {}), **remote_approval.BRIDGE.status()}
-    return {**s, "status": llm.status()}
+    from . import media, worker_sdk
+    why = worker_sdk.why_not()
+    if why.startswith("还没测过"):  # 当前服务没测过：后台补测，下次打开设置就有结果
+        asyncio.create_task(worker_sdk.probe_current())
+    return {**s, "status": llm.status(), "sdk_why": why,
+            "media": {k: media.why_off(k) for k in media.KINDS}}
 
 
 @app.post("/api/settings/feishu/test")
@@ -2086,8 +2113,12 @@ async def feishu_test(body: dict | None = None):
 @app.post("/api/settings/test")
 async def test_settings(body: dict | None = None):
     try:
-        await llm.chat([{"role": "user", "content": "回复 ok"}], json_mode=False, timeout=15,
-                       override=settings.override(body or {}))
+        o = settings.override(body or {})
+        await llm.chat([{"role": "user", "content": "回复 ok"}], json_mode=False, timeout=15, override=o)
+        from . import worker_sdk  # 顺带看这个地址有没有 Anthropic 入口：有就能用 Agent SDK 引擎
+        b = body or {}
+        await worker_sdk.probe_and_remember(str(b.get("provider") or ""), o.get("base_url") or "",
+                                            o.get("api_key") or "", str(b.get("model") or ""))
         return {"ok": True}
     except Exception as e:
         return {"ok": False, "error": f"连不上：{llm.human_reason(str(e))}", "detail": str(e)[:300]}
@@ -2122,5 +2153,71 @@ async def stream():
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
+# ---------- 第一次见面：欢迎浮层（app/src/components/Welcome.tsx） ----------
+async def _ollama_models() -> list[str]:
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=1.5, trust_env=False) as c:
+            r = await c.get("http://127.0.0.1:11434/api/tags")
+            return [m["name"] for m in (r.json().get("models") or []) if m.get("name")][:8]
+    except Exception:  # noqa: BLE001 — 没装、没开都当没有
+        return []
+
+
+@app.get("/api/welcome")
+async def welcome_state():
+    from . import external, soul, switchboard
+    y = settings.yip()
+    named = soul.named()
+    ext = [{"id": e["id"], "name": e["name"], "avatar": e["avatar"], "enabled": e["enabled"],
+            "introduction": e["introduction"], "default_on": external.BY_ID[e["id"]].default_on}
+           for e in external.list_all() if e["status"] == "ready" and e["installed"]]
+    ext.sort(key=lambda e: (not e["default_on"], e["name"]))  # 默认上岗的排前面
+    return {
+        "show": not y.get("welcomed") and (not settings.configured() or not named),
+        "configured": settings.configured(), "named": named, "soul": y["soul"],
+        "workspace": str(settings.workspace()), "approval": y["approval"],
+        "local": {"switchboard": bool(switchboard.key()), "ollama": await _ollama_models()},
+        "externals": ext,
+    }
+
+
+@app.post("/api/welcome/model")
+async def welcome_model(body: dict):
+    """一键用本机的模型服务：switchboard 让它分档；ollama 用拉好的第一个模型"""
+    use = str(body.get("use") or "")
+    if use == "switchboard":
+        settings.save({"model": "switchboard:router-high", "fast_model": "switchboard:router-low"})
+    elif use == "ollama":
+        names = await _ollama_models()
+        name = str(body.get("model") or "") or (names[0] if names else "")
+        if not name:
+            raise HTTPException(400, "Ollama 里还没有模型")
+        settings.save({"providers": {"ollama": {"base_url": "http://localhost:11434/v1"}},
+                       "model": f"ollama:{name}", "fast_model": f"ollama:{name}"})
+    else:
+        raise HTTPException(400, "use 只能是 switchboard / ollama")
+    try:
+        await llm.chat([{"role": "user", "content": "回一个字：好"}], fast=True, json_mode=False, timeout=30)
+        err = ""
+    except llm.LLMError as e:
+        err = llm.human_reason(str(e))
+    return {"ok": not err, "error": err}
+
+
+@app.post("/api/welcome/done")
+async def welcome_done(body: dict | None = None):
+    """chat=true：关掉浮层，Yip 在对话里接着问没配的；否则就是走完或跳过"""
+    from . import soul
+    chat = bool((body or {}).get("chat"))
+    settings.save({"yip": {"welcomed": True, "welcome_chat": chat}})
+    if chat:
+        first = ("好，那我们聊着配。先说说，你想叫我什么，我又该怎么称呼你" if not soul.named()
+                 else f"好，那我们聊着配。工作文件夹先用 {settings.workspace()}，你看行吗")
+        events.message(None, "assistant", first)
+    return {"ok": True}
+
+
 if WEB.is_dir():  # 冻结后两处都没有：页面由 Tauri 自己托管
     app.mount("/", StaticFiles(directory=str(WEB), html=True), name="web")
+

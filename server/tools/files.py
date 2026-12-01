@@ -95,6 +95,96 @@ async def edit_file(ctx: Ctx, path: str, old: str, new: str) -> str:
         project.mark_write_end(p, ctx.task_id)
 
 
+SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target", ".next", ".cache", ".yip"}
+MAX_HITS = 200
+
+
+def _walk(root: Path):
+    for d, dirs, files in __import__("os").walk(root):
+        dirs[:] = [x for x in dirs if x not in SKIP and not x.startswith(".")]
+        for f in files:
+            if not f.startswith("."):
+                yield Path(d) / f
+
+
+def _rel(ctx: Ctx, p: Path) -> str:
+    try:
+        return str(p.relative_to(ctx.workspace.resolve()))
+    except ValueError:
+        return str(p)
+
+
+async def glob_files(ctx: Ctx, pattern: str, path: str = ".") -> str:
+    """按文件名找：**/*.md、*需求*.xlsx"""
+    root = inside(ctx, path, read=True)
+    if not root.is_dir():
+        raise ToolError(f"没有这个文件夹：{path}")
+    import fnmatch
+    pat = pattern.strip() or "*"
+    flat = pat.removeprefix("**/")
+    hits = []
+    for f in _walk(root):
+        rel = str(f.relative_to(root))
+        if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(f.name, flat):
+            hits.append((f.stat().st_mtime, _rel(ctx, f)))
+            if len(hits) >= MAX_HITS * 5:
+                break
+    hits.sort(reverse=True)  # 新改的在前
+    rows = [h[1] for h in hits[:MAX_HITS]]
+    more = f"\n…还有 {len(hits) - MAX_HITS} 个，换个更细的模式" if len(hits) > MAX_HITS else ""
+    return ("\n".join(rows) + more) if rows else f"没有匹配「{pattern}」的文件"
+
+
+async def grep_files(ctx: Ctx, pattern: str, path: str = ".", glob: str = "", ignore_case: bool = True) -> str:
+    """按内容搜正则，每行返回文件、行号和内容，最多 200 行。有 rg 用 rg，没有用 Python 扫。"""
+    import asyncio
+    import re
+    import shutil
+    root = inside(ctx, path, read=True)
+    rg = shutil.which("rg")
+    if rg:
+        cmd = [rg, "-n", "--no-heading", "--color", "never", "-M", "300", "--max-count", "50"]
+        if ignore_case:
+            cmd.append("-i")
+        if glob:
+            cmd += ["-g", glob]
+        cmd += ["-e", pattern, str(root)]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), 30)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise ToolError("搜太久了，缩小范围再试")
+        if proc.returncode == 2:
+            raise ToolError(f"搜索出错：{err.decode('utf-8', 'replace')[:200]}")
+        base = str(ctx.workspace.resolve()) + "/"
+        lines = [ln.removeprefix(base) for ln in out.decode("utf-8", "replace").splitlines()]
+    else:
+        try:
+            rx = re.compile(pattern, re.I if ignore_case else 0)
+        except re.error as e:
+            raise ToolError(f"正则写得不对：{e}")
+        import fnmatch
+        lines = []
+        for f in (_walk(root) if root.is_dir() else [root]):
+            if glob and not fnmatch.fnmatch(f.name, glob):
+                continue
+            if f.suffix.lower() not in TEXT_EXT and f.stat().st_size > 2_000_000:
+                continue
+            try:
+                for i, ln in enumerate(f.read_text("utf-8", errors="strict").splitlines(), 1):
+                    if rx.search(ln):
+                        lines.append(f"{_rel(ctx, f)}:{i}:{ln[:300]}")
+            except (UnicodeDecodeError, OSError):
+                continue
+            if len(lines) > MAX_HITS:
+                break
+    if not lines:
+        return f"没搜到「{pattern}」"
+    more = f"\n…还有 {len(lines) - MAX_HITS} 行，缩小范围再搜" if len(lines) > MAX_HITS else ""
+    return "\n".join(lines[:MAX_HITS]) + more
+
+
 def _size(a: dict) -> str:
     n = len((a.get("content") or "").encode())
     return f"{n / 1024:.1f} KB" if n >= 1024 else f"{n} 字节"
@@ -107,6 +197,16 @@ TOOLS = [
     Tool("read_file", "读取工作文件夹里的文本文件。",
          obj({"path": {"type": "string", "description": "相对工作文件夹的路径"}}),
          read_file, READ, lambda a: f"读取 {a.get('path', '')}", "读取"),
+    Tool("glob", "按文件名找文件，支持通配符，如 **/*.md、*需求*.xlsx；新改的排前面。",
+         obj({"pattern": {"type": "string", "description": "文件名模式"},
+              "path": {"type": "string", "description": "从哪个文件夹找，默认 ."}}, ["pattern"]),
+         glob_files, READ, lambda a: f"找文件 {a.get('pattern', '')}", "找文件"),
+    Tool("grep", "按内容搜文件（正则），每行返回文件、行号和那一行；先搜再读，比挨个 read_file 快。",
+         obj({"pattern": {"type": "string", "description": "正则或关键词"},
+              "path": {"type": "string", "description": "从哪个文件夹搜，默认 ."},
+              "glob": {"type": "string", "description": "只搜这些文件，如 *.py"},
+              "ignore_case": {"type": "boolean"}}, ["pattern"]),
+         grep_files, READ, lambda a: f"搜索 {a.get('pattern', '')}", "搜索"),
     Tool("write_file", "在工作文件夹里写一个文件（新建或整个覆盖）。交付物用它落盘，Markdown 优先。",
          obj({"path": {"type": "string", "description": "相对工作文件夹的路径，如 竞品简报/定价.md"},
               "content": {"type": "string", "description": "完整文件内容"}}),

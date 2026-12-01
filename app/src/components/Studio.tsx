@@ -2,9 +2,10 @@
 // 目录工作台（v10 定稿）：
 // 左栏「项目切换 + 单色文件树」· 中间 C 位「小队调度与对话执行流」· 右栏「按需展开的多页签辅栏工作台（文件/终端/原型/上下文）」。
 // 同时内置项目上下文自动抽取（/init）与执行后自演进沉淀（Self-Improving）。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, BASE, rawUrl } from "../api";
 import { pickFolder } from "../tauri";
+import { useTaskStream } from "../store";
 import type {
   Goal,
   AppState, Artifact, Job, ProfileCatalogItem, CodeChange, ProjectInfo, ProjectSummary, Task, TaskEvent, TreeNode, Worker,
@@ -117,6 +118,9 @@ export function Studio(p: Props) {
   const [openRel, setOpenRel] = useState<string>("");
   const [showSetup, setShowSetup] = useState<boolean>(false);
   const [openDirs, setOpenDirs] = useState<Record<string, boolean>>({});
+  const [subs, setSubs] = useState<Record<string, TreeNode[]>>({}); // 展开时现拉的文件夹（扫描没覆盖到的）
+  const openDirsRef = useRef(openDirs);
+  openDirsRef.current = openDirs;
   const [sending, setSending] = useState(false);
   const [initing, setIniting] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
@@ -158,12 +162,40 @@ export function Studio(p: Props) {
     setProjState(st);
   }, []);
 
+  // 话里提到的文件按这个找：完整相对路径，或者项目里只有一个同名文件时按文件名
+  const fileIndex = useMemo(() => {
+    const byRel = new Set<string>();
+    const names = new Map<string, string[]>();
+    const walk = (ns: TreeNode[]) => ns.forEach((n) => {
+      if (n.dir) return walk((n.partial ? subs[n.rel] : n.children) || []);
+      byRel.add(n.rel);
+      names.set(n.name, [...(names.get(n.name) || []), n.rel]);
+    });
+    walk(tree);
+    const byName = new Map<string, string>();
+    names.forEach((rels, nm) => { if (rels.length === 1) byName.set(nm, rels[0]); });
+    return { byRel, byName };
+  }, [tree, subs]);
+  const subsRef = useRef<{ path: string; rels: string[] }>({ path: "", rels: [] });
+  const loadSub = useCallback((dirPath: string, rel: string) => {
+    api<{ tree: TreeNode[] }>(`/api/projects/tree?path=${encodeURIComponent(dirPath)}&sub=${encodeURIComponent(rel)}`)
+      .then((r) => setSubs((d) => ({ ...d, [rel]: r.tree })))
+      .catch(() => {});
+  }, []);
+  useEffect(() => { subsRef.current.rels = Object.keys(subs); }, [subs]);
+
   const loadTree = useCallback(async (dirPath: string) => {
     if (!dirPath) return;
     const r = await api<{ tree: TreeNode[]; files: string[] }>(`/api/projects/tree?path=${encodeURIComponent(dirPath)}`);
     setTree(r.tree);
     setFlatFiles(r.files);
-  }, []);
+    // 现拉过的文件夹：换了项目全丢；开着的跟着刷新，关着的丢掉，下次展开再拉
+    const same = subsRef.current.path === dirPath;
+    subsRef.current.path = dirPath;
+    const keep = same ? subsRef.current.rels.filter((rel) => openDirsRef.current[rel]) : [];
+    setSubs((old) => Object.fromEntries(keep.filter((rel) => old[rel]).map((rel) => [rel, old[rel]])));
+    keep.forEach((rel) => loadSub(dirPath, rel));
+  }, [loadSub]);
 
   /** 在右侧辅栏打开指定页签 */
   const openWorkbench = useCallback((tab: WbTab, fileRel?: string) => {
@@ -443,9 +475,19 @@ export function Studio(p: Props) {
     <NewProject profiles={profiles} workers={p.workers} onClose={() => setNewProj(false)} onCreated={onCreated} />
   );
 
+  async function pickResidentModel(m: string) {
+    if (!project) return;
+    setProject({ ...project, resident_model: m });
+    try {
+      await api("/api/projects/resident", { method: "PUT", body: { path: project.path, model: m } });
+    } catch (e) {
+      setErr(`没换成：${(e as Error).message}`);
+    }
+  }
+
   async function pickResident(wid: string) {
     if (!project) return;
-    setProject({ ...project, resident_worker: wid });
+    setProject({ ...project, resident_worker: wid, ...(wid !== project.resident_worker ? { resident_model: "" } : {}) });
     try {
       await api("/api/projects/resident", { method: "PUT", body: { path: project.path, worker_id: wid } });
     } catch (e) {
@@ -526,6 +568,14 @@ export function Studio(p: Props) {
   const msgCtx: Ctx = {
     state: projState,
     workers: p.workers,
+    fileRef: (ref) => {
+      let r = ref.startsWith(project.path + "/") ? ref.slice(project.path.length + 1) : ref.replace(/^\.\//, "");
+      if (r.startsWith("/") || r.startsWith("~")) return null;
+      r = r.replace(/\/$/, "");
+      const rel = fileIndex.byRel.has(r) ? r : (fileIndex.byName.get(r.split("/").pop() || "") || "");
+      if (!rel) return null;
+      return () => { setShowSetup(false); openWorkbench("file", rel); };
+    },
     onOpenFile: (a: Artifact) => {
       if (a.path.startsWith(project.path + "/")) {
         setShowSetup(false);
@@ -740,8 +790,12 @@ export function Studio(p: Props) {
                 depth={0}
                 openRel={rightOpen && wbTab === "file" ? openRel : ""}
                 openDirs={openDirs}
+                subs={subs}
                 marks={marks}
-                onToggleDir={(rel) => setOpenDirs((d) => ({ ...d, [rel]: !d[rel] }))}
+                onToggleDir={(rel, partial) => {
+                  if (partial && !openDirs[rel] && !subs[rel]) loadSub(curPath, rel);
+                  setOpenDirs((d) => ({ ...d, [rel]: !d[rel] }));
+                }}
                 onSelect={(rel) => (marks.has(rel) ? openChanges("", rel) : openWorkbench("file", rel))}
                 onRef={(rel) => refSnippet(`#${rel}`)}
               />
@@ -876,7 +930,8 @@ export function Studio(p: Props) {
                 onFolderChanged={() => {}}
                 onConnectors={p.onConnectors}
                 tray={<Tray state={projState} workers={p.workers} onError={setErr} onChanged={() => { loadState(project.path).catch(() => {}); }} />}
-                resident={{ value: project.resident_worker || "yip", talking, onChange: pickResident }}
+                resident={{ value: project.resident_worker || "yip", talking, onChange: pickResident,
+                  model: project.resident_model || "", onModel: pickResidentModel }}
                 running={!!pickJob && isLive(pickJob)}
                 onStop={pickJob ? () => { api(`/api/tasks/${pickJob.id}/cancel`, { body: {} }).then(() => loadState(project.path)).catch(() => {}); } : undefined}
               />
@@ -1123,18 +1178,20 @@ function ProjectSetupCard({ project, profiles, workers, onPickOther, onSubmit, o
 }
 
 /** 单色细线文件树 */
-function TreeList({ nodes, depth, openRel, openDirs, marks, onToggleDir, onSelect, onRef }: {
-  nodes: TreeNode[]; depth: number; openRel: string; openDirs: Record<string, boolean>; marks: Set<string>;
-  onToggleDir: (rel: string) => void; onSelect: (rel: string) => void; onRef: (rel: string) => void;
+function TreeList({ nodes, depth, openRel, openDirs, subs, marks, onToggleDir, onSelect, onRef }: {
+  nodes: TreeNode[]; depth: number; openRel: string; openDirs: Record<string, boolean>; subs: Record<string, TreeNode[]>;
+  marks: Set<string>;
+  onToggleDir: (rel: string, partial: boolean) => void; onSelect: (rel: string) => void; onRef: (rel: string) => void;
 }) {
   return (
     <>
       {nodes.map((n) => {
         const isOpen = !!openDirs[n.rel];
+        const kids = n.partial ? subs[n.rel] : n.children;
         return (
           <div key={n.rel}>
             <div className={`st-item ${!n.dir && openRel === n.rel ? "on" : ""} ${!n.dir && marks.has(n.rel) ? "mod" : ""}`} style={{ paddingLeft: 8 + depth * 13 }}>
-              <button className="st-rowbtn" onClick={() => (n.dir ? onToggleDir(n.rel) : onSelect(n.rel))} title={n.rel}>
+              <button className="st-rowbtn" onClick={() => (n.dir ? onToggleDir(n.rel, !!n.partial) : onSelect(n.rel))} title={n.rel}>
                 <FileLineIcon dir={n.dir} open={isOpen} kind={n.kind} />
                 <span className="nm">{n.name}</span>
                 {n.active_worker && <span className="st-busy" title={`${n.active_worker}正在修改`} />}
@@ -1142,8 +1199,8 @@ function TreeList({ nodes, depth, openRel, openDirs, marks, onToggleDir, onSelec
               </button>
               <button className="st-refbtn" title="引用到输入框" onClick={() => onRef(n.rel)}>#</button>
             </div>
-            {n.dir && isOpen && n.children && n.children.length > 0 && (
-              <TreeList nodes={n.children} depth={depth + 1} openRel={openRel} openDirs={openDirs} marks={marks}
+            {n.dir && isOpen && kids && kids.length > 0 && (
+              <TreeList nodes={kids} depth={depth + 1} openRel={openRel} openDirs={openDirs} subs={subs} marks={marks}
                 onToggleDir={onToggleDir} onSelect={onSelect} onRef={onRef} />
             )}
           </div>
@@ -1548,7 +1605,7 @@ function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
   );
 }
 
-const SKIP_TRACE_EV = new Set(["created", "planned", "dispatched", "summarized", "memorized", "queued", "constraint_added", "done", "reopened"]);
+const SKIP_TRACE_EV = new Set(["created", "planned", "dispatched", "summarized", "memorized", "queued", "constraint_added", "done", "reopened", "todos"]);
 const hmTime = (ms: number) => new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
 function fmtDur(ms: number): string {
@@ -1560,7 +1617,7 @@ function fmtDur(ms: number): string {
 
 // 只读的工具：连着几次合成一行「看了 6 个文件，搜了 2 次」
 const READ_TOOLS: Record<string, string> = {
-  read_file: "file", list_dir: "dir", web_search: "search", web_fetch: "web", load_skill: "skill",
+  read_file: "file", list_dir: "dir", grep: "search", glob: "search", web_search: "search", web_fetch: "web", load_skill: "skill",
   browser_open: "web", browser_snapshot: "web", browser_screenshot: "web", browser_scroll: "web", browser_back: "web",
   check_page: "web", mail_search: "mail", mail_read: "mail", computer_look: "screen",
 };
@@ -1632,8 +1689,9 @@ function toLines(evs: TaskEvent[], arts: Artifact[], root: string): FlowLine[] {
       }
     }
     if (!text) continue;
-    const tone = e.type === "tool_error" || e.type === "error" || e.type === "verify_failed" ? "bad"
-      : e.type === "rework" || e.type === "approval" || e.type === "denied" ? "warn"
+    // 某一步没成是常事（队员会自己换办法），用提醒色；整件事出错、验收没过才用红色
+    const tone = e.type === "error" || e.type === "verify_failed" ? "bad"
+      : e.type === "tool_error" || e.type === "rework" || e.type === "approval" || e.type === "denied" ? "warn"
       : e.type === "verified" ? "ok" : "";
     out.push({ k: "note", id: e.id, text, tone, at: e.created_at, problems: pl.problems });
   }
@@ -1648,6 +1706,7 @@ function KidFlow({ kid, nowMs, fsTick, ctx, projectPath, jobId, since, until, de
 }) {
   const [allEvs, setEvs] = useState<TaskEvent[] | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
+  const liveSay = useTaskStream(kid.id);
   const ranged = since !== undefined;
   const live = ranged ? until === undefined && isLive(kid) : isLive(kid);
   const [open, setOpen] = useState(defaultOpen || live);
@@ -1748,6 +1807,7 @@ function KidFlow({ kid, nowMs, fsTick, ctx, projectPath, jobId, since, until, de
               </div>
             );
           })}
+          {live && liveSay && <div className="fl-l think">{liveSay.slice(-240)}</div>}
           {!ranged && kid.status === "done" && kid.result && lines.length === 0 && <div className="fl-l think">{kid.result.slice(0, 300)}</div>}
         </div>
       )}

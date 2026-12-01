@@ -189,6 +189,8 @@ export interface ProjectInfo extends ProjectSummary {
   rule_note?: string;
   trace_mode?: "detailed" | "compact";
   resident_worker?: string; // 输入框选择器：驻场队员 id，yip 是 Yip 派活
+  /** 驻场的外部队员这会儿临时用哪个模型；空串用队员页的默认 */
+  resident_model?: string;
   goal?: { id: string; status: string; title: string } | null; // 这个项目挂着的目标
   goal_owned?: boolean; // Yip 为目标新建的文件夹：只从「目标」进，不算项目
   context_inited?: boolean;
@@ -210,6 +212,8 @@ export interface TreeNode {
   editable?: boolean;
   active_worker?: string;
   children?: TreeNode[];
+  /** 文件夹太深或太多没扫孩子：展开时再要这一层 */
+  partial?: boolean;
 }
 
 export interface HostSkill {
@@ -341,6 +345,8 @@ export interface ExternalAgent {
   probe_reason: string;
   checked_ok: boolean;
   check_msg: string;
+  /** Yip 派活时用哪个模型；空串用它自己的默认 */
+  model?: string;
   checked_at: number;
 }
 
@@ -368,7 +374,7 @@ export interface YipSettings {
   workspace: string;
   search: { provider: "keenable" | "ddgs" | "tavily" | "bocha"; api_key: string; deep_provider?: "" | "tavily" | "bocha"; deep_key?: string };
   note: string;
-  engine?: "classic" | "deep";
+  engine?: "classic" | "deep" | "sdk";
   icons?: "simple" | "plush";
   soul?: Soul;
 }
@@ -398,6 +404,12 @@ export interface Settings {
   model: string;
   fast_model: string;
   vision_model?: string;
+  image_model?: string;
+  video_model?: string;
+  /** 生图 / 生视频现在为什么用不了；能用是空串 */
+  media?: { image: string; video: string };
+  /** Agent SDK 引擎用不了的原因；能用是空串 */
+  sdk_why?: string;
   mail?: MailConfig;
   feishu?: FeishuConfig;
   presets: Preset[];

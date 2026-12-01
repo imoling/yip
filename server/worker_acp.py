@@ -364,7 +364,36 @@ class ACPClient:
         if not sid:
             raise RuntimeError("外部队员未返回 sessionId")
         self.session_id = str(sid)
+        self.session_info = res or {}
         return self.session_id
+
+    def models(self) -> list[dict]:
+        """这个会话报上来的可选模型：ACP 的 models.availableModels，或 configOptions 里 category=model 的那个下拉"""
+        info = getattr(self, "session_info", {}) or {}
+        out = [{"id": str(m.get("modelId") or ""), "name": str(m.get("name") or m.get("modelId") or "")}
+               for m in ((info.get("models") or {}).get("availableModels") or []) if m.get("modelId")]
+        if out:
+            return out
+        for opt in info.get("configOptions") or []:
+            if opt.get("category") == "model":
+                return [{"id": str(o.get("value") or ""), "name": str(o.get("name") or o.get("value") or "")}
+                        for o in _flat_options(opt.get("options") or []) if o.get("value")]
+        return []
+
+    async def use_model(self, model: str) -> bool:
+        """切到这个模型；它没报能切或不认这个名字返回 False"""
+        info = getattr(self, "session_info", {}) or {}
+        if not model or not self.session_id:
+            return False
+        if (info.get("models") or {}).get("availableModels"):
+            await self.request("session/set_model", {"sessionId": self.session_id, "modelId": model}, timeout=30.0)
+            return True
+        for opt in info.get("configOptions") or []:
+            if opt.get("category") == "model":
+                await self.request("session/set_config_option", {"sessionId": self.session_id,
+                                                                 "configId": opt.get("id"), "value": model}, timeout=30.0)
+                return True
+        return False
 
     async def prompt(self, text: str, timeout: float = 900.0) -> dict:
         if not self.session_id:
@@ -392,6 +421,17 @@ class ACPClient:
                 t.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await t
+
+
+def _flat_options(opts: list) -> list[dict]:
+    """configOptions 的选项可能分组：{group, options: [...]}，摊平"""
+    out = []
+    for o in opts:
+        if isinstance(o, dict) and isinstance(o.get("options"), list):
+            out += _flat_options(o["options"])
+        elif isinstance(o, dict):
+            out.append(o)
+    return out
 
 
 SID_RE = re.compile(r"(?i)^session id:\s*([0-9a-f][0-9a-f-]{7,})")
@@ -545,14 +585,18 @@ async def acp_node(s: dict) -> dict:
             return {"outcome": {"outcome": "selected", "optionId": reject_once}}
         return {"outcome": {"outcome": "cancelled"}}
 
-    async def step(title: str, output: str = "", failed: bool = False) -> None:
+    async def step(title: str, output: str = "", failed: bool = False, *, emit: bool = True, **extra) -> None:
+        """emit=False 只更新进度那一行（命令还在跑，等结果出来再记一步）；extra 原样进事件（tool、acp_kind）"""
         nonlocal step_count
         if not _alive(s):
             return
-        step_count += 1
+        if emit:
+            step_count += 1
         db.update("tasks", tid, note=title[:84], progress=round(min(0.1 + step_count * 0.05, 0.92), 3))
         events.task_changed(tid)
-        events.event(tid, "tool_error" if failed else "step", title[:120], tool=spec.id, label=spec.name, output=output[:600])
+        if emit:
+            extra.setdefault("tool", spec.id)
+            events.event(tid, "tool_error" if failed else "step", title[:120], label=spec.name, output=output[:600], **extra)
 
     async def thought(text: str) -> None:
         if _alive(s) and text.strip():
@@ -573,6 +617,11 @@ async def acp_node(s: dict) -> dict:
     before = t_shell._snapshot(snap_root)
     me = db.task(tid) or {}
     resident = bool(me.get("resident"))
+    # 这一轮用哪个模型：驻场时输入框里临时选的 > 队员页配的默认 > 它自己的默认（空串）
+    want_model = cfg["model"]
+    if resident and (main.get("project_path") or "").strip():
+        from . import resident as res_mod
+        want_model = res_mod.model_choice(str(Path(main["project_path"]).expanduser().resolve())) or want_model
     pooled = _POOL.get(tid) if resident else None
     if pooled and not pooled.alive():
         _POOL.pop(tid, None)
@@ -594,13 +643,16 @@ async def acp_node(s: dict) -> dict:
                     events.task_changed(tid)
                     events.event(tid, "step", f"启动外部队员：{spec.name}", tool=spec.id, label=spec.name)
                     env, key = worker_codex.env_for(wid)
-                    client = worker_codex.CodexClient(pr["cmd"], project_dir, env)
+                    client = worker_codex.CodexClient(pr["cmd"], project_dir, env, model=want_model)
                     await client.start()
                     await client.handshake(key)
                     thread = await client.open_thread(str(me.get("ext_session") or "") if resident else "")
                     if resident:
                         _POOL[tid] = client
                         db.update("tasks", tid, ext_session=thread)
+                if want_model != client.model:  # 驻场中途换了模型：从这一轮起用新的
+                    client.model = want_model
+                    events.event(tid, "step", f"换成模型 {want_model or '它自己的默认'}", tool=spec.id, label=spec.name)
                 db.update("tasks", tid, note=f"{spec.name} 正在做", progress=0.1)
                 events.task_changed(tid)
                 chunks.append(await client.run_turn(prompt_text, handler))
@@ -620,11 +672,13 @@ async def acp_node(s: dict) -> dict:
         async with _sem(wid):
             db.update("tasks", tid, note=f"连接 {spec.name}…", progress=0.05)
             events.task_changed(tid)
-            events.event(tid, "step", f"启动外部队员：{spec.name}", tool=spec.id, label=spec.name)
+            events.event(tid, "step", f"启动外部队员：{spec.name}" + (f"，用模型 {want_model}" if want_model else ""),
+                         tool=spec.id, label=spec.name)
             text, sid = await worker_claude.run(
                 spec_id=wid, cli_path=pr["cmd"][0] if pr["cmd"] else "", project_dir=project_dir, prompt=prompt_text,
                 resume=str(me.get("ext_session") or "") if resident else "",
-                step=step, thought=thought, ask=ask, grants=lambda: grants_of(main))
+                step=step, thought=thought, ask=ask, grants=lambda: grants_of(main), model=want_model,
+                on_usage=lambda n: db.update("tasks", tid, tokens_used=int((db.task(tid) or {}).get("tokens_used") or 0) + n))
             chunks.append(text)
             if resident and sid:
                 db.update("tasks", tid, ext_session=sid)
@@ -632,6 +686,8 @@ async def acp_node(s: dict) -> dict:
         import re as _re
         ansi_re = _re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
         cmd = _resume_cmd(list(pr["cmd"]), me, resident)
+        if want_model and spec.model_flag and spec.model_flag not in cmd:
+            cmd[1:1] = [spec.model_flag, want_model]
         use_stdin = bool(cmd and cmd[-1] == "-")
         if not use_stdin:
             cmd.append(prompt_text)
@@ -748,6 +804,15 @@ async def acp_node(s: dict) -> dict:
                     await client.new_session()
                     if resident:
                         _POOL[tid] = client
+                if want_model and getattr(client, "cur_model", "") != want_model:  # 头一轮，或驻场中途换了模型
+                    why = "它没报能换模型"
+                    try:
+                        ok = await client.use_model(want_model)
+                    except Exception as e:  # noqa: BLE001 — 换不了就用它自己的默认，不挡开工
+                        ok, why = False, str(e)[:80]
+                    client.cur_model = want_model if ok else getattr(client, "cur_model", "")
+                    events.event(tid, "step", f"用模型 {want_model}" if ok else f"没换成 {want_model}（{why}），用它自己的默认",
+                                 tool=spec.id, label=spec.name)
                 db.update("tasks", tid, note=f"{spec.name} 正在做", progress=0.1)
                 events.task_changed(tid)
                 await client.prompt(prompt_text)

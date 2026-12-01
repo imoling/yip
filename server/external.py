@@ -52,6 +52,8 @@ class ExternalSpec:
     install_hint: str = ""
     avatar: str = "coder"
     max_concurrency: int = 1
+    default_on: bool = False    # 主人没动过开关时，本机检测到命令就默认上岗
+    model_flag: str = "--model"  # 命令行队员（cli）换模型时加在命令后面的参数
 
 
 SPECS: list[ExternalSpec] = [
@@ -403,17 +405,35 @@ def probe(spec_id: str, custom_cmd: str = "") -> dict:
     return {"installed": False, "path": "", "cmd": [], "reason": "未配置启动命令"}
 
 
+_FOUND: dict[str, tuple[float, bool]] = {}
+
+
+def _found(spec_id: str) -> bool:
+    """本机有没有这个命令；默认上岗要用，一分钟内不重复探测"""
+    import time as _t
+    at, ok = _FOUND.get(spec_id, (0.0, False))
+    if _t.monotonic() - at > 60:
+        ok = bool(probe(spec_id, "").get("installed"))
+        _FOUND[spec_id] = (_t.monotonic(), ok)
+    return ok
+
+
 def get_entry(spec_id: str) -> dict:
     cfg = load_config().get(spec_id) or {}
     spec = BY_ID[spec_id]
+    if "enabled" in cfg:
+        on = bool(cfg["enabled"])
+    else:  # 主人从没动过开关
+        on = spec.default_on and _found(spec_id)
     return {
-        "enabled": bool(cfg.get("enabled", False)) if spec.status == "ready" else False,
+        "enabled": on if spec.status == "ready" else False,
         "auth_mode": cfg.get("auth_mode") or spec.default_auth,
         "api_key": str(cfg.get("api_key") or ""),
         "command": str(cfg.get("command") or ""),
         "checked_ok": bool(cfg.get("checked_ok", False)),
         "check_msg": str(cfg.get("check_msg") or ""),
         "checked_at": int(cfg.get("checked_at") or 0),
+        "model": str(cfg.get("model") or ""),  # Yip 派活时用哪个模型；空着用它自己的默认，不写进它自己的配置
     }
 
 
@@ -444,6 +464,7 @@ def public_item(spec: ExternalSpec) -> dict:
         "checked_ok": cfg["checked_ok"],
         "check_msg": cfg["check_msg"],
         "checked_at": cfg["checked_at"],
+        "model": cfg["model"],
     }
 
 
@@ -471,6 +492,8 @@ def update(spec_id: str, body: dict) -> dict:
         raw_key = str(body["api_key"] or "").strip()
         if raw_key != MASK:
             cur["api_key"] = raw_key
+    if "model" in body:
+        cur["model"] = str(body["model"] or "").strip()[:120]
     if "enabled" in body:
         want = bool(body["enabled"])
         if want:
@@ -658,6 +681,60 @@ def agy_custom_agents(folder: Path) -> list[str]:
     if not d.is_dir():
         return []
     return sorted(p.stem for p in d.glob("*.md"))
+
+
+CLAUDE_ALIASES = [{"id": "sonnet", "name": "Sonnet（最新）"}, {"id": "opus", "name": "Opus（最新）"},
+                  {"id": "haiku", "name": "Haiku（最新）"}]
+
+
+async def list_models(spec_id: str) -> dict:
+    """这个外部队员能用哪些模型。读法按协议：Claude Code 给别名，Codex 问 model/list，
+    ACP 开一个空会话看它报的，命令行的读不到。读不到返回空列表，界面照样能手填。"""
+    import tempfile
+    from . import apps
+    cfg = get_entry(spec_id)
+    pr = probe(spec_id, cfg["command"])
+    proto = protocol_of(spec_id, pr["cmd"])
+    out: list[dict] = []
+    err = ""
+    if spec_id in apps.MODELS:
+        out = apps.MODELS[spec_id]()
+    elif not pr["installed"]:
+        err = pr["reason"]
+    elif proto == "sdk":
+        out = list(CLAUDE_ALIASES)
+    elif proto == "app-server":
+        from . import worker_codex
+        env, key = worker_codex.env_for(spec_id)
+        c = worker_codex.CodexClient(pr["cmd"], Path(tempfile.gettempdir()), env)
+        try:
+            await c.start()
+            await asyncio.wait_for(c.handshake(key), timeout=30.0)
+            res = await asyncio.wait_for(c.request("model/list", {}, timeout=30.0), timeout=35.0) or {}
+            for m in res.get("data") or res.get("models") or []:
+                mid = str(m.get("model") or m.get("id") or "")
+                if mid:
+                    out.append({"id": mid, "name": str(m.get("displayName") or mid)})
+        except Exception as e:  # noqa: BLE001
+            err = str(e)[:120]
+        finally:
+            await c.close()
+    elif proto == "acp":
+        from . import worker_acp
+        with tempfile.TemporaryDirectory() as d:
+            c = worker_acp.ACPClient(pr["cmd"], Path(d), runtime_env(spec_id))
+            try:
+                await c.start()
+                await asyncio.wait_for(c.initialize(), timeout=20.0)
+                await asyncio.wait_for(c.new_session(), timeout=20.0)
+                out = c.models()
+                if not out:
+                    err = "它没报能换模型"
+            except Exception as e:  # noqa: BLE001
+                err = str(e)[:120]
+            finally:
+                await c.close()
+    return {"models": out, "default": cfg["model"], "error": err}
 
 
 def protocol_of(spec_id: str, cmd: list[str] | None = None) -> str:

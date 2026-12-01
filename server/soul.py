@@ -155,8 +155,33 @@ def tidy(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def welcome_hint() -> str:
+    """主人在欢迎浮层里选了「在对话里聊着配」：一次问一件，问完调 finish_welcome。"""
+    from . import external, settings
+    y = settings.yip()
+    if not y.get("welcome_chat"):
+        return ""
+    todo = []
+    if not named():
+        todo.append("你叫什么、你该怎么称呼主人、说话性格要干练、温和还是嘴欠心软（set_persona）")
+    todo.append(f"工作文件夹用不用默认的 {settings.workspace()}（set_workspace）")
+    todo.append("动手前要不要问：自动（默认，工作文件夹里不问）、手动、计划还是全部放行（set_mode）")
+    found = [sp for sp in external.SPECS if sp.status == "ready" and not external.get_entry(sp.id)["enabled"]
+             and external.probe(sp.id, "").get("installed")]
+    if found:
+        todo.append("本机装了这些外部队员，要不要让它们上岗：" + "、".join(f"{x.name}（{x.id}）" for x in found)
+                    + "（set_worker_on）")
+    return ("\n\n主人刚装好你，选了在对话里把设置聊完。按顺序一次只问一件，主人答了就用括号里的工具记下，"
+            "再问下一件；主人说先不配、随便、默认就行，就按默认来。要问的：\n"
+            + "\n".join(f"{i + 1}. {t}" for i, t in enumerate(todo))
+            + "\n都问完了或者主人不想配了，调 finish_welcome，再用一句话说说接下来能交给你什么事")
+
+
 def onboarding_hint() -> str:
-    """还没起名字：第一次聊天时顺口问一句。问过就不再问。"""
+    """还没起名字：第一次聊天时顺口问一句。问过就不再问。选了在对话里聊着配的，按 welcome_hint 一件件问。"""
+    w = welcome_hint()
+    if w:
+        return w
     c = card()
     if named() or c.get("asked"):
         return ""

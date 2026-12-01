@@ -31,7 +31,7 @@ export function SettingsSheet({ settings, initial = "general", onClose, onSaved 
           ))}
         </nav>
         <div className="pane">
-          {tab === "general" && <General y={settings.yip} onSaved={onSaved} />}
+          {tab === "general" && <General y={settings.yip} sdkWhy={settings.sdk_why || ""} onSaved={onSaved} />}
           {tab === "soul" && <SoulPane y={settings.yip} onSaved={onSaved} />}
           {tab === "model" && <Model s={settings} onSaved={onSaved} />}
           {tab === "mail" && <Mail cfg={settings.mail || {}} onSaved={onSaved} />}
@@ -43,7 +43,7 @@ export function SettingsSheet({ settings, initial = "general", onClose, onSaved 
   );
 }
 
-const TONES: [Soul["tone"], string, string][] = [
+export const TONES: [Soul["tone"], string, string][] = [
   ["steady", "干练", "话少、准、利落，该关心时说一句"], ["warm", "温和", "语气软一点，多一句体贴"],
   ["cheeky", "嘴欠心软", "熟了偶尔怼一句，下一句就软回来"]];
 const RELS: [Soul["relation"], string][] = [["assistant", "助理"], ["partner", "搭档"], ["friend", "朋友"]];
@@ -144,13 +144,14 @@ function SoulPane({ y, onSaved }: { y: YipSettings; onSaved: () => void }) {
   );
 }
 
-function General({ y, onSaved }: { y: YipSettings; onSaved: () => void }) {
+function General({ y, sdkWhy, onSaved }: { y: YipSettings; sdkWhy: string; onSaved: () => void }) {
   const [f, setF] = useState(y);
   const [note, setNote] = useState({ cls: "", text: "" });
   const set = <K extends keyof YipSettings>(k: K, v: YipSettings[K]) => setF({ ...f, [k]: v });
   async function save() {
     try {
       await api("/api/settings", { method: "PUT", body: { yip: f } });
+      window.dispatchEvent(new Event("yip:settings"));
       setNote({ cls: "ok", text: "已保存" });
       onSaved();
     } catch (e) {
@@ -171,11 +172,15 @@ function General({ y, onSaved }: { y: YipSettings; onSaved: () => void }) {
       <div className="field">
         <span>干活的方式</span>
         <div className="seg big" style={{ justifySelf: "start" }}>
-          {([["classic", "标准"], ["deep", "Deep Agents（试验）"]] as const).map(([v, label]) => (
-            <button key={v} className={(f.engine || "classic") === v ? "on" : ""} onClick={() => set("engine", v)}>{label}</button>
+          {([["classic", "标准"], ["deep", "Deep Agents（试验）"], ["sdk", "Agent SDK（试验）"]] as const).map(([v, label]) => (
+            <button key={v} className={(f.engine || "classic") === v ? "on" : ""} onClick={() => set("engine", v)}
+              disabled={v === "sdk" && !!sdkWhy && f.engine !== "sdk"} title={v === "sdk" && sdkWhy ? sdkWhy : undefined}>{label}</button>
           ))}
         </div>
-        <small>{(f.engine || "classic") === "deep" ? "会先列计划、长任务自动压缩上下文；从下一件事生效" : "从下一件事生效"}</small>
+        <small>{(f.engine || "classic") === "sdk"
+          ? (sdkWhy ? `${sdkWhy}；这之前按标准方式干` : "队员用 Claude Code 的工具干活，模型照旧；从下一件事生效")
+          : (f.engine || "classic") === "deep" ? "会先列计划、长任务自动压缩上下文；从下一件事生效"
+          : sdkWhy ? `Agent SDK：${sdkWhy}` : "从下一件事生效"}</small>
       </div>
       <div className="grid2">
         <label className="field">
@@ -395,7 +400,57 @@ function Model({ s, onSaved }: { s: S; onSaved: () => void }) {
         <button className="btn p" onClick={save}>{using ? "保存" : "保存并改用它"}</button>
         <span className={`note ${note.cls}`} title={note.detail || ""}>{note.text}</span>
       </div>
+      <MediaSlots s={s} onSaved={onSaved} />
     </>
+  );
+}
+
+/** 生图、生视频：自动（本机有 Switchboard 就用它）/ 指定「服务:模型」/ 关 */
+function MediaSlots({ s, onSaved }: { s: S; onSaved: () => void }) {
+  const [img, setImg] = useState(s.image_model ?? "auto");
+  const [vid, setVid] = useState(s.video_model ?? "auto");
+  const [note, setNote] = useState({ cls: "", text: "" });
+  async function save(patch: Record<string, string>) {
+    try {
+      await api("/api/settings", { method: "PUT", body: patch });
+      setNote({ cls: "ok", text: "已保存" });
+      onSaved();
+    } catch (e) {
+      setNote({ cls: "bad", text: `保存失败：${(e as Error).message}` });
+    }
+  }
+  const row = (key: "image_model" | "video_model", title: string, v: string, set: (x: string) => void, cost: string,
+    why: string, hint: string) => {
+    const mode = v === "auto" ? "auto" : v ? "pick" : "off";
+    const pickMode = (m: string) => {
+      const nv = m === "auto" ? "auto" : m === "off" ? "" : (mode === "pick" ? v : "switchboard:");
+      set(nv);
+      if (m !== "pick") void save({ [key]: nv });
+    };
+    return (
+      <div className="field">
+        <span>{title}</span>
+        <div className="seg" style={{ justifySelf: "start" }}>
+          {([["auto", "自动"], ["pick", "指定"], ["off", "关"]] as const).map(([m, label]) => (
+            <button key={m} className={mode === m ? "on" : ""} onClick={() => pickMode(m)}>{label}</button>
+          ))}
+        </div>
+        {mode === "pick" && (
+          <input className="input" value={v} onChange={(e) => set(e.target.value)} onBlur={() => void save({ [key]: v.trim() })}
+            placeholder={hint} />
+        )}
+        <small>{why && mode !== "off" ? why : mode === "off" ? "队员不会生成" : cost}</small>
+      </div>
+    );
+  };
+  return (
+    <div className="msep">
+      <div className="grid2">
+        {row("image_model", "生图", img, setImg, "按张计费", s.media?.image || "", "switchboard:gpt-image-2 或 openai:gpt-image-1")}
+        {row("video_model", "生视频", vid, setVid, "一段要几分钟，按秒计费", s.media?.video || "", "switchboard:型号")}
+      </div>
+      {note.text && <span className={`note ${note.cls}`}>{note.text}</span>}
+    </div>
   );
 }
 
@@ -541,6 +596,7 @@ function About() {
       <p>{__APP_VERSION__}</p>
       <p>yip 是草原犬鼠站岗时提醒同伴的那一声</p>
       <p>iML Studio 出品 · Apache-2.0 许可</p>
+      <button className="btn sm" onClick={() => window.dispatchEvent(new Event("yip:welcome"))}>再走一遍欢迎</button>
     </div>
   );
 }

@@ -233,6 +233,22 @@ def choice(pp: str, kind: str) -> str:
 def set_choice(pp: str, wid: str) -> str:
     if wid != YIP and not registry.get(wid):
         raise ValueError(f"找不到队员：{wid}")
+    row = db.q1("SELECT resident_worker FROM projects WHERE path=?", (pp,)) or {}
+    if str(row.get("resident_worker") or "") != wid:  # 换了人：临时选的模型跟着清掉
+        db.ex("UPDATE projects SET resident_model='' WHERE path=?", (pp,))
     db.ex("UPDATE projects SET resident_worker=? WHERE path=?", (wid, pp))
     events.publish("project_updated", {"path": pp})
     return wid
+
+
+def model_choice(pp: str) -> str:
+    """驻场这会儿临时选的模型；空串是用队员页配的默认"""
+    row = db.q1("SELECT resident_model FROM projects WHERE path=?", (pp,)) or {}
+    return str(row.get("resident_model") or "")
+
+
+def set_model(pp: str, model: str) -> str:
+    """换模型从下一轮生效；正在跑的这一轮不动"""
+    db.ex("UPDATE projects SET resident_model=? WHERE path=?", (model.strip()[:120], pp))
+    events.publish("project_updated", {"path": pp})
+    return model.strip()

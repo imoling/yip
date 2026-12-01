@@ -23,8 +23,9 @@ TURN_TIMEOUT = 1800.0
 class CodexClient(ACPClient):
     JSONRPC_FIELD = False
 
-    def __init__(self, cmd: list[str], cwd: Path, env: dict[str, str]):
+    def __init__(self, cmd: list[str], cwd: Path, env: dict[str, str], model: str = ""):
         super().__init__(cmd, cwd, env, on_notify=self._notify, on_request=self._request)
+        self.model = model  # 空串用 Codex 自己 config.toml 里的
         self.thread_id: str | None = None
         self.turn_id: str | None = None
         self._turn_done: asyncio.Future | None = None
@@ -51,6 +52,7 @@ class CodexClient(ACPClient):
             "cwd": str(self.cwd),
             "sandbox": "workspace-write",
             "approvalPolicy": "untrusted" if pol in ("ask_writes", "ask_all") else "on-request",
+            **({"model": self.model} if self.model else {}),
         }
 
     async def open_thread(self, resume_id: str = "") -> str:
@@ -74,6 +76,7 @@ class CodexClient(ACPClient):
             "threadId": self.thread_id,
             "input": [{"type": "text", "text": text, "text_elements": []}],
             "approvalPolicy": self._thread_params()["approvalPolicy"],
+            **({"model": self.model} if self.model else {}),  # 每轮带上：驻场中途换了模型从这一轮起生效
         }, timeout=60.0)
         self.turn_id = ((res or {}).get("turn") or {}).get("id")
         try:

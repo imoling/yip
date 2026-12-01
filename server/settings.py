@@ -34,14 +34,16 @@ YIP_DEFAULTS: dict = {
     # 平时搜索 provider：keenable（默认，免 key）/ ddgs（免 key）/ tavily、bocha（要 key）；深度搜索是 Tavily 连接器
     "search": {"provider": "keenable", "api_key": "", "deep_provider": "", "deep_key": ""},
     "note": "",                     # 给 Yip 的补充说明，拼进拆解和汇总的提示词
-    "engine": "classic",            # 队员干活的引擎：classic 自己写的循环；deep 用 LangChain Deep Agents（试验）
+    "engine": "classic",            # 队员干活的引擎：classic 自己写的循环；deep 用 LangChain Deep Agents；sdk 用 Claude Agent SDK（都是试验）
     "icons": "simple",              # 侧栏、设置页签、分组标题的图标：simple 线条 / plush 毛绒（卡片和空状态两种都用毛绒）
     # 人设卡（server/soul.py）：名字、怎么称呼主人、性格、关系、表情、对外自我介绍、白天主动找主人
+    "welcomed": False,              # 第一次的欢迎浮层走完或跳过了
+    "welcome_chat": False,          # 主人选了在对话里聊着配：Yip 接下来几句把没配的问完（soul.onboarding_hint）
     "soul": {"name": "", "call_me": "", "tone": "steady", "relation": "assistant", "emoji": "few", "intro": "",
              "proactive": False, "asked": False},
 }
 APPROVAL = ("auto", "plan", "ask_writes", "allow_all", "ask_all")
-ENGINES = ("classic", "deep")
+ENGINES = ("classic", "deep", "sdk")
 ICONS = ("simple", "plush")
 
 
@@ -138,6 +140,22 @@ def resolve(fast: bool = False, data: dict | None = None) -> dict:
     return {"provider": pid, "base_url": base, "api_key": key, "model": model}
 
 
+def remember_anthropic(pid: str, base: str, url: str) -> None:
+    """记下这个服务在这个地址上有没有 Anthropic 入口（url 为空就是没有）；worker_sdk.probe 测完调"""
+    data = load()
+    prov = data["providers"].setdefault(pid, {})
+    prov["anthropic"] = {"base": base, "url": url}
+    _write(data)
+
+
+def anthropic_of(pid: str, data: dict | None = None) -> dict | None:
+    """测过的结果：base 是当时的服务地址，url 是 Anthropic 入口；服务地址改了算没测过"""
+    data = data or load()
+    rec = (data["providers"].get(pid) or {}).get("anthropic")
+    base, _ = _creds(pid, data["providers"].get(pid, {}))
+    return rec if isinstance(rec, dict) and rec.get("base") == base else None
+
+
 def resolve_vision(data: dict | None = None) -> dict | None:
     """看图模型（可选）：主模型看不了图时用它把图读成文字。没配返回 None。"""
     data = data or load()
@@ -192,6 +210,7 @@ def public() -> dict:
         feishu["app_secret"] = MASK
     return {"providers": provs, "model": data["model"], "fast_model": data["fast_model"], "mail": mail,
             "feishu": feishu, "vision_model": data.get("vision_model", ""),
+            "image_model": data.get("image_model", "auto"), "video_model": data.get("video_model", "auto"),
             "presets": providers.public(), "yip": y, "configured": configured(),
             "provider": main["provider"], "model_name": main["model"]}
 
@@ -227,9 +246,11 @@ def save(patch: dict) -> dict:
         if "base_url" in p:
             prov["base_url"] = _clean(p["base_url"])
         if "api_key" in p and _clean(p["api_key"]) != MASK:
+            if _clean(p["api_key"]) != prov.get("api_key"):
+                prov.pop("anthropic", None)  # 换了密钥：Anthropic 入口要重新测
             prov["api_key"] = _clean(p["api_key"])
     if not flat:
-        for k in ("model", "fast_model", "vision_model"):
+        for k in ("model", "fast_model", "vision_model", "image_model", "video_model"):
             if k in patch:
                 data[k] = _clean(patch[k])
     if isinstance(patch.get("mail"), dict):
@@ -286,6 +307,8 @@ def save(patch: dict) -> dict:
                 y["recent_workspaces"] = rec[:6]
             elif k == "note":
                 y[k] = _clean(v)
+            elif k in ("welcomed", "welcome_chat"):
+                y[k] = bool(v)
             elif k == "soul" and isinstance(v, dict):
                 from . import soul
                 y["soul"].update(soul.clean_card(v))

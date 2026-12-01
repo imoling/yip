@@ -52,12 +52,53 @@ def message(task_id: str | None, role: str, content: str, *, project_path: str |
     return row
 
 
+THROTTLE = 0.3          # 同一个任务的进度推送，300 毫秒内只推最后一次；状态变了立刻推
+_last: dict[str, tuple[float, str]] = {}
+_later: set[str] = set()
+
+
 def task_changed(tid: str) -> None:
     t = db.task(tid)
+    if not t:
+        return
+    loop = None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    now = loop.time() if loop else 0.0
+    at, status = _last.get(tid, (-1e9, ""))
+    if loop is None or status != t["status"] or now - at >= THROTTLE:
+        _push(tid, t, now)
+    elif tid not in _later:
+        _later.add(tid)
+        loop.call_later(THROTTLE - (now - at), _flush, tid)
+
+
+def _flush(tid: str) -> None:
+    _later.discard(tid)
+    t = db.task(tid)
     if t:
-        publish("task", t)
-        if t.get("parent_id"):
-            refresh_parent(t["parent_id"])
+        try:
+            now = asyncio.get_running_loop().time()
+        except RuntimeError:
+            now = 0.0
+        _push(tid, t, now)
+
+
+def _push(tid: str, t: dict, now: float) -> None:
+    if len(_last) > 2000:
+        _last.clear()
+    _last[tid] = (now, t["status"])
+    publish("task", t)
+    if t.get("parent_id"):
+        refresh_parent(t["parent_id"])
+
+
+def note(tid: str, text: str) -> None:
+    """进度那一行写「正在…」"""
+    db.update("tasks", tid, note=text[:84])
+    task_changed(tid)
 
 
 def refresh_parent(pid: str) -> None:

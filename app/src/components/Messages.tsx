@@ -7,7 +7,7 @@ import type { AppState, Artifact, Decision, Intent, Job, Message, Worker } from 
 import { CN, INTENTS, fileBadge, isLive, isNote, pct, size, when, fileTone } from "../util";
 import { avatarOf } from "./Avatar";
 import { Icon } from "./Icon";
-import { Markdown } from "./Markdown";
+import { Markdown, type FileRef } from "./Markdown";
 import { GoalMessage } from "./GoalCards";
 import icon from "../assets/icon.webp";
 
@@ -22,6 +22,23 @@ export interface Ctx {
   onMember?: (taskId: string) => void;
   onSay?: (text: string) => void;
   onOpenChange?: (taskId: string, rel?: string) => void;
+  /** 项目里按文件树找；没给或没找到时按这次对话的产物找 */
+  fileRef?: FileRef;
+}
+
+/** 话里提到的文件：先问项目，再按产物的路径或文件名对 */
+export function fileRefOf(ctx: Ctx): FileRef {
+  return (ref) => {
+    const r = ref.trim().replace(/^file:\/\//, "").replace(/:\d+(:\d+)?$/, "");
+    if (!r || /^https?:/i.test(r) || r.length > 400) return null;
+    const hit = ctx.fileRef?.(r);
+    if (hit) return hit;
+    const base = r.split("/").pop() || r;
+    if (!/\.[A-Za-z0-9]{1,8}$/.test(base)) return null;
+    const a = ctx.state.artifacts.find((x) => x.path === r || x.path.endsWith("/" + r.replace(/^\.\//, "")))
+      || ctx.state.artifacts.find((x) => x.name === base);
+    return a ? () => ctx.onOpenFile(a) : null;
+  };
 }
 
 const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -397,7 +414,7 @@ export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: bo
     return (
       <>
         <Say>
-          <Markdown text={m.content} />
+          <Markdown text={m.content} fileRef={fileRefOf(ctx)} />
         </Say>
         {waiting && ctx.onSay && (
           <div className="fchips">
@@ -416,7 +433,7 @@ export type MsgCtx = Ctx;
 function ChangesDelivery({ m, ctx }: { m: Message; ctx: Ctx }) {
   return (
     <>
-      <Say><Markdown text={m.content} /></Say>
+      <Say><Markdown text={m.content} fileRef={fileRefOf(ctx)} /></Say>
       <ChangesCard m={m} ctx={ctx} />
     </>
   );
@@ -427,7 +444,7 @@ function TurnReply({ m, ctx }: { m: Message; ctx: Ctx }) {
   const wid = m.meta?.worker_id || "";
   return (
     <>
-      <div className="turn-reply sel" data-worker={wid}><Markdown text={m.content} /></div>
+      <div className="turn-reply sel" data-worker={wid}><Markdown text={m.content} fileRef={fileRefOf(ctx)} /></div>
       {m.meta?.changes && <ChangesCard m={m} ctx={ctx} turn />}
     </>
   );

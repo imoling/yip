@@ -42,7 +42,7 @@ LABEL = {"ls": "看文件夹", "read_file": "读取", "write_file": "写入", "e
 def engine() -> str:
     """队员用哪个引擎：环境变量 SA_ENGINE 优先（跑考题对比用），其次是设置。"""
     e = os.environ.get("SA_ENGINE") or settings.yip().get("engine") or "classic"
-    return e if e in ("classic", "deep") else "classic"
+    return e if e in settings.ENGINES else "classic"
 
 
 def available() -> bool:
@@ -142,6 +142,8 @@ async def yip_tools(card, s: dict) -> tuple[list[Tool], list]:
     if verify.browser():
         tools += t_page.TOOLS
     tools += t_office.TOOLS
+    from .tools import media as t_media
+    tools += t_media.tools_for(card.id)
     if t_browser.available():
         tools += t_browser.TOOLS
     if t_computer.available():

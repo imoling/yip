@@ -13,6 +13,20 @@ export interface ChatStream {
   done?: boolean;
 }
 
+// 队员正在想的话：边出边显示，不进 state、不触发重拉，说完就清掉
+const liveText = new Map<string, string>();
+const liveSubs = new Set<() => void>();
+
+export function useTaskStream(taskId: string): string {
+  const [, bump] = useState(0);
+  useEffect(() => {
+    const f = () => bump((n) => n + 1);
+    liveSubs.add(f);
+    return () => { liveSubs.delete(f); };
+  }, []);
+  return liveText.get(taskId) || "";
+}
+
 export function useData(ready: boolean, onBrowser?: () => void) {
   const [state, setState] = useState<AppState>(EMPTY);
   const [workers, setWorkers] = useState<Worker[]>([]);
@@ -28,7 +42,10 @@ export function useData(ready: boolean, onBrowser?: () => void) {
     ]);
     setState(st);
     setWorkers(ws);
-    setSettings(se);
+    setSettings((prev) => {  // Yip 在对话里改了模式：输入框跟着变
+      if (prev && prev.yip.approval !== se.yip.approval) window.dispatchEvent(new Event("yip:settings"));
+      return se;
+    });
     setStream((prev) => (prev.done ? { text: "", status: "" } : prev));
   }, []);
 
@@ -42,6 +59,13 @@ export function useData(ready: boolean, onBrowser?: () => void) {
         const msg = JSON.parse(ev.data);
         if (msg?.type === "fs_changed" || msg?.type === "project_updated") {
           setFsTick((n) => n + 1);
+          return;
+        }
+        if (msg?.type === "task_stream") {
+          const d = msg.data || {};
+          if (d.done) liveText.delete(d.task_id);
+          else liveText.set(d.task_id, String(d.text || ""));
+          liveSubs.forEach((f) => f());
           return;
         }
         if (msg?.type === "chat_stream") {

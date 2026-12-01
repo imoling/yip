@@ -9,6 +9,7 @@ import { Icon, noteIcon } from "./Icon";
 import { Markdown } from "./Markdown";
 import { FileRow } from "./Rail";
 import { Sheet } from "./Sheet";
+import { forgetExtModels, useExtModels } from "./ExtModels";
 import { Draft as SkillDraft, NewSkill } from "./Skills";
 
 const SRC: Record<string, string> = { builtin: "内置", custom: "自建", imported: "导入", external: "外部" };
@@ -237,6 +238,8 @@ function ExternalSheet({ ext, onClose, onSaved }: {
   const [auth, setAuth] = useState<"cli" | "api_key">(ext.auth_mode);
   const [key, setKey] = useState(ext.api_key);
   const [cmd, setCmd] = useState(ext.command);
+  const [model, setModel] = useState(ext.model || "");
+  const ms = useExtModels(ext.installed ? ext.id : null);
   const [probe, setProbe] = useState({ installed: ext.installed, path: ext.path, reason: ext.probe_reason });
   const [check, setCheck] = useState<{ ok: boolean; msg: string } | null>(
     ext.check_msg ? { ok: ext.checked_ok, msg: ext.check_msg } : null,
@@ -316,9 +319,11 @@ function ExternalSheet({ ext, onClose, onSaved }: {
           auth_mode: auth,
           api_key: key,
           command: cmd,
+          model,
           ...(enableAndTry ? { enabled: true } : {}),
         },
       });
+      forgetExtModels(ext.id);
       await onSaved(enableAndTry);
     } catch (e) {
       setErr((e as Error).message);
@@ -359,6 +364,20 @@ function ExternalSheet({ ext, onClose, onSaved }: {
           {installLog && <pre className="sel" style={{ marginTop: 8, maxHeight: 140, overflow: "auto", fontSize: 11 }}>{installLog}</pre>}
         </div>
       )}
+      <div className="field">
+        <span>默认模型</span>
+        <input className="input" value={model} onChange={(e) => setModel(e.target.value)}
+          placeholder={ms.loading ? "正在读它能用的模型…" : "不填就用它自己的默认"} />
+        {ms.models.length > 0 && (
+          <div className="mchips">
+            {ms.models.map((m) => (
+              <button key={m.id} type="button" className={model === m.id ? "on" : ""} title={m.id}
+                onClick={() => setModel(model === m.id ? "" : m.id)}>{m.name}</button>
+            ))}
+          </div>
+        )}
+        <small>{ms.error && !ms.models.length ? `读不到可选模型（${ms.error}），可以手填` : "只对 Yip 派的活生效；驻场时能在输入框临时换"}</small>
+      </div>
       <div className="field">
         <span>安全说明</span>
         <small className="note">{ext.safety_note}</small>

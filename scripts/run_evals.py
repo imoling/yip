@@ -4,7 +4,7 @@
     .venv/bin/python scripts/run_evals.py                 # 全部
     .venv/bin/python scripts/run_evals.py snake team      # 只跑这几题
 
-模型配置从桌面版的数据目录拷一份（~/Library/Application Support/cn.imoling.yip/settings.json），
+模型配置从桌面版的数据目录拷一份（~/Library/Application Support/cn.imoling.yip/settings.json，SA_EVAL_FROM 可换），
 数据和工作文件夹都在 ~/Library/Caches/yip-evals/<时间>/，不碰你的对话和文件；确认策略改成全部放行。
 报告写到 evals/results/<时间>.md。
 """
@@ -26,7 +26,8 @@ from pathlib import Path
 import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
-APP = Path.home() / "Library" / "Application Support" / "cn.imoling.yip"
+# SA_EVAL_FROM 指到别的数据目录（比如仓库的 data/，开发版用的那份）就拷那里的模型配置
+APP = Path(os.environ.get("SA_EVAL_FROM") or Path.home() / "Library" / "Application Support" / "cn.imoling.yip").expanduser()
 # 精确到秒并带上引擎：两轮同一分钟开跑也不会写进同一个文件夹
 STAMP = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + (f"-{os.environ['SA_ENGINE']}" if os.environ.get("SA_ENGINE") else "")
 RUN = Path.home() / "Library" / "Caches" / "yip-evals" / STAMP

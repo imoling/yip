@@ -14,11 +14,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-license.svg" alt="Apache-2.0"></a>
-  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version.svg" alt="0.6.0">
+  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version.svg" alt="0.7.0">
   <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-platform.svg" alt="macOS">
 </p>
 
 <p align="center">作者：imoling（imoling.cn@gmail.com）</p>
+
+<p align="center">中文 · <a href="README.en.md">English</a></p>
 
 ![一件事拆给三位队员同时做，中途补充一句、追加一件，都没打断](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/interject.jpg)
 
@@ -56,6 +58,8 @@
 
 还可以把本机已安装的外部 Agent 接成 **外部队员**（Antigravity、Codex、Pi、Hermes、WorkBuddy、Grok Bot、OpenClaw、Claude Code、Muse），通过官方 ACP 协议或原生命令行调度，不碰任何订阅凭证；在对话框输入 `@队员名` 可直接指定某位队员干活，说「不用了」「停下」可直接取消当前任务。
 
+外部队员用哪个模型，在队员页给每位配默认，可选的模型从它自己那里读；在项目里让它驻场时，输入框里能临时换，下一轮生效。这只对 Yip 派的活生效，不改它们自己的配置。
+
 <br clear="right">
 
 ## 跑起来
@@ -71,7 +75,7 @@ uv pip install -r requirements.txt --python .venv/bin/python
 cd app && npm install && npm run tauri dev
 ```
 
-左下角的设置里选模型服务、填密钥。不填也能跑：插话判断和派活走本地规则，队员跑演示数据。
+第一次打开会有欢迎：四步配好怎么称呼、用哪个模型、在哪个文件夹干活、让哪些外部队员上岗，每步都能跳过；本机装了 Switchboard 或 Ollama，点一下就能用。配好模型后也能换成在对话里聊着配。以后在左下角的设置里改，「设置 · 关于」里能再走一遍欢迎。不配模型也能跑：插话判断和派活走本地规则，队员跑演示数据。
 
 只用浏览器：
 
@@ -119,7 +123,9 @@ Yip 有一套说话和干活的规矩，再加一张人设卡：名字、怎么�
 
 ## 能做什么
 
-- **模型服务**：预置 DeepSeek、讯飞星火、通义千问、智谱 GLM、Kimi、豆包、MiniMax、OpenAI、OpenRouter、Ollama（本机）和自定义；主模型拆活、干活、汇总，快模型判断插话，难活可以单独配一个更强的模型
+- **模型服务**：预置 DeepSeek、讯飞星火、通义千问、智谱 GLM、Kimi、豆包、MiniMax、OpenAI、OpenRouter、Switchboard、Ollama（本机）和自定义；主模型拆活、干活、汇总，快模型判断插话，难活可以单独配一个更强的模型
+- **干活的方式**：「设置 · 通用」里三选一：标准（默认）、Deep Agents（试验）、Agent SDK（试验，队员用 Claude Code 的工具干活，模型照旧用设置里的；要模型服务支持 Anthropic 协议，自定义服务点「测试连接」时会自动探）
+- **生图、生视频**（试验）：「设置 · 模型」最下面两项，本机装了 Switchboard 就自动用它，也能指定服务和模型；出的文件存进项目的 assets/
 - **Office 文件**：要 PPT、Word、Excel、PDF 的，直接交真文件；PPT 的讲稿写在备注里
 - **浏览器**：队员用本机的 Chrome 打开网页、点、填、读，登录一次以后一直有效；平时在后台跑，右栏能看到它的画面
 - **操作电脑**（macOS）：通过「辅助功能」读前台应用的按钮和输入框，按名字点、打字、按快捷键；每一步都先问你

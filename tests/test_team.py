@@ -17,7 +17,7 @@ async def test_send_back_rework_and_recheck(model, monkeypatch):
     async def tools(msgs, tools):
         sys = msgs[0]["content"]
         names = {t["function"]["name"] for t in tools}
-        last = msgs[-1]
+        last = [m for m in msgs if not str(m.get("content") or "").startswith("【当前状态")][-1]
         users = [m["content"] for m in msgs if m["role"] == "user"]
         if "GOAL-DEV" in sys:
             if last["role"] == "tool":
@@ -26,7 +26,8 @@ async def test_send_back_rework_and_recheck(model, monkeypatch):
             return {"role": "assistant", "content": "", "tool_calls": [call("write_file", {
                 "path": "calc.js", "content": "const add=(a,b)=>a+b;" if fixed else "const add=(a,b)=>a-b;"})]}
         if "GOAL-TEST" in sys:
-            seen["test_roster"] = "## 小队" in sys and "A（" in sys
+            live = msgs[-1]["content"]  # 队友状态每轮变，在最后那条「当前状态」里
+            seen["test_roster"] = "## 小队" in live and "A（" in live
             seen["test_tools"] = {"team_post", "send_back"} <= names
             if last["role"] == "tool":
                 return {"role": "assistant", "content": "测完了"}

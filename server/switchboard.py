@@ -85,3 +85,16 @@ async def ensure() -> tuple[str, str]:
         if await asyncio.to_thread(_listening):
             return creds()
     raise SwitchboardError("Switchboard 没打开：打开后没响应，手动打开看看")
+
+
+async def anthropic_env(fast: bool = True) -> dict[str, str]:
+    """Agent SDK 引擎（worker_sdk.py）用 Switchboard：它的门面同样收 Anthropic 格式（/v1/messages），模型名照设置里的分档"""
+    from . import settings
+    base, k = await ensure()
+    lo = settings.resolve(True)["model"] or "router-low"
+    hi = settings.resolve(False)["model"] or "router-high"
+    cur = lo if fast else hi
+    return {"ANTHROPIC_BASE_URL": base[: -len("/v1")] if base.rstrip("/").endswith("/v1") else base.rstrip("/"),
+            "ANTHROPIC_AUTH_TOKEN": k, "ANTHROPIC_API_KEY": "", "ANTHROPIC_MODEL": cur,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": cur, "ANTHROPIC_DEFAULT_OPUS_MODEL": hi,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": lo, "ANTHROPIC_SMALL_FAST_MODEL": lo}

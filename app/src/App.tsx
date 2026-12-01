@@ -22,6 +22,7 @@ import { SettingsSheet } from "./components/Settings";
 import { Side, type View } from "./components/Side";
 import { Skills } from "./components/Skills";
 import { Studio } from "./components/Studio";
+import { Welcome } from "./components/Welcome";
 
 export function App() {
   const [ready, setReady] = useState(false);
@@ -41,6 +42,18 @@ export function App() {
     setBrowserOpen(true);
   }, []);
   const { state, workers, settings, stream, fsTick, reload } = useData(ready, onBrowserEvent);
+  // 第一次见面：没走过欢迎、又没配模型或没起名时弹；去设置里填密钥时先收起，关掉设置从「模型」那步接着
+  const [welcome, setWelcome] = useState<null | number>(null);
+  const welcomeParked = useRef(false);
+  useEffect(() => {
+    if (!ready) return;
+    api<{ show: boolean }>("/api/welcome").then((r) => { if (r.show) setWelcome(0); }).catch(() => {});
+  }, [ready]);
+  useEffect(() => {  // 设置 · 关于里「再走一遍欢迎」
+    const again = () => { setSettingsTab(null); setWelcome(0); };
+    window.addEventListener("yip:welcome", again);
+    return () => window.removeEventListener("yip:welcome", again);
+  }, []);
   // 图标主题：侧栏、设置页签、分组标题按它在线条和毛绒之间切（样式里按 data-icons 显示一套）
   useEffect(() => { document.documentElement.dataset.icons = settings?.yip?.icons || "simple"; }, [settings?.yip?.icons]);
   const [history, setHistory] = useState(false);
@@ -220,7 +233,17 @@ export function App() {
       )}
       {history && <History name={state.name || "Yip"} onClose={() => setHistory(false)} onOpenFile={(a) => { setHistory(false); setView("chat"); setFile(a); }} />}
       {settingsTab && settings && (
-        <SettingsSheet settings={settings} initial={settingsTab} onClose={() => setSettingsTab(null)} onSaved={refresh} />
+        <SettingsSheet settings={settings} initial={settingsTab} onSaved={refresh} onClose={() => {
+          setSettingsTab(null);
+          if (welcomeParked.current) {
+            welcomeParked.current = false;
+            setWelcome(1);
+          }
+        }} />
+      )}
+      {welcome !== null && !settingsTab && (
+        <Welcome start={welcome} onDone={() => { setWelcome(null); refresh(); }}
+          onOpenModel={() => { welcomeParked.current = true; setWelcome(null); setSettingsTab("model"); }} />
       )}
     </div>
   );

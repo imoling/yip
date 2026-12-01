@@ -20,7 +20,7 @@ interface Props {
 type Detail = { events: TaskEvent[]; team: TeamMsg[] };
 type P = { text?: string; output?: string; label?: string; problems?: string[]; artifact_id?: number };
 
-const SKIP = new Set(["created", "planned", "dispatched", "summarized", "memorized", "queued", "constraint_added"]);
+const SKIP = new Set(["created", "planned", "dispatched", "summarized", "memorized", "queued", "constraint_added", "todos"]);
 const hm = (ms: number) => new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
 
 export function MemberPane({ taskId, state, workers, onClose, onOpenFile }: Props) {
@@ -38,6 +38,8 @@ export function MemberPane({ taskId, state, workers, onClose, onOpenFile }: Prop
     return () => { off = true; };
   }, [taskId, kid?.updated_at, kid?.note, kid?.status]);
 
+  const lastTodos = (d?.events || []).filter((e) => e.task_id === taskId && e.type === "todos").pop();
+  const todos = ((lastTodos?.payload as { items?: { text: string; done: boolean }[] } | undefined)?.items) || [];
   const evs = (d?.events || []).filter((e) => e.task_id === taskId && !SKIP.has(e.type)).slice().reverse();
   useEffect(() => {
     const el = box.current;
@@ -84,6 +86,14 @@ export function MemberPane({ taskId, state, workers, onClose, onOpenFile }: Prop
           </div>
         )}
 
+        {todos.length > 0 && (
+          <>
+            <div className="msec">步骤</div>
+            <ul className="mtodo">
+              {todos.map((t, i) => <li key={i} className={t.done ? "ok" : ""}>{t.done ? <Icon name="check" size={12} /> : <span className="mtodo-o" />}{t.text}</li>)}
+            </ul>
+          </>
+        )}
         <div className="msec">进展</div>
         {!d && <div className="mempty">正在读…</div>}
         {d && evs.length === 0 && <div className="mempty">{kid.status === "waiting" ? "还没开工，等前面的人交了再做" : "还没动手"}</div>}

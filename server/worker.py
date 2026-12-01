@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import random
+import time
 from pathlib import Path
 from typing import TypedDict
 
@@ -37,6 +38,7 @@ from .tools import page as t_page
 from .tools import risk as t_risk
 from .tools import shell as t_shell
 from .tools import skills as t_skills
+from .tools import todos as t_todos
 from .tools import web as t_web
 from .workers import registry, skill_exec
 
@@ -102,6 +104,11 @@ async def load_context(s: WorkerState) -> dict:
     cons = list(t.get("constraints") or [])
     out: dict = {"constraints": cons}
     if s.get("mode") == "agent":
+        await toolset(registry.get(s["worker_id"]) or registry.general(), s, fresh=True)
+        squashed = await squash_history(s)
+        if squashed:
+            s = {**s, "messages": squashed}
+            out["messages"] = squashed
         new = cons[s.get("seen", 0):]
         if new:
             events.event(s["task_id"], "constraint_applied", f"这一轮起按新要求做：{'；'.join(new)}")
@@ -118,13 +125,30 @@ async def load_context(s: WorkerState) -> dict:
 
 
 # ---------- agent 模式 ----------
-async def toolset(card, s: WorkerState) -> tuple[list[Tool], list]:
+_TOOLSETS: dict[tuple[str, str], tuple[list[Tool], list]] = {}  # (task_id, run_id) → 这一轮的工具和技能
+
+
+async def toolset(card, s: WorkerState, *, fresh: bool = False) -> tuple[list[Tool], list]:
+    """一轮只算一次：load_context 现算（fresh），agent、gate、tools 三个节点取缓存。"""
+    key = (s["task_id"], s.get("run_id") or "")
+    if not fresh and key in _TOOLSETS:
+        return _TOOLSETS[key]
+    if len(_TOOLSETS) > 200:
+        _TOOLSETS.clear()
+    _TOOLSETS[key] = got = await _build_toolset(card, s)
+    return got
+
+
+async def _build_toolset(card, s: WorkerState) -> tuple[list[Tool], list]:
     pref = registry.prefs(card.id)
     skills = t_skills.for_worker(card, pref["skills"])
-    tools = t_web.TOOLS + t_files.TOOLS + t_shell.TOOLS + t_ask.TOOLS + t_skills.tools_for(card, skills)
+    tools = (t_web.TOOLS + t_files.TOOLS + t_shell.TOOLS + t_ask.TOOLS + t_todos.TOOLS
+             + t_skills.tools_for(card, skills))
     if verify.browser():
         tools += t_page.TOOLS
     tools += t_office.TOOLS
+    from .tools import media as t_media
+    tools += t_media.tools_for(card.id)
     if t_browser.available():
         tools += t_browser.TOOLS
     if t_computer.available():
@@ -156,6 +180,14 @@ def _relay(me: dict) -> str:
 
 
 def system_prompt(card, s: WorkerState, skills) -> str:
+    """整份系统提示（deep 引擎和考题用）；自家循环用 prompt_parts 分两段发。"""
+    stable, live = prompt_parts(card, s, skills)
+    return stable + "\n\n" + live
+
+
+def prompt_parts(card, s: WorkerState, skills) -> tuple[str, str]:
+    """（固定段，变化段）。固定段一件事里不变，放系统提示最前面，按前缀缓存的服务能命中；
+    变化段（日期、要求、队友状态、记忆）每轮现拼，插在对话最后。"""
     y = settings.yip()
     main = _main_of(s["task_id"])
     in_project = bool((main.get("project_path") or "").strip())
@@ -195,14 +227,12 @@ def system_prompt(card, s: WorkerState, skills) -> str:
         doc_rule = f"- 文字类结果（需求、调研、测试报告、审查意见）写成 Markdown：「{folder}/{title}-{mine}.md」；写完不要整篇复述\n"
     parts = [
         card.prompt[:4000],
-        f"## 这次的活（今天是 {verify.today()}）\n{s['goal']}",
+        f"## 这次的活\n{s['goal']}",
         f"## 整件事\n{main.get('goal') or ''}",
         ("## 验收标准（交付后会逐条检查，不过会退回返工）\n" + "\n".join(f"- {a}" for a in me.get("accept") or []))
         if me.get("accept") else "",
-        "## 必须遵守的要求（后来的说了算）\n" + ("\n".join(f"- {c}" for c in cons) if cons else "无"),
         f"## 前任交接单（直接接着做，不要推倒重来）\n{me['handoff_note']}" if me.get("handoff_note") else "",
         _relay(me),
-        team.roster(me),
         "## 工作方式\n"
         + ws_rules
         + ("- 这是一件轻量单兵任务：直奔主题，拿到事实或完成目标就立刻交付，不要为了走流程额外去列目录、加载重型报告模板、截图或写长篇报告（除非主人明确要求写文档或截图）\n" if is_light else "")
@@ -217,7 +247,8 @@ def system_prompt(card, s: WorkerState, skills) -> str:
         "每一步都会先问主人，所以步骤要少、要准\n"
         + code_rule
         + doc_rule
-        + "- 日期：原文只写了月日、或者说「明天」「下周三」，年份和具体哪天按今天的日期推；写星期几前用 run_shell 跑 python3 -c 算一下，不要猜\n"
+        + "- 文件多时先用 glob 按名字找、grep 按内容搜，再 read_file 读需要的那几个；几个互不相关的读、搜可以一次同时调\n"
+        "- 日期：原文只写了月日、或者说「明天」「下周三」，年份和具体哪天按今天的日期推；写星期几前用 run_shell 跑 python3 -c 算一下，不要猜\n"
         f"- 最多 {int(y['max_rounds'])} 轮工具调用；够交付了就停\n"
         "- 遇到关键方向拿不准、有 2 到 5 个方案要主人拍板时，用 ask_user 出选项卡片让主人点一下再继续\n"
         "- 最后一条回复不调工具，用 3 到 6 行说清：做了什么、交了哪些文件、怎么用、还有什么没做好",
@@ -227,10 +258,16 @@ def system_prompt(card, s: WorkerState, skills) -> str:
         parts.append(cat)
     if y.get("note"):
         parts.append(f"## 主人的偏好\n{y['note']}")
-    mem = memory.block(s["goal"], 6)
-    if mem:
-        parts.append(mem)
-    return "\n\n".join(p for p in parts if p)
+    live = [
+        f"## 现在\n今天是 {verify.today()}",
+        "## 必须遵守的要求（后来的说了算）\n" + ("\n".join(f"- {c}" for c in cons) if cons else "无"),
+        team.roster(me),
+        memory.block(s["goal"], 6),
+    ]
+    return "\n\n".join(p for p in parts if p), "\n\n".join(p for p in live if p)
+
+
+LIVE_HEAD = "【当前状态，每轮更新；照着做，不用回复这一条】\n"
 
 
 def need_pro(s: dict) -> str:
@@ -255,6 +292,51 @@ def escalate(s: dict) -> tuple[bool, dict]:
 
 
 WEB_TOOLS = {"web_fetch", "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_scroll", "browser_back"}
+LOCAL_TOOLS = {"read_file", "run_shell", "list_dir", "grep", "glob"}  # 读过的文件、跑过的命令：几轮之后只留头尾
+KEEP_ROUNDS = 3
+COMPACT_AT = 80_000   # 估算超过这么多 token，把更早的轮次压成一段前情
+KEEP_TAIL = 8         # 压的时候最近这么多条原样留着
+
+
+def _fold_old_local(messages: list[dict]) -> list[dict]:
+    """最近 KEEP_ROUNDS 轮之前的读文件、命令输出只留头尾各 400 字。"""
+    turns = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
+    if len(turns) <= KEEP_ROUNDS:
+        return messages
+    cut = turns[-KEEP_ROUNDS]
+    name = {c.get("id"): (c.get("function") or {}).get("name") for m in messages[:cut]
+            if m.get("role") == "assistant" for c in m.get("tool_calls") or []}
+    out = []
+    for i, m in enumerate(messages):
+        raw = str(m.get("content") or "")
+        if i < cut and m.get("role") == "tool" and name.get(m.get("tool_call_id")) in LOCAL_TOOLS and len(raw) > 1000:
+            m = {**m, "content": f"{raw[:400]}\n…（中间 {len(raw) - 800} 字已省略，要用就再读一次）…\n{raw[-400:]}"}
+        out.append(m)
+    return out
+
+
+async def squash_history(s: WorkerState) -> list[dict] | None:
+    """对话太长：用日常模型把更早的轮次压成一段前情，最近几条原样留着。没压返回 None。"""
+    msgs = s.get("messages") or []
+    if guard.estimate_tokens(msgs) < COMPACT_AT or len(msgs) <= KEEP_TAIL + 2:
+        return None
+    k = len(msgs) - KEEP_TAIL
+    while k > 1 and msgs[k].get("role") != "assistant":  # 从一轮的开头切，不把工具调用和结果拆开
+        k -= 1
+    if k <= 1:
+        return None
+    old = "\n\n".join(f"[{m['role']}] {str(m.get('content') or '')[:1500]}"
+                       + (f" 调用：{json.dumps(m['tool_calls'], ensure_ascii=False)[:300]}" if m.get("tool_calls") else "")
+                       for m in msgs[1:k])
+    try:
+        brief = await llm.chat([
+            {"role": "system", "content": "把下面这段干活记录压成前情，给接着干活的自己看：做过哪些事、看过哪些文件和关键结论、"
+                                          "写了哪些文件、还没做完什么、踩过的坑。只写事实，600 字以内，不要客套。"},
+            {"role": "user", "content": old[-60000:]}], fast=True, json_mode=False, timeout=90)
+    except llm.LLMError:
+        return None
+    events.event(s["task_id"], "step", "对话太长，把前面的过程压成了一段前情")
+    return [msgs[0], {"role": "user", "content": f"【前情：前面的过程已压缩】\n{brief.strip()}"}] + msgs[k:]
 
 
 def compact_messages(messages: list[dict], *, keep_recent_web: int = 2) -> list[dict]:
@@ -273,7 +355,7 @@ def compact_messages(messages: list[dict], *, keep_recent_web: int = 2) -> list[
     ]
     to_fold = set(web_indices[:-keep_recent_web]) if len(web_indices) > keep_recent_web else set()
     if not to_fold:
-        return messages
+        return _fold_old_local(messages)
     out = []
     for i, m in enumerate(messages):
         if i in to_fold:
@@ -282,21 +364,33 @@ def compact_messages(messages: list[dict], *, keep_recent_web: int = 2) -> list[
             out.append({**m, "content": f"【已读网页摘要（历史内容已自动折叠，原长 {len(raw)} 字）】\n{head}…"})
         else:
             out.append(m)
-    return out
+    return _fold_old_local(out)
 
 
 async def agent(s: WorkerState) -> dict:
     card = registry.get(s["worker_id"]) or registry.general()
     tools, skills = await toolset(card, s)
-    msgs = [{"role": "system", "content": system_prompt(card, s, skills)}] + compact_messages(s["messages"])
+    stable, live = prompt_parts(card, s, skills)
     last = s["step"] >= int(settings.yip()["max_rounds"])
-    if last:
-        msgs.append({"role": "user", "content": "工具轮数用完了，不要再调工具，按现有信息直接交付。"})
+    tail = LIVE_HEAD + live + ("\n\n工具轮数用完了，不要再调工具，按现有信息直接交付。" if last else "")
+    msgs = [{"role": "system", "content": stable}] + compact_messages(s["messages"]) + [{"role": "user", "content": tail}]
     db.update("tasks", s["task_id"], note="正在想下一步")
     events.task_changed(s["task_id"])
     daily, up = escalate(s)
-    reply = await llm.chat_tools(msgs, [] if last else [t.schema() for t in tools], timeout=180,  # 写长文件要一两分钟
-                                 fast=daily)
+    tid, said, at = s["task_id"], [], [0.0]
+
+    def on_delta(x: str) -> None:  # 边想边显示：不落库，只推给界面，250 毫秒一次
+        said.append(x)
+        now = time.monotonic()
+        if now - at[0] >= 0.25:
+            at[0] = now
+            events.publish("task_stream", {"task_id": tid, "text": "".join(said)[-400:]})
+    try:  # 写长文件要好几分钟：只要一直在出字就不算超时，90 秒没动静才算
+        reply = await llm.chat_tools(msgs, [] if last else [t.schema() for t in tools], timeout=90, total=900,
+                                     fast=daily, on_delta=on_delta)
+    finally:
+        if said:
+            events.publish("task_stream", {"task_id": tid, "done": True})
     if not _alive(s):
         raise asyncio.CancelledError()
     used_now = int(reply.pop("_usage", 0) or 0)
@@ -401,61 +495,83 @@ async def gate(s: WorkerState) -> dict:
     return extra
 
 
+SERIAL_PREFIX = ("browser_", "computer_", "mail_")  # 共用一个浏览器、一块屏幕、一个邮箱：按顺序来
+SERIAL_TOOLS = {"ask_user", "team_post", "send_back", "load_skill", "write_todos"}
+
+
+def parallel_ok(tool: Tool | None) -> bool:
+    """只读、互不影响的调用（读文件、搜、查网页）可以同时跑"""
+    return bool(tool and tool.risk == t_risk.READ and not tool.name.startswith(SERIAL_PREFIX)
+                and tool.name not in SERIAL_TOOLS)
+
+
 async def tools_node(s: WorkerState) -> dict:
     card = registry.get(s["worker_id"]) or registry.general()
     tools, _ = await toolset(card, s)
     by = {t.name: t for t in tools}
     ctx = ctx_of(s)
-    msgs = list(s["messages"])
-    hist = list(s.get("call_hist") or [])
-    errs = 0
-    for call in s.get("pending") or []:
-        if not _alive(s):
-            raise asyncio.CancelledError()
+    if not _alive(s):
+        raise asyncio.CancelledError()
+
+    async def one(call: dict) -> tuple[str, bool, bool]:
+        """执行一个调用，返回（结果，算不算出错，算不算工具报错）"""
         name, args = call["function"]["name"], _args(call)
         tool = by.get(name)
         row = _approval(s, call)
-        call_err = False
         if not tool:
-            result = f"没有叫 {name} 的工具"
-            call_err = True
-        elif name == "ask_user" and row:
+            return f"没有叫 {name} 的工具", True, False
+        if name == "ask_user" and row:
             if row["status"] == "denied":
-                result = "主人跳过了这个问题，按你最稳妥的方案直接继续。"
                 events.event(s["task_id"], "step", f"主人跳过选择：{tool.brief(args)}", tool=name, label=tool.label)
-            else:
-                ans = str(row.get("answer") or "").strip()
-                result = f"主人选了：{ans}" if ans else "主人已确认，继续。"
-                events.event(s["task_id"], "step", f"主人选了：{ans or '确认'}", tool=name, label=tool.label)
-        elif row and row["status"] == "denied":
-            result = "主人没有同意这个操作。换个不需要它的办法，或者在交付里说明缺了什么。"
+                return "主人跳过了这个问题，按你最稳妥的方案直接继续。", False, False
+            ans = str(row.get("answer") or "").strip()
+            events.event(s["task_id"], "step", f"主人选了：{ans or '确认'}", tool=name, label=tool.label)
+            return (f"主人选了：{ans}" if ans else "主人已确认，继续。"), False, False
+        if row and row["status"] == "denied":
             events.event(s["task_id"], "denied", f"没被允许：{tool.brief(args)}")
-        else:
-            db.update("tasks", s["task_id"], note=tool.brief(args))
-            events.task_changed(s["task_id"])
-            try:
-                result = await tool.run(ctx, **args)
-                events.event(s["task_id"], "step", tool.brief(args), tool=name, label=tool.label, output=result[:600])
-            except ToolError as e:
-                result = f"出错：{e}"
-                errs += 1
-                call_err = True
-                events.event(s["task_id"], "tool_error", f"{tool.brief(args)} 没成功：{e}", tool=name)
-            except TypeError as e:
-                result = f"参数不对：{e}"
-                call_err = True
-            except Exception as e:  # noqa: BLE001
-                errs += 1
-                call_err = True
-                result = f"出错：{type(e).__name__}: {str(e)[:200]}"
-                events.event(s["task_id"], "tool_error", f"{tool.brief(args)} 没成功", tool=name, detail=str(e)[:300])
-        hist.append({"fp": guard.fingerprint(name, args), "tool": name, "error": call_err})
+            return "主人没有同意这个操作。换个不需要它的办法，或者在交付里说明缺了什么。", False, False
+        events.note(s["task_id"], tool.brief(args))
+        try:
+            result = await tool.run(ctx, **args)
+            events.event(s["task_id"], "step", tool.brief(args), tool=name, label=tool.label, output=result[:600])
+            return result, False, False
+        except ToolError as e:
+            events.event(s["task_id"], "tool_error", f"{tool.brief(args)} 没成功：{e}", tool=name)
+            return f"出错：{e}", True, True
+        except TypeError as e:
+            return f"参数不对：{e}", True, False
+        except Exception as e:  # noqa: BLE001
+            events.event(s["task_id"], "tool_error", f"{tool.brief(args)} 没成功", tool=name, detail=str(e)[:300])
+            return f"出错：{type(e).__name__}: {str(e)[:200]}", True, True
+
+    calls = list(s.get("pending") or [])
+    results: list[tuple[str, bool, bool]] = []
+    i = 0
+    while i < len(calls):  # 连着的只读调用一起跑，其余按顺序；结果按原顺序回填
+        j = i
+        while j < len(calls) and parallel_ok(by.get(calls[j]["function"]["name"])):
+            j += 1
+        if j - i > 1:
+            results += await asyncio.gather(*(one(c) for c in calls[i:j]))
+            i = j
+            continue
+        if not _alive(s):
+            raise asyncio.CancelledError()
+        results.append(await one(calls[i]))
+        i += 1
+    msgs = list(s["messages"])
+    hist = list(s.get("call_hist") or [])
+    errs = 0
+    for call, (result, call_err, tool_err) in zip(calls, results):
+        errs += tool_err
+        hist.append({"fp": guard.fingerprint(call["function"]["name"], _args(call)), "tool": call["function"]["name"],
+                     "error": call_err})
         msgs.append({"role": "tool", "tool_call_id": call["id"], "content": result})
     step = s["step"] + 1
     rounds = int(settings.yip()["max_rounds"])
     db.update("tasks", s["task_id"], progress=round(min(step / max(rounds, 1), 0.95), 3))
     events.task_changed(s["task_id"])
-    stuck = (s.get("stuck") or 0) + 1 if s.get("pending") and errs == len(s["pending"]) else 0
+    stuck = (s.get("stuck") or 0) + 1 if calls and errs == len(calls) else 0
     return {"messages": msgs, "pending": [], "step": step, "stuck": stuck, "call_hist": hist[-16:]}
 
 
@@ -464,7 +580,7 @@ async def verify_node(s: WorkerState) -> dict:
     if not _alive(s):
         raise asyncio.CancelledError()
     tid, n = s["task_id"], s.get("reworks") or 0
-    deep = s.get("mode") in ("deep", "acp")
+    deep = s.get("mode") in ("deep", "acp", "sdk")  # 返工意见放进 inbox，下一段接着同一段对话改
     me = db.task(tid) or {}
     if s.get("mode") == "acp":  # 外部队员自己会拆步骤、跑测试、自查：Yip 不再套一层验收
         return {"verdict": None}
@@ -613,7 +729,7 @@ async def finish_demo(s: WorkerState) -> dict:
 
 
 def route_mode(s: WorkerState) -> str:
-    return {"agent": "agent", "deep": "deep", "acp": "acp"}.get(s.get("mode") or "", "act")
+    return {"agent": "agent", "deep": "deep", "acp": "acp", "sdk": "sdk"}.get(s.get("mode") or "", "act")
 
 
 def route_demo(s: WorkerState) -> str:
@@ -629,12 +745,13 @@ def route_gate(s: WorkerState) -> str:
 
 
 def build(checkpointer):
-    from . import worker_acp, worker_deep
+    from . import worker_acp, worker_deep, worker_sdk
     worker_deep.SAVER = checkpointer
     g = StateGraph(WorkerState)
     g.add_node("deep", worker_deep.deep)
     g.add_node("hold", worker_deep.hold)
     g.add_node("acp", worker_acp.acp_node)
+    g.add_node("sdk", worker_sdk.sdk_node)
     g.add_node("load_context", load_context)
     g.add_node("agent", agent)
     g.add_node("gate", gate)
@@ -644,10 +761,12 @@ def build(checkpointer):
     g.add_node("act", act)
     g.add_node("finish_demo", finish_demo)
     g.add_edge(START, "load_context")
-    g.add_conditional_edges("load_context", route_mode, {"agent": "agent", "act": "act", "deep": "deep", "acp": "acp"})
+    g.add_conditional_edges("load_context", route_mode, {"agent": "agent", "act": "act", "deep": "deep", "acp": "acp",
+                                                            "sdk": "sdk"})
     g.add_conditional_edges("deep", worker_deep.route_deep, {"hold": "hold", "deep": "deep", "verify": "verify"})
     g.add_edge("hold", "deep")
     g.add_edge("acp", "verify")
+    g.add_edge("sdk", "verify")
     g.add_conditional_edges("agent", route_agent, {"gate": "gate", "finish_agent": "verify"})
     g.add_conditional_edges("verify", route_verify, {"load_context": "load_context", "finish_agent": "finish_agent"})
     g.add_conditional_edges("gate", route_gate, {"tools": "tools", "finish_agent": "finish_agent"})

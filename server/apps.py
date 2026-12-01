@@ -21,6 +21,8 @@ SDK_ENV: dict[str, Callable[[], Awaitable[dict[str, str]]]] = {}
 PREFLIGHT: dict[str, Callable[[], str]] = {}
 # 队员 id → 「检查连接」通过时括号里写什么
 CHECK_NOTE: dict[str, str] = {}
+# 外部队员能选哪些模型（队员页、输入框的下拉）：私有扩展自己登记，返回 [{"id", "name"}]
+MODELS: dict[str, Callable[[], list[dict]]] = {}
 
 
 def managed(pid: str) -> ModuleType | None:

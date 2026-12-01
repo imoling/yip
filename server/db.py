@@ -102,6 +102,7 @@ COLUMNS = [("tasks", "grants", "TEXT DEFAULT '[]'"), ("memories", "source", "TEX
            ("tasks", "ended", "INTEGER DEFAULT 0"),
            ("tasks", "ext_session", "TEXT DEFAULT ''"),
            ("projects", "resident_worker", "TEXT DEFAULT ''"),
+           ("projects", "resident_model", "TEXT DEFAULT ''"),  # 驻场时临时选的模型（外部队员），空着用队员页的默认
            ("goals", "kind", "TEXT DEFAULT 'achieve'"), ("goals", "project_path", "TEXT DEFAULT ''"),
            ("goals", "path", "TEXT DEFAULT '[]'"), ("goals", "metrics", "TEXT DEFAULT '[]'"),
            ("goals", "rules", "TEXT DEFAULT '[]'"), ("goals", "draft", "TEXT DEFAULT '{}'"),

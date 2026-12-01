@@ -101,10 +101,19 @@ TOOLS = [
     _fn("give_skill", "给队员加上或去掉技能库里的一个技能",
         {"member": {"type": "string", "description": "队员 id 或名字"}, "skill": {"type": "string", "description": "技能 id"},
          "on": {"type": "boolean", "description": "true 加上，false 去掉"}}, ["member", "skill", "on"]),
-    _fn("set_mode", "换动手前要不要问的模式", {"mode": {"type": "string", "enum": ["auto", "plan", "ask_writes", "allow_all"]}},
+    _fn("set_mode", "换动手前要不要问的模式：auto 自动（工作文件夹里不问）；ask_writes 手动（写文件、跑命令都先问）；"
+        "plan 计划（拆完先给主人看，说开工再派）；allow_all 全部放行（除了发邮件都不问）",
+        {"mode": {"type": "string", "enum": ["auto", "ask_writes", "plan", "allow_all"]}},
         ["mode"]),
-    _fn("set_engine", "换队员干活的方式：classic 标准；deep 用 Deep Agents（试验，会先列计划，长任务稳一些但慢一些）",
-        {"engine": {"type": "string", "enum": ["classic", "deep"]}}, ["engine"]),
+    _fn("set_engine", "换队员干活的方式：classic 标准；deep 用 Deep Agents（试验，会先列计划，长任务稳一些但慢一些）；"
+        "sdk 用 Claude Agent SDK（试验，队员用 Claude Code 的工具干活，要模型服务支持 Anthropic 协议）",
+        {"engine": {"type": "string", "enum": ["classic", "deep", "sdk"]}}, ["engine"]),
+    _fn("set_workspace", "换工作文件夹（队员只在这里读写）", {"path": {"type": "string", "description": "如 ~/Documents/Yip"}},
+        ["path"]),
+    _fn("set_worker_on", "让一个外部队员（Codex、Claude Code 这些）上岗或停用；本机没装的上不了岗",
+        {"id": {"type": "string", "description": "外部队员 id，如 ext-codex；get_setup 里有"}, "on": {"type": "boolean"}},
+        ["id", "on"]),
+    _fn("finish_welcome", "第一次见面要问的事都问完了（或主人说先不配了）调一次，以后不再问"),
 ]
 
 
@@ -220,9 +229,39 @@ def set_mode(mode: str) -> str:
     return f"已切到「{MODES[mode]}」"
 
 
+ENGINE_NAME = {"classic": "标准", "deep": "Deep Agents（试验）", "sdk": "Agent SDK（试验）"}
+
+
 def set_engine(engine: str) -> str:
+    if engine == "sdk":
+        from . import worker_sdk
+        why = worker_sdk.why_not()
+        if why:
+            return f"没换：Agent SDK 用不了，{why}"
     settings.save({"yip": {"engine": engine}})
-    return f"已切到「{'Deep Agents（试验）' if engine == 'deep' else '标准'}」，下一件事开始生效"
+    return f"已切到「{ENGINE_NAME.get(engine, '标准')}」，下一件事开始生效"
+
+
+def set_workspace(path: str) -> str:
+    if not path.strip():
+        return "没给路径"
+    settings.save({"yip": {"workspace": path.strip()}})
+    return f"工作文件夹换成了 {settings.workspace()}"
+
+
+def set_worker_on(aid: str, on: bool) -> str:
+    from . import external
+    if aid not in external.BY_ID:
+        return f"没有 {aid} 这个外部队员"
+    if on and not external.probe(aid, external.get_entry(aid)["command"]).get("installed"):
+        return f"本机没装 {external.BY_ID[aid].name}，上不了岗"
+    try:
+        external.update(aid, {"enabled": on})
+    except ValueError as e:
+        return f"没成：{e}"
+    from .workers import registry
+    registry.reload()
+    return f"{external.BY_ID[aid].name} 已{'上岗' if on else '停用'}"
 
 
 def _member(who: str):
@@ -366,4 +405,11 @@ async def call(name: str, args: dict) -> str:
         return set_mode(str(args.get("mode") or ""))
     if name == "set_engine":
         return set_engine(str(args.get("engine") or ""))
+    if name == "set_workspace":
+        return set_workspace(str(args.get("path") or ""))
+    if name == "set_worker_on":
+        return set_worker_on(str(args.get("id") or ""), args.get("on") is not False)
+    if name == "finish_welcome":
+        settings.save({"yip": {"welcome_chat": False, "welcomed": True}})
+        return "好，第一次见面的事都记下了"
     return f"没有 {name} 这个工具"

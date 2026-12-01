@@ -10,6 +10,7 @@ import { size } from "../util";
 import { avatarOf } from "./Avatar";
 import yipIcon from "../assets/icon.webp";
 import { Icon } from "./Icon";
+import { useExtModels } from "./ExtModels";
 
 export interface ComposerHandle {
   focus: () => void;
@@ -30,7 +31,9 @@ interface Props {
   projectMode?: boolean;
   tray?: ReactNode;
   /** 驻场选择器：value 是选中的队员 id，"yip" 表示 Yip 派活；talking 是这个目录里还在聊的队员和轮数 */
-  resident?: { value: string; talking: Record<string, number>; onChange: (wid: string) => void };
+  /** model / onModel：驻场的是外部队员时，临时换它用的模型（空串用队员页配的默认），下一轮生效 */
+  resident?: { value: string; talking: Record<string, number>; onChange: (wid: string) => void;
+    model?: string; onModel?: (m: string) => void };
   /** 选中的驻场队员正在干活：发送键变成停下 */
   running?: boolean;
   onStop?: () => void;
@@ -58,7 +61,7 @@ export const SLASH: [string, string][] = [
 ];
 
 type Att = Upload & { local?: string; busy?: boolean; key: number };
-type Menu = "" | "plus" | "folder" | "mode" | "whom";
+type Menu = "" | "plus" | "folder" | "mode" | "whom" | "model";
 let seq = 0;
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, "~");
 
@@ -93,10 +96,13 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
     },
   }));
 
-  useEffect(() => {
-    api<{ yip: { approval: string } }>("/api/settings")
+  useEffect(() => {  // 别处改了模式（设置页、欢迎浮层）会发 yip:settings，跟着重读
+    const load = () => api<{ yip: { approval: string } }>("/api/settings")
       .then((s) => setMode((s.yip.approval === "ask_all" ? "ask_writes" : s.yip.approval) as Mode))
       .catch(() => undefined);
+    load();
+    window.addEventListener("yip:settings", load);
+    return () => window.removeEventListener("yip:settings", load);
   }, []);
 
   const fit = () => {
@@ -228,6 +234,8 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
 
   const busy = atts.some((a) => a.busy);
   const cur = MODES.find(([m]) => m === mode) || MODES[0];
+  const extWorker = p.resident ? p.workers.find((x) => x.id === p.resident!.value && x.source === "external") : undefined;
+  const extM = useExtModels(extWorker ? extWorker.id : null);
   return (
     <div className="composer">
       {(p.error || err) && <div className="cerr">{p.error || err}</div>}
@@ -361,6 +369,27 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
             </div>
           );
         })()}
+        {menu === "model" && p.resident?.onModel && (() => {
+          const rs = p.resident!;
+          const pick = (m: string) => { setMenu(""); rs.onModel!(m); ta.current?.focus(); };
+          return (
+            <div className="pmenu modem modelm" role="menu" aria-label="用哪个模型">
+              <div className="h">用哪个模型 · 下一轮生效</div>
+              <button role="menuitemradio" aria-checked={!rs.model} onClick={() => pick("")}>
+                <span className="ck">{!rs.model ? <Icon name="check" /> : null}</span>
+                <span className="t">默认<small>{extM.def || "它自己配的"}</small></span>
+              </button>
+              {extM.loading && <div className="h">正在读…</div>}
+              {!extM.loading && !extM.models.length && <div className="h">读不到可选模型；到队员页手填默认</div>}
+              {extM.models.map((m) => (
+                <button key={m.id} role="menuitemradio" aria-checked={rs.model === m.id} onClick={() => pick(m.id)}>
+                  <span className="ck">{rs.model === m.id ? <Icon name="check" /> : null}</span>
+                  <span className="t">{m.name}</span>
+                </button>
+              ))}
+            </div>
+          );
+        })()}
         {menu === "mode" && (
           <div className="pmenu modem" role="menu" aria-label="动手前要不要问你">
             <div className="h">动手前要不要问你</div>
@@ -486,6 +515,16 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
               </button>
             );
           })()}
+          {extWorker && p.resident?.onModel && (
+            <button className={`whom-pick model ${menu === "model" ? "on" : ""}`} aria-expanded={menu === "model"}
+              title="这个队员用哪个模型" onClick={() => setMenu(menu === "model" ? "" : "model")}>
+              {(() => {
+                const id = p.resident!.model || extM.def;
+                return id ? extM.models.find((m) => m.id === id)?.name || id : "默认模型";
+              })()}
+              <Icon name="chev" />
+            </button>
+          )}
           <span className="sp" />
           <button className={`mode ${mode} ${menu === "mode" ? "on" : ""}`} aria-expanded={menu === "mode"} title={cur[2]}
             onClick={() => setMenu(menu === "mode" ? "" : "mode")}>

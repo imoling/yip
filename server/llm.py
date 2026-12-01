@@ -149,8 +149,34 @@ def _transient(err: str) -> bool:
 
 
 async def chat_tools(messages: list[dict], tools: list[dict], *, timeout: float = 90.0,
-                     temperature: float = 0.2, fast: bool = False) -> dict:
-    """带工具定义调一次（OpenAI function calling）。返回 assistant 消息原样：content + tool_calls。"""
+                     temperature: float = 0.2, fast: bool = False, on_delta=None, total: float = 0) -> dict:
+    """带工具定义调一次（OpenAI function calling）。返回 assistant 消息原样：content + tool_calls。
+
+    给了 on_delta 就走流式：文字边出边回调，timeout 变成「多久没收到字」，total 是整次上限；
+    还没收到字就断的偶发错误照样重试，上游不支持流式自动退回一次性调用。"""
+    if on_delta is not None:
+        for attempt in range(3):
+            got = {"n": 0}
+
+            def cb(x: str) -> None:
+                got["n"] += 1
+                on_delta(x)
+            try:
+                out = await chat_tools_stream(messages, tools, on_delta=cb, timeout=timeout, temperature=temperature,
+                                              fast=fast, total=total or timeout * 5)
+                break
+            except LLMError as e:
+                if got["n"] or attempt >= 2 or not _transient(str(e)):
+                    raise
+                await asyncio.sleep(1.5 * (attempt + 1))
+            except (httpx.HTTPError, asyncio.TimeoutError) as e:
+                if got["n"] or attempt >= 2:
+                    raise LLMError(f"{type(e).__name__}: {str(e)[:120]}") from e
+                await asyncio.sleep(1.5 * (attempt + 1))
+        if "_usage" not in out:
+            from . import guard
+            out["_usage"] = guard.estimate_tokens(messages, out)
+        return out
     s = _target(fast, None)
     body = {"model": s["model"], "messages": messages, "temperature": temperature}
     if tools:
@@ -199,6 +225,7 @@ async def chat_tools_stream(
     timeout: float = 60.0,
     temperature: float = 0.5,
     fast: bool = True,
+    total: float = 0,
 ) -> dict:
     """流式带工具调用：边收文本边回调 on_delta(chunk)，有 tool_calls 时自动拼装完整返回；上游不支持流式时自动回退 chat_tools。"""
     s = _target(fast, None)
@@ -207,6 +234,8 @@ async def chat_tools_stream(
         body["tools"] = tools
 
     content_parts: list[str] = []
+    reasoning: list[str] = []
+    usage: dict = {}
     calls_map: dict[int, dict] = {}
     got_sse = False
 
@@ -246,10 +275,14 @@ async def chat_tools_stream(
                     except json.JSONDecodeError:
                         continue
                     got_sse = True
+                    if chunk.get("usage"):
+                        usage.update(chunk["usage"])
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
                     delta = choices[0].get("delta") or {}
+                    if delta.get("reasoning_content"):  # DeepSeek 思考模式：下一轮要原样带回
+                        reasoning.append(delta["reasoning_content"])
                     piece = delta.get("content")
                     if piece:
                         content_parts.append(piece)
@@ -271,7 +304,7 @@ async def chat_tools_stream(
 
     await _ready(s)
     try:
-        await asyncio.wait_for(_stream_once(), timeout + 5)
+        await asyncio.wait_for(_stream_once(), total or timeout + 5)
         _mark(True)
     except Exception:  # noqa: BLE001 — 流式失败则无感回退标准非流式
         if not got_sse:
@@ -279,6 +312,10 @@ async def chat_tools_stream(
         raise
 
     out: dict = {"role": "assistant", "content": "".join(content_parts)}
+    if reasoning:
+        out["reasoning_content"] = "".join(reasoning)
+    if usage.get("total_tokens"):
+        out["_usage"] = int(usage["total_tokens"])
     if calls_map:
         out["tool_calls"] = [calls_map[i] for i in sorted(calls_map)]
     elif tools and DSML_MARK.search(out["content"]):

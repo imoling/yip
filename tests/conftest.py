@@ -17,6 +17,17 @@ for k in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "LLM_FAST_MODEL"):
 from server import db  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def no_local_agents(monkeypatch):
+    """外部队员的默认上岗看本机装没装：测试里一律当没装，结果不随这台电脑变"""
+    from server import external, worker_sdk
+    monkeypatch.setattr(external, "_found", lambda spec_id: False)
+
+    async def no_probe(*a, **k):  # 不真去探模型服务的 Anthropic 入口
+        return ""
+    monkeypatch.setattr(worker_sdk, "probe", no_probe)
+
+
 @pytest.fixture
 def fresh_db(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DATA_DIR", tmp_path)

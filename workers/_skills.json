@@ -66,5 +66,13 @@
     "solution-blueprint",
     "consulting-analysis",
     "diagram"
+  ],
+  "_media": [
+    "ppt-designer",
+    "video-editor",
+    "content-writer",
+    "general-assistant",
+    "solution-architect",
+    "report-writer"
   ]
 }

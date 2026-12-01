@@ -205,52 +205,58 @@ def mark_write_end(path: Path, task_id: str) -> None:
     events.publish("fs_changed", {"path": str(path.parent), "file": key, "active": False})
 
 
-def scan_tree(root: Path, max_depth: int = 4, max_entries: int = 400) -> list[dict]:
-    """扫描目录树，忽略噪音构建目录，附带文件类型和队员实时写入状态。"""
-    count = 0
+def scan_tree(root: Path, max_depth: int = 4, max_entries: int = 1500, sub: str = "") -> list[dict]:
+    """扫描目录树，忽略噪音构建目录，附带文件类型和队员实时写入状态。
 
-    def walk(cur: Path, depth: int) -> list[dict]:
-        nonlocal count
-        if depth > max_depth or count >= max_entries:
-            return []
+    按层扫：先把上一层扫全再往下钻，额度用完时浅层不会缺东西；没扫到孩子的文件夹标 partial，
+    前端展开时用 sub 单独再要这一层。sub 是相对 root 的子文件夹，返回的 rel 仍相对 root。
+    """
+    base = (root / sub).resolve() if sub else root
+    if sub:
+        base.relative_to(root.resolve())  # 不许跳出项目
+    count = 0
+    top: list[dict] = []
+    queue: list[tuple[Path, list[dict], int, dict | None]] = [(base, top, 0, None)]
+    while queue:
+        cur, out, depth, holder = queue.pop(0)
         try:
             items = sorted(cur.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
         except OSError:
-            return []
-        out: list[dict] = []
+            continue
         for entry in items:
-            if count >= max_entries:
-                break
             name = entry.name
-            if name in SKIP_DIRS or (name.startswith(".") and name != ".yip"):
+            if name in SKIP_DIRS or name.startswith("."):
                 continue
-            if name == ".yip":
-                continue
+            if count >= max_entries and depth > 0:
+                break
             count += 1
-            rel = str(entry.relative_to(root))
+            rel = str(entry.relative_to(root)) if not sub else str(Path(sub) / entry.relative_to(base))
             if entry.is_dir():
-                children = walk(entry, depth + 1) if depth < max_depth else []
-                out.append({"name": name, "rel": rel, "dir": True, "children": children})
-            else:
-                try:
-                    st = entry.stat()
-                    sz, mt = st.st_size, int(st.st_mtime * 1000)
-                except OSError:
-                    sz, mt = 0, 0
-                active = ACTIVE_WRITES.get(str(entry.resolve()))
-                out.append({
-                    "name": name,
-                    "rel": rel,
-                    "dir": False,
-                    "kind": file_kind(entry),
-                    "size": sz,
-                    "mtime": mt,
-                    "editable": entry.suffix.lower() in TEXT_EDIT_EXT,
-                    "active_worker": active["worker_name"] if active else "",
-                })
-        return out
-
-    return walk(root, 0)
+                node = {"name": name, "rel": rel, "dir": True, "children": [], "partial": True}
+                out.append(node)
+                if depth + 1 <= max_depth:
+                    queue.append((entry, node["children"], depth + 1, node))
+                continue
+            try:
+                st = entry.stat()
+                sz, mt = st.st_size, int(st.st_mtime * 1000)
+            except OSError:
+                sz, mt = 0, 0
+            active = ACTIVE_WRITES.get(str(entry.resolve()))
+            out.append({
+                "name": name,
+                "rel": rel,
+                "dir": False,
+                "kind": file_kind(entry),
+                "size": sz,
+                "mtime": mt,
+                "editable": entry.suffix.lower() in TEXT_EDIT_EXT,
+                "active_worker": active["worker_name"] if active else "",
+            })
+        else:
+            if holder is not None:  # 这一层扫全了
+                holder.pop("partial", None)
+    return top
 
 
 def flat_files(tree: list[dict], limit: int = 200) -> list[str]:
@@ -979,6 +985,7 @@ def open_project(raw_path: str) -> dict:
             "rule_note": rule_note,
             "trace_mode": trace_mode,
             "resident_worker": _resident_choice(key, kind),
+            "resident_model": _resident_model(key),
             "context_inited": context_inited,
             "evolved_count": cst["evolved_count"],
             "label": PROFILES.get(kind, PROFILES["general"])["label"],
@@ -1013,6 +1020,11 @@ def _goal_of(key: str) -> dict | None:
 def _resident_choice(key: str, kind: str) -> str:
     from . import resident
     return resident.choice(key, kind)
+
+
+def _resident_model(key: str) -> str:
+    from . import resident
+    return resident.model_choice(key)
 
 
 def configure_project(raw_path: str, kind: str, squad: list[str], rule_note: str = "", trace_mode: str = "") -> dict:
@@ -1059,6 +1071,7 @@ def configure_project(raw_path: str, kind: str, squad: list[str], rule_note: str
         "rule_note": clean_rule,
         "trace_mode": final_tm,
         "resident_worker": _resident_choice(key, final_kind),
+        "resident_model": _resident_model(key),
         "context_inited": bool(row.get("context_inited")) if row else False,
         "evolved_count": cst["evolved_count"],
         "label": PROFILES[final_kind]["label"],
