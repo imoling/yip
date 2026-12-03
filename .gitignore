@@ -22,8 +22,9 @@ docs/视觉对比/
 docs/设计参考/
 docs/需求定稿与开工计划.md
 
-# 品牌源图（每张约 2 MB），界面用 app/src/assets 的压缩版，README 用 assets/readme
-assets/brand/
+# 品牌源图（每张约 2 MB），界面用 app/src/assets 的压缩版，README 用 assets/readme；放行轻量的预置角色 WebP（共 ~2.6 MB）供发版打包
+assets/brand/*
+!assets/brand/human-*.webp
 
 # 本机私有扩展：只在这台电脑上用，不进仓库
 server/private/

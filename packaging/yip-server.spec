@@ -19,8 +19,9 @@ hiddenimports = []
 datas = [
     (os.path.join(ROOT, "workers"), "workers"),
     (os.path.join(ROOT, "skills"), "skills"),
-    (os.path.join(ROOT, "assets", "brand"), os.path.join("assets", "brand")),
 ]
+if os.path.isdir(os.path.join(ROOT, "assets", "brand")):
+    datas.append((os.path.join(ROOT, "assets", "brand"), os.path.join("assets", "brand")))
 binaries = []
 
 # langgraph 是命名空间包，checkpoint / sqlite 存档器分在几个发行包里，按子模块全收
