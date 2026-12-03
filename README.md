@@ -22,9 +22,9 @@
 
 <p align="center">中文 · <a href="README.en.md">English</a></p>
 
-![一件事拆给三位队员同时做，中途补充一句、追加一件，都没打断](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/interject.jpg)
+![Yip v0.8.0 主界面：真人搭档自拍互动、电脑/手机双通道、三位队员并行干活与中途插话回执](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/hero-v08.jpg)
 
-<p align="center"><em>一件事拆成三块同时做；中途说「只看国内」并进当前任务，「顺便列免费额度」排到后面接上</em></p>
+<p align="center"><em>既能像身边人一样聊日常、发自拍、连微信，也能把一件事拆给三位队员并行干活；中途插话自动识别「补充」与「追加」，不打断进度</em></p>
 
 和 Yip 只有一条对话。闲聊、提问、要自拍或听声音，它像身边人一样直接回应；交代一件事，它拆成几块，派给对口的队员并行干活——搜索、读网页、读写工作文件夹、跑命令、调连接器、剪音视频、做 Office 文档，做完汇总交回给你。
 

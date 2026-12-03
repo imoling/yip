@@ -23,9 +23,9 @@
 
 > The app's interface is in Chinese. Yip replies in the language you write in.
 
-![One job split across three workers running in parallel; an added constraint and an extra request mid-way, neither interrupting](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/interject.jpg)
+![Yip v0.8.0 main view: persona selfie chat, PC/Phone channel switch, parallel workers, and mid-flight Augment/Append receipts](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/hero-v08.jpg)
 
-<p align="center"><em>One job split into three parts running at once. Saying "domestic only" mid-way merges into the current task; "also list the free tiers" is queued to run after.</em></p>
+<p align="center"><em>Chats naturally, sends selfies, and syncs with WeChat while splitting jobs across workers in parallel — mid-flight interruptions are automatically classified as Augment or Append without losing progress.</em></p>
 
 You have one main conversation with Yip. Chat, ask questions, or ask for a selfie or voice message and it responds directly. Hand it a job and it splits the work across specialized workers in parallel — searching, browsing, reading and writing files in your workspace, running commands, editing media, and generating real Office documents — then brings everything back in one clear summary.
 
