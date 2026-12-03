@@ -6,6 +6,7 @@ import { useData } from "./store";
 import { inShell, notify } from "./tauri";
 import type { Artifact } from "./types";
 import { Goals } from "./components/Goals";
+import { HeardPage } from "./components/HeardPane";
 import { Records } from "./components/Records";
 import { Boot } from "./components/Boot";
 import { Chat } from "./components/Chat";
@@ -18,7 +19,7 @@ import { History } from "./components/History";
 import { Members } from "./components/Members";
 import { Memory } from "./components/Memory";
 import { Rail } from "./components/Rail";
-import { SettingsSheet } from "./components/Settings";
+import { SettingsPage, type LegacySettingsTab } from "./components/Settings";
 import { Side, type View } from "./components/Side";
 import { Skills } from "./components/Skills";
 import { Studio } from "./components/Studio";
@@ -27,9 +28,18 @@ import { Welcome } from "./components/Welcome";
 export function App() {
   const [ready, setReady] = useState(false);
   const [view, setView] = useState<View>("chat");
+  const [prevView, setPrevView] = useState<View>("chat");
   const [studioDir, setStudioDir] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(() => localStorage.getItem("yip.rail") !== "0");
-  const [settingsTab, setSettingsTab] = useState<null | "general" | "model" | "about">(null);
+  const [settingsTab, setSettingsTab] = useState<LegacySettingsTab>("soul");
+
+  const openSettings = useCallback((tab: LegacySettingsTab = "soul") => {
+    setSettingsTab(tab);
+    setView((cur) => {
+      if (cur !== "settings") setPrevView(cur);
+      return "settings";
+    });
+  }, []);
   const [file, setFile] = useState<Artifact | null>(null);
   const [browserOpen, setBrowserOpen] = useState(false);
   const [goalPage, setGoalPage] = useState(false); // 工作台里开的是目标文件夹：侧栏亮「目标」
@@ -44,33 +54,38 @@ export function App() {
   const { state, workers, settings, stream, fsTick, reload } = useData(ready, onBrowserEvent);
   // 第一次见面：没走过欢迎、又没配模型或没起名时弹；去设置里填密钥时先收起，关掉设置从「模型」那步接着
   const [welcome, setWelcome] = useState<null | number>(null);
+  const sendRef = useRef<(t: string) => Promise<boolean>>(async () => false);  // 「交给 Yip」用，Hook 要在提前 return 之前
   const welcomeParked = useRef(false);
   useEffect(() => {
     if (!ready) return;
     api<{ show: boolean }>("/api/welcome").then((r) => { if (r.show) setWelcome(0); }).catch(() => {});
   }, [ready]);
+  useEffect(() => {  // 别处出了问题「交给 Yip」：切到对话，把情况当成主人的话发出去
+    const ask = (e: Event) => {
+      const text = String((e as CustomEvent).detail || "").trim();
+      if (!text) return;
+      setView("chat");
+      void sendRef.current(text);
+    };
+    window.addEventListener("yip:ask", ask);
+    return () => window.removeEventListener("yip:ask", ask);
+  }, []);
   useEffect(() => {  // 设置 · 关于里「再走一遍欢迎」
-    const again = () => { setSettingsTab(null); setWelcome(0); };
+    const again = () => { setView("chat"); setWelcome(0); };
     window.addEventListener("yip:welcome", again);
     return () => window.removeEventListener("yip:welcome", again);
   }, []);
   // 图标主题：侧栏、设置页签、分组标题按它在线条和毛绒之间切（样式里按 data-icons 显示一套）
   useEffect(() => { document.documentElement.dataset.icons = settings?.yip?.icons || "simple"; }, [settings?.yip?.icons]);
+  (window as unknown as { __yipAvatar?: string }).__yipAvatar = state.avatar || "";
   const [history, setHistory] = useState(false);
   const [clearedAt, setClearedAt] = useState(0);
-  const [pending, setPending] = useState<string | null>(null);
-  const [thinking, setThinking] = useState(false);
+  const [pending, setPending] = useState<{ text: string; channel: "pc" | "phone" } | null>(null);
   const [sending, setSending] = useState(false);
   const [err, setErr] = useState("");
   const composer = useRef<ComposerHandle>(null);
   const onReady = useCallback(() => setReady(true), []);
   const refresh = useCallback(() => { reload().catch(() => {}); }, [reload]);
-
-  // Yip 回闲聊是异步的：最后一条是你说的话、又没有正在派的活时，显示「正在想…」
-  useEffect(() => {
-    const last = state.messages[state.messages.length - 1];
-    setThinking(!!last && last.role === "user" && last.task_id === null);
-  }, [state.messages]);
 
   // 关窗只是藏到菜单栏，活照常干；要我确认的事多了，窗口不在前台时发通知
   const elsewhereN = (state.elsewhere || []).reduce((n, e) => n + e.count, 0);  // 项目、目标里等你确认的
@@ -95,7 +110,7 @@ export function App() {
       if (e.defaultPrevented || !(e.metaKey || e.ctrlKey)) return;
       if (e.key === ",") {
         e.preventDefault();
-        setSettingsTab("general");
+        openSettings(settings?.configured ? "soul" : "model");
       } else if (e.key === "1") {
         e.preventDefault();
         setView("chat");
@@ -109,6 +124,9 @@ export function App() {
       } else if (e.key === "4") {
         e.preventDefault();
         setView("records");
+      } else if (e.key === "5") {
+        e.preventDefault();
+        setView("heard");
       }
     };
     window.addEventListener("keydown", onKey);
@@ -148,12 +166,15 @@ export function App() {
 
   if (!ready) return <Boot onReady={onReady} />;
 
-  async function send(text: string, attachments: number[] = []): Promise<boolean> {
+  sendRef.current = (t: string) => send(t);
+  async function send(text: string, attachments: number[] = [], source?: "wechat"): Promise<boolean> {
     setSending(true);
     setErr("");
-    setPending(text || "（附件）");
+    setPending({ text: text || "（附件）", channel: source === "wechat" ? "phone" : "pc" });
     try {
-      await api("/api/say", { body: { text, attachments } });
+      const body: Record<string, unknown> = { text, attachments };
+      if (source) body._source = source;
+      await api("/api/say", { body });
       await reload();
       return true;
     } catch (e) {
@@ -182,12 +203,14 @@ export function App() {
           if (v === "studio" && view === "studio") window.dispatchEvent(new CustomEvent("yip:studio-home"));
           setView(v);
         }}
-        onSettings={() => setSettingsTab(settings?.configured ? "general" : "model")} />
+        onSettings={() => openSettings(settings?.configured ? "soul" : "model")} />
       {view === "chat" && (
-        <Chat ref={composer} state={state} workers={workers} pending={pending} thinking={thinking && !pending} sending={sending}
+        <Chat ref={composer} state={state} workers={workers} pending={pending} sending={sending}
           stream={stream}
           error={err} railOpen={railOpen} onToggleRail={toggleRail}
           browserOpen={showBrowser} onToggleBrowser={() => { setFile(null); setBrowserOpen((v) => !v); }}
+          wechatOnline={Boolean(settings?.wechat?.connected)}
+          onRemoteSettings={() => openSettings("remote")}
           onSend={send}
           onOpenFile={(a) => { setBrowserOpen(false); setFile(a); }}
           onConnectors={() => setView("connectors")} onMemory={() => setView("memory")} onAutomations={() => setView("automations")} onMember={(id) => { setMember(id); setFile(null); setBrowserOpen(false); if (!railOpen) toggleRail(); }}
@@ -197,7 +220,7 @@ export function App() {
             setClearedAt(Math.max(0, ...state.messages.map((m) => m.id)));
             api("/api/chat/clear", { body: {} }).then(refresh).catch((e) => { setClearedAt(0); setErr(`没清成：${(e as Error).message}`); });
           }}
-          onFolder={() => setSettingsTab("general")} onFolderChanged={refresh}
+          onFolder={() => openSettings("work")} onFolderChanged={refresh}
           onError={setErr} onChanged={refresh} />
       )}
       {view === "studio" && (
@@ -218,11 +241,26 @@ export function App() {
         />
       )}
       {view === "records" && <Records workers={workers} />}
+      {view === "heard" && <HeardPage />}
       {view === "members" && <Members workers={workers} configured={!!settings?.configured} onChanged={refresh} />}
       {view === "memory" && <Memory />}
       {view === "automations" && <Goals inShell={inShell} />}
       {view === "skills" && <Skills workers={workers} configured={!!settings?.configured} />}
       {view === "connectors" && <Connectors onChanged={refresh} />}
+      {view === "settings" && settings && (
+        <SettingsPage
+          settings={settings}
+          initial={settingsTab}
+          onSaved={refresh}
+          onClose={() => {
+            setView(prevView === "settings" ? "chat" : prevView);
+            if (welcomeParked.current) {
+              welcomeParked.current = false;
+              setWelcome(1);
+            }
+          }}
+        />
+      )}
       {showFile && file && <FilePane a={file} onClose={() => setFile(null)} />}
       {showBrowser && <BrowserPane jumpUrl={jumpUrl} onClearJump={() => setJumpUrl(null)} onClose={() => { setJumpUrl(null); setBrowserOpen(false); }} onError={setErr} />}
       {showRail && !showWideRight && member && view === "chat" && (
@@ -232,18 +270,13 @@ export function App() {
         <Rail state={state} workers={workers} onRecords={() => setView("records")} onOpenFile={(a) => { setBrowserOpen(false); setFile(a); }} onError={setErr} onChanged={refresh} onMember={setMember} />
       )}
       {history && <History name={state.name || "Yip"} onClose={() => setHistory(false)} onOpenFile={(a) => { setHistory(false); setView("chat"); setFile(a); }} />}
-      {settingsTab && settings && (
-        <SettingsSheet settings={settings} initial={settingsTab} onSaved={refresh} onClose={() => {
-          setSettingsTab(null);
-          if (welcomeParked.current) {
-            welcomeParked.current = false;
-            setWelcome(1);
-          }
-        }} />
-      )}
-      {welcome !== null && !settingsTab && (
-        <Welcome start={welcome} onDone={() => { setWelcome(null); refresh(); }}
-          onOpenModel={() => { welcomeParked.current = true; setWelcome(null); setSettingsTab("model"); }} />
+      {welcome !== null && view !== "settings" && (
+        <Welcome
+          start={welcome}
+          onDone={() => { setWelcome(null); refresh(); }}
+          onOpenModel={() => { welcomeParked.current = true; setWelcome(null); openSettings("model"); }}
+          onOpenRemote={() => { welcomeParked.current = true; setWelcome(null); openSettings("remote"); }}
+        />
       )}
     </div>
   );

@@ -16,7 +16,11 @@ PACKAGING = SPECPATH  # noqa: F821 — PyInstaller 注入
 ROOT = os.path.dirname(PACKAGING)
 
 hiddenimports = []
-datas = [(os.path.join(ROOT, "workers"), "workers"), (os.path.join(ROOT, "skills"), "skills")]
+datas = [
+    (os.path.join(ROOT, "workers"), "workers"),
+    (os.path.join(ROOT, "skills"), "skills"),
+    (os.path.join(ROOT, "assets", "brand"), os.path.join("assets", "brand")),
+]
 binaries = []
 
 # langgraph 是命名空间包，checkpoint / sqlite 存档器分在几个发行包里，按子模块全收
@@ -25,7 +29,7 @@ for pkg in ("server", "langgraph", "langchain_core", "langchain", "langchain_ope
 
 # uvicorn 的协议、生命周期实现是按字符串动态加载的；certifi 的根证书要随包带上
 # 连接器（mcp）和联网搜索（ddgs 及其依赖 primp / lxml）也有按字符串加载的部分，整包收
-for pkg in ("uvicorn", "certifi", "anyio", "ormsgpack", "ddgs", "primp", "lxml", "httpx_sse", "sse_starlette",
+for pkg in ("uvicorn", "certifi", "anyio", "ormsgpack", "ddgs", "primp", "lxml", "httpx_sse", "sse_starlette", "websockets", "cryptography",
             "pydantic_settings", "jsonschema", "jsonschema_specifications", "docx", "openpyxl", "pptx", "pypdf", "et_xmlfile",
             # Deep Agents（试验引擎）、浏览器（Playwright 带自己的 driver）、操作电脑（pyobjc）、图片验收（Pillow）
             "deepagents", "langchain_openai", "tiktoken", "playwright", "PIL", "Quartz", "ApplicationServices",

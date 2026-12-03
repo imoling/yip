@@ -57,6 +57,17 @@ export function useData(ready: boolean, onBrowser?: () => void) {
     es.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
+        if (msg?.type === "activity") {
+          window.dispatchEvent(new CustomEvent("yip:activity", { detail: msg.data || {} }));
+          return;
+        }
+        if (msg?.type === "heard_state") {
+          const on = Boolean(msg.data?.active);
+          window.dispatchEvent(new CustomEvent("yip:activity", {
+            detail: on ? { kind: "listen", text: "正在听会…" } : { kind: "" },
+          }));
+          return;
+        }
         if (msg?.type === "fs_changed" || msg?.type === "project_updated") {
           setFsTick((n) => n + 1);
           return;

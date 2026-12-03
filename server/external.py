@@ -27,7 +27,38 @@ EXTRA_BIN_DIRS = (
     Path("/usr/local/bin"),
     Path.home() / ".hermes" / "bin",
     Path.home() / ".npm-global" / "bin",
+    Path.home() / ".volta" / "bin",
+    Path.home() / ".bun" / "bin",
+    Path.home() / "Library" / "pnpm",
 )
+USER_NPM_PREFIX = Path.home() / ".npm-global"  # npm 全局目录写不进去时，一键安装装到这里
+
+
+def _ver_key(p: Path) -> tuple:
+    import re
+    return tuple(int(x) for x in re.findall(r"\d+", p.parent.name)[:3])
+
+
+def bin_dirs() -> list[Path]:
+    """找外部队员命令的目录：登录 shell 的 PATH（从访达打开的应用拿不到终端里的）+ 常见安装目录 + nvm 装的各版 node（新的在前）"""
+    from .tools import shell as t_shell
+    nvm = sorted((Path.home() / ".nvm" / "versions" / "node").glob("*/bin"), key=_ver_key, reverse=True)
+    cands = [Path(x) for x in t_shell.login_path().split(os.pathsep) if x] + list(EXTRA_BIN_DIRS) + nvm
+    out: list[Path] = []
+    for d in cands:
+        if d not in out and d.is_dir():
+            out.append(d)
+    return out
+
+
+def search_path(base: str = "") -> str:
+    """base（通常是进程自己的 PATH）后面接上 bin_dirs，去重"""
+    seen, out = set(), []
+    for x in (base or os.environ.get("PATH", "")).split(os.pathsep) + [str(d) for d in bin_dirs()]:
+        if x and x not in seen:
+            seen.add(x)
+            out.append(x)
+    return os.pathsep.join(out)
 
 
 @dataclass(frozen=True)
@@ -54,6 +85,7 @@ class ExternalSpec:
     max_concurrency: int = 1
     default_on: bool = False    # 主人没动过开关时，本机检测到命令就默认上岗
     model_flag: str = "--model"  # 命令行队员（cli）换模型时加在命令后面的参数
+    login_cmd: str = ""         # 本机登录要在终端跑的命令（装好后的下一步提示用）
 
 
 SPECS: list[ExternalSpec] = [
@@ -76,7 +108,9 @@ SPECS: list[ExternalSpec] = [
         env_key="GEMINI_API_KEY",
         default_auth="cli",
         safety_note="只跑默认 agent；项目里的自定义 agent 按 4 倍扣配额，Yip 不会用",
-        install_hint="需本机已安装 agy（1.5+ 版本）并完成 agy login",
+        install_cmd="curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        install_hint="装好后在终端运行 agy login，用 Google 账号登录一次",
+        login_cmd="agy login",
         avatar="ext-agy",
     ),
     ExternalSpec(
@@ -99,7 +133,8 @@ SPECS: list[ExternalSpec] = [
         env_key="OPENROUTER_API_KEY",
         default_auth="cli",
         safety_note="开源模型无关框架，无平台封号风险；可沿用本机 hermes 配置或单独填入密钥。",
-        install_hint="需本机已安装 hermes 并可用 hermes acp --check 通过",
+        install_hint="要用到 uv，没装的话交给 Yip",
+        login_cmd="hermes setup",
         avatar="ext-hermes",
     ),
     ExternalSpec(
@@ -122,7 +157,8 @@ SPECS: list[ExternalSpec] = [
         env_key="OPENAI_API_KEY",
         default_auth="api_key",
         safety_note="在 Codex 沙箱里只写项目文件夹，越界的命令和改动逐条问你；密钥模式用 Yip 单独的 Codex 目录，不碰你的登录",
-        install_hint="需本机已安装 codex（npm install -g @openai/codex）",
+        install_hint="",
+        login_cmd="codex login",
         avatar="ext-codex",
     ),
     ExternalSpec(
@@ -145,7 +181,8 @@ SPECS: list[ExternalSpec] = [
         env_key="OPENAI_API_KEY",
         default_auth="cli",
         safety_note="开源框架无封号风险，复用 ~/.pi/agent 本机配置或直接填入密钥均可。",
-        install_hint="需本机已安装 pi（npm install -g @mariozechner/pi-coding-agent）",
+        install_hint="",
+        login_cmd="pi",
         avatar="ext-pi",
     ),
     ExternalSpec(
@@ -168,7 +205,8 @@ SPECS: list[ExternalSpec] = [
         env_key="CODEBUDDY_API_KEY",
         default_auth="api_key",
         safety_note="需独立安装官方 CLI（WorkBuddy 桌面端内置脚本不可独立调用），推荐搭配官方密钥使用。",
-        install_hint="需安装独立 CLI：npm install -g @tencent-ai/codebuddy-code",
+        install_hint="",
+        login_cmd="codebuddy",
         avatar="ext-workbuddy",
     ),
     ExternalSpec(
@@ -191,7 +229,8 @@ SPECS: list[ExternalSpec] = [
         env_key="XAI_API_KEY",
         default_auth="api_key",
         safety_note="推荐使用 XAI_API_KEY 密钥模式零风险运行；也可沿用本机官方 grok login。",
-        install_hint="需本机已安装 @xai-official/grok（grok 命令）",
+        install_hint="",
+        login_cmd="grok login",
         avatar="ext-grok",
     ),
     ExternalSpec(
@@ -214,7 +253,8 @@ SPECS: list[ExternalSpec] = [
         env_key="",
         default_auth="cli",
         safety_note="开源框架本身无封号风险，请勿在 OpenClaw 内挂载第三方消费订阅登录插件。",
-        install_hint="需本机已安装 openclaw 且 Gateway 正常运行",
+        install_hint="装好后还要让 OpenClaw 的 Gateway 跑起来",
+        login_cmd="openclaw gateway",
         avatar="ext-openclaw",
     ),
     ExternalSpec(
@@ -238,6 +278,7 @@ SPECS: list[ExternalSpec] = [
         default_auth="api_key",
         safety_note="Anthropic 不允许第三方应用用 claude.ai 订阅登录，用本机登录态有封号风险；建议填 ANTHROPIC_API_KEY",
         install_hint="Yip 自带 Claude Agent SDK；本机装了 claude 会优先用本机的",
+        login_cmd="claude",
         avatar="ext-claude-code",
     ),
     ExternalSpec(
@@ -261,7 +302,7 @@ SPECS: list[ExternalSpec] = [
         env_key="META_API_KEY",
         default_auth="api_key",
         safety_note="推荐通过 muse-acp 与 META_API_KEY 密钥接入，不碰消费端登录态。",
-        install_hint="需本机已安装 muse 与 muse-acp",
+        install_hint="",
         avatar="ext-muse",
     ),
     ExternalSpec(
@@ -329,14 +370,7 @@ def _find_bin(name: str) -> str:
     p = Path(name).expanduser()
     if p.is_absolute() or os.sep in name:
         return str(p) if p.is_file() and os.access(p, os.X_OK) else ""
-    found = shutil.which(name)
-    if found:
-        return found
-    for d in EXTRA_BIN_DIRS:
-        cand = d / name
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return ""
+    return shutil.which(name, path=search_path()) or ""
 
 
 def probe(spec_id: str, custom_cmd: str = "") -> dict:
@@ -389,7 +423,7 @@ def probe(spec_id: str, custom_cmd: str = "") -> dict:
                 main_bin = found
                 break
     if not main_bin:
-        return {"installed": False, "path": "", "cmd": [], "reason": f"本机未检测到 {spec.binary}"}
+        return {"installed": False, "path": "", "cmd": [], "reason": f"还没装 {spec.name}"}
 
     if spec.default_cmd and spec.default_cmd[0] == spec.binary:
         from_app = any(main_bin == c for c in spec.app_bins)
@@ -437,6 +471,19 @@ def get_entry(spec_id: str) -> dict:
     }
 
 
+def next_step(spec: ExternalSpec, cfg: dict) -> str:
+    """没装时界面上那一行：下一步做什么。装法 + 装好后怎么登录 + 这一家要特别交代的"""
+    first = "点一键安装" if spec.install_cmd else "按官方说明安装"
+    if spec.env_key and cfg.get("auth_mode") == "api_key":
+        then = "装好后在下面填密钥"
+    elif spec.login_cmd:
+        then = f"装好后在终端运行 {spec.login_cmd} 登录一次"
+    else:
+        then = ""
+    extra = spec.install_hint if spec.install_hint and not (spec.login_cmd and spec.login_cmd in spec.install_hint) else ""
+    return "；".join(x for x in (first + ("，" + then if then else ""), extra) if x)
+
+
 def public_item(spec: ExternalSpec) -> dict:
     cfg = get_entry(spec.id)
     pr = probe(spec.id, cfg["command"])
@@ -453,6 +500,8 @@ def public_item(spec: ExternalSpec) -> dict:
         "safety_note": spec.safety_note,
         "install_hint": spec.install_hint,
         "install_cmd": spec.install_cmd,
+        "login_cmd": spec.login_cmd or spec.binary,
+        "next_step": next_step(spec, cfg),
         "enabled": cfg["enabled"],
         "auth_mode": cfg["auth_mode"],
         "has_key": bool(cfg["api_key"]),
@@ -582,6 +631,23 @@ async def check_connection(spec_id: str, custom_cmd: str | None = None) -> dict:
     return {"ok": ok, "message": msg, "item": public_item(spec)}
 
 
+async def _npm_prefix_writable(npm: str, env: dict) -> bool:
+    """npm 的全局目录（prefix 下的 lib/node_modules）当前账号能不能写。问不出来按能写算，交给 npm 自己报错"""
+    try:
+        proc = await asyncio.create_subprocess_exec(npm, "config", "get", "prefix", env=env,
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        raw, _ = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+    except (OSError, asyncio.TimeoutError):
+        return True
+    prefix = Path(raw.decode("utf-8", "replace").strip() or "/usr/local")
+    if os.name == "nt":
+        return True
+    target = prefix / "lib" / "node_modules"
+    while not target.exists() and target != target.parent:  # 还没建：看能不能在上一层建
+        target = target.parent
+    return os.access(target, os.W_OK)
+
+
 async def assist_install(spec_id: str) -> dict:
     """仅执行白名单里的官方标准安装命令，不接受外部传入任意命令。"""
     spec = BY_ID.get(spec_id)
@@ -593,13 +659,24 @@ async def assist_install(spec_id: str) -> dict:
         raise ValueError(f"{spec.name} 请通过官方安装包安装：{spec.install_hint}")
 
     env = runtime_env(spec_id)
-    if spec.install_cmd.startswith("npm ") and "npm_config_registry" not in env:
-        env["npm_config_registry"] = "https://registry.npmmirror.com"
+    where = ""
+    if spec.install_cmd.startswith("npm "):
+        npm = shutil.which("npm", path=env["PATH"])
+        if not npm:
+            return {"ok": False, "message": "本机没装 Node.js：先到 nodejs.org 装一个（LTS 版），再点一键安装",
+                    "output": "", "item": public_item(spec)}
+        if not await _npm_prefix_writable(npm, env):  # 全局目录归管理员：装到自己的用户目录，不用 sudo
+            USER_NPM_PREFIX.mkdir(parents=True, exist_ok=True)
+            env["npm_config_prefix"] = str(USER_NPM_PREFIX)
+            where = f"，装在 {USER_NPM_PREFIX}（npm 的全局目录要管理员权限，换到了用户目录）"
+        if "npm_config_registry" not in env:
+            env["npm_config_registry"] = "https://registry.npmmirror.com"
     if spec.install_cmd.startswith(("uv ", "pip ")) and "UV_INDEX_URL" not in env:
         env["UV_INDEX_URL"] = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
     proc = await asyncio.create_subprocess_shell(
-        spec.install_cmd,
+        spec.install_cmd + (f' --prefix "{USER_NPM_PREFIX}"' if env.get("npm_config_prefix") == str(USER_NPM_PREFIX)
+                            else ""),
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -614,8 +691,37 @@ async def assist_install(spec_id: str) -> dict:
     out = raw.decode("utf-8", errors="replace").strip()
     pr = probe(spec_id, get_entry(spec_id)["command"])
     ok = proc.returncode == 0 and pr["installed"]
-    msg = "安装完成，已检测到命令" if ok else (f"安装结束但仍未检测到命令：{pr['reason']}" if proc.returncode == 0 else f"安装失败（退出码 {proc.returncode}）")
+    msg = f"安装完成，已检测到命令{where}" if ok else (f"安装结束但仍未检测到命令：{pr['reason']}" if proc.returncode == 0 else f"安装失败（退出码 {proc.returncode}）")
     return {"ok": ok, "message": msg, "output": out[-1200:], "item": public_item(spec)}
+
+
+def resolved_login_command(spec_id: str) -> str:
+    """生成可直接在本机终端执行的白名单登录命令（优先拼上探测到的真实绝对路径，避免终端找不到 PATH）。"""
+    spec = BY_ID.get(spec_id)
+    if not spec:
+        raise KeyError(spec_id)
+    base_cmd = (spec.login_cmd or spec.binary or "").strip()
+    if not base_cmd:
+        raise ValueError(f"{spec.name} 不需要命令行登录")
+    parts = shlex.split(base_cmd)
+    exe = _find_bin(parts[0]) or parts[0]
+    return " ".join([shlex.quote(exe), *(shlex.quote(p) for p in parts[1:])])
+
+
+async def open_login_in_terminal(spec_id: str) -> dict:
+    """在 macOS 系统「终端」里拉起该外部队员的官方登录会话，不接受外部传入任意命令。"""
+    cmd = resolved_login_command(spec_id)
+    apple_cmd = cmd.replace("\\", "\\\\").replace('"', '\\"')
+    script = f'tell application "Terminal"\nactivate\ndo script "{apple_cmd}"\nend tell'
+    proc = await asyncio.create_subprocess_exec(
+        "osascript", "-e", script,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, err = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+    if proc.returncode != 0:
+        return {"ok": False, "command": cmd, "error": err.decode("utf-8", "replace").strip()[:160] or "未能拉起终端"}
+    return {"ok": True, "command": cmd}
 
 
 # 外部队员只拿到这些环境变量：跑命令要的基础环境、代理和证书；别家的密钥、令牌一律不给
@@ -665,9 +771,9 @@ def runtime_env(spec_id: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items()
            if k in ENV_PASS or k in passing or k.startswith(ENV_PASS_PREFIX)
            or (own and k.startswith(own) and not any(s in k.upper() for s in SECRET_ENV))}
-    extra = os.pathsep.join(str(d) for d in EXTRA_BIN_DIRS if d.exists())
-    if extra:
-        env["PATH"] = f"{extra}{os.pathsep}{env.get('PATH', '')}"
+    # 常见安装目录放前面：Codex 这类 node 写的命令要找得到 node，从访达打开的应用 PATH 里往往没有
+    env["PATH"] = search_path(os.pathsep.join(str(d) for d in EXTRA_BIN_DIRS if d.exists()) + os.pathsep
+                              + env.get("PATH", ""))
     if spec.env_key and cfg["auth_mode"] == "api_key":
         key = cfg["api_key"] or os.environ.get(spec.env_key, "")
         if key:

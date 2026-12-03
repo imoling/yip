@@ -245,8 +245,41 @@ function ExternalSheet({ ext, onClose, onSaved }: {
     ext.check_msg ? { ok: ext.checked_ok, msg: ext.check_msg } : null,
   );
   const [installLog, setInstallLog] = useState("");
-  const [busy, setBusy] = useState<"" | "probe" | "check" | "install" | "save">("");
+  const [busy, setBusy] = useState<"" | "probe" | "check" | "install" | "save" | "login">("");
   const [err, setErr] = useState("");
+  const [loginOpened, setLoginOpened] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const keyInputRef = useRef<HTMLInputElement>(null);
+  const loginCmd = (ext.login_cmd || ext.binary || "").trim();
+
+  async function openLogin() {
+    setBusy("login");
+    setErr("");
+    try {
+      const r = await api<{ ok: boolean; command?: string; error?: string }>(`/api/external-agents/${ext.id}/open-login`, { body: {} });
+      if (r.ok) {
+        setLoginOpened(true);
+      } else {
+        setErr(r.error || "没能打开终端，可点「复制登录命令」手动运行");
+      }
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  function copyLoginCmd() {
+    if (!loginCmd) return;
+    navigator.clipboard?.writeText(loginCmd).catch(() => {});
+    setCopiedCmd(true);
+    window.setTimeout(() => setCopiedCmd(false), 1800);
+  }
+
+  function switchToApiKey() {
+    setAuth("api_key");
+    window.setTimeout(() => keyInputRef.current?.focus(), 40);
+  }
 
   async function recheck() {
     setBusy("probe");
@@ -285,6 +318,18 @@ function ExternalSheet({ ext, onClose, onSaved }: {
       setBusy("");
     }
   }
+
+  /** 出了问题交给 Yip：切到对话，把现在的情况原样发过去，Yip 用 check_worker / install_worker 自己去修 */
+  function askYip() {
+    const parts = [`外部队员 ${ext.name}（${ext.id}）接不上，帮我在这台电脑上把它装好、接上`, `现在的情况：${probe.reason}`];
+    if (check && !check.ok) parts.push(`测试连通：${check.msg}`);
+    if (err) parts.push(`报错：${err}`);
+    const log = installLog.trim();
+    if (log && log !== "正在安装，请等待…") parts.push(`安装时的输出：\n${log.slice(-900)}`);
+    window.dispatchEvent(new CustomEvent("yip:ask", { detail: parts.join("\n") }));
+    onClose();
+  }
+  const troubled = !probe.installed || (check && !check.ok) || !!err;
 
   async function runInstall() {
     setBusy("install");
@@ -335,6 +380,7 @@ function ExternalSheet({ ext, onClose, onSaved }: {
   return (
     <Sheet title={`外部队员 · ${ext.name}`} onClose={onClose} foot={<>
       <span className="note bad">{err}</span><span className="sp" />
+      {troubled && <button className="btn" disabled={!!busy} onClick={askYip} title="切到对话，把现在的情况发给 Yip，让它来修">交给 Yip</button>}
       <button className="btn" disabled={!!busy || !probe.installed} onClick={runCheck}>
         {busy === "check" ? "检查中…" : "测试连通"}
       </button>
@@ -343,18 +389,42 @@ function ExternalSheet({ ext, onClose, onSaved }: {
         {busy === "save" ? "上岗中…" : "上岗并试一下"}
       </button>
     </>}>
-      <div className={`report ${probe.installed ? "good" : "bad"}`} style={{ marginBottom: 12 }}>
+      <div className={`report ${probe.installed ? "good" : "todo"}`} style={{ marginBottom: 12 }}>
         <div>{probe.reason}{probe.path ? `（${probe.path}）` : ""}</div>
-        {!probe.installed && <div className="w">{ext.install_hint}</div>}
+        {!probe.installed && ext.next_step && <div className="w">{ext.next_step}</div>}
       </div>
       {check && (
         <div className={`report ${check.ok ? "good" : "bad"}`} style={{ marginBottom: 12 }}>
           <div>{check.msg}</div>
+          {!check.ok && probe.installed && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8, alignItems: "center" }}>
+              {loginCmd && (
+                <button type="button" className="btn sm p" disabled={!!busy} onClick={() => void openLogin()}>
+                  {busy === "login" ? "正在打开终端…" : "打开终端登录"}
+                </button>
+              )}
+              {loginCmd && (
+                <button type="button" className="btn sm" onClick={copyLoginCmd}>
+                  {copiedCmd ? "✓ 已复制命令" : `复制「${loginCmd}」`}
+                </button>
+              )}
+              {ext.env_key && auth !== "api_key" && (
+                <button type="button" className="btn sm" onClick={switchToApiKey}>
+                  改填 {ext.env_key}
+                </button>
+              )}
+              {loginOpened && (
+                <button type="button" className="btn sm" disabled={!!busy} onClick={() => { forgetExtModels(ext.id); void runCheck(); }}>
+                  我登好了，重新测试
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
       {!probe.installed && ext.install_cmd && (
         <div className="field">
-          <span>协助安装</span>
+          <span>一键安装</span>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
             <code className="sel" style={{ flex: 1, padding: "6px 8px", borderRadius: 8, background: "var(--bg)", fontSize: 12 }}>{ext.install_cmd}</code>
             <button type="button" className="btn sm p" disabled={!!busy} onClick={runInstall}>
@@ -362,6 +432,26 @@ function ExternalSheet({ ext, onClose, onSaved }: {
             </button>
           </div>
           {installLog && <pre className="sel" style={{ marginTop: 8, maxHeight: 140, overflow: "auto", fontSize: 11 }}>{installLog}</pre>}
+        </div>
+      )}
+      {ext.env_key && (
+        <div className="field">
+          <span>认证方式</span>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <button type="button" className={`btn sm ${auth === "api_key" ? "p" : ""}`} onClick={switchToApiKey}>密钥模式（推荐）</button>
+            <button type="button" className={`btn sm ${auth === "cli" ? "p" : ""}`} onClick={() => setAuth("cli")}>本机官方登录态</button>
+            {auth === "cli" && probe.installed && loginCmd && (
+              <button type="button" className="lk" disabled={!!busy} onClick={() => void openLogin()}>
+                在终端打开登录 ›
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {ext.env_key && auth === "api_key" && (
+        <div className="field">
+          <span>{ext.env_key}</span>
+          <input ref={keyInputRef} className="input" type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="填入官方密钥，或留空沿用本机环境变量" />
         </div>
       )}
       <div className="field">
@@ -376,31 +466,16 @@ function ExternalSheet({ ext, onClose, onSaved }: {
             ))}
           </div>
         )}
-        <small>{ms.error && !ms.models.length ? `读不到可选模型（${ms.error}），可以手填` : "只对 Yip 派的活生效；驻场时能在输入框临时换"}</small>
+        <small>{ms.error && !ms.models.length ? `读不到可选模型（${ms.error}），认证通过后自动读取，也可手填` : "只对 Yip 派的活生效；驻场时能在输入框临时换"}</small>
       </div>
       <div className="field">
         <span>安全说明</span>
         <small className="note">{ext.safety_note}</small>
       </div>
-      {ext.env_key && (
-        <div className="field">
-          <span>认证方式</span>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className={`btn sm ${auth === "api_key" ? "p" : ""}`} onClick={() => setAuth("api_key")}>密钥模式（推荐）</button>
-            <button type="button" className={`btn sm ${auth === "cli" ? "p" : ""}`} onClick={() => setAuth("cli")}>本机官方登录态</button>
-          </div>
-        </div>
-      )}
-      {ext.env_key && auth === "api_key" && (
-        <div className="field">
-          <span>{ext.env_key}</span>
-          <input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="留空则沿用本机环境变量" />
-        </div>
-      )}
       <div className="field">
         <span>启动命令（可选）</span>
         <div style={{ display: "flex", gap: 8 }}>
-          <input style={{ flex: 1 }} value={cmd} onChange={(e) => setCmd(e.target.value)} placeholder="留空自动检测默认命令" />
+          <input className="input" style={{ flex: 1 }} value={cmd} onChange={(e) => setCmd(e.target.value)} placeholder="留空自动检测默认命令" />
           <button type="button" className="btn sm" disabled={!!busy} onClick={recheck}>重新检测</button>
         </div>
       </div>

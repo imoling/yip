@@ -50,6 +50,8 @@ def backend(kind: str) -> tuple[str, str, str] | None:
     if pid == "switchboard":
         return ("switchboard", pid, model) if sb_available() else None
     if kind == "video":
+        if pid == "doubao" and model:
+            return ("ark_video", pid, model)
         return None
     return ("openai", pid, model)
 
@@ -108,20 +110,44 @@ def _cost(text: str) -> str:
     return m.group(0).strip() if m else ""
 
 
-# ---------- OpenAI 兼容 /images/generations ----------
-async def _openai_image(pid: str, model: str, prompt: str, size: str, out_dir: Path) -> list[Path]:
+# ---------- OpenAI 兼容 /images/generations（带参考图时优先 /images/edits，不通自动回退） ----------
+async def _openai_image(pid: str, model: str, prompt: str, size: str, out_dir: Path,
+                        refs: list[str] | None = None) -> list[Path]:
     data = settings.load()
     base, key = settings._creds(pid, data["providers"].get(pid, {}))
     if not (base and model):
         raise MediaError("生图服务没配好：要有地址和模型名")
-    body: dict = {"model": model, "prompt": prompt, "n": 1}
-    if size:
-        body["size"] = size
-    if "gpt-image" not in model:  # gpt-image 系列不认 response_format，其它要 b64_json
-        body["response_format"] = "b64_json"
-    async with httpx.AsyncClient(timeout=180, trust_env=False) as c:
-        r = await c.post(base.rstrip("/") + "/images/generations", json=body,
-                         headers={"Authorization": f"Bearer {key}"} if key else {})
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    ref_files = [Path(x) for x in (refs or []) if x and Path(x).is_file()]
+    async with httpx.AsyncClient(timeout=90, trust_env=False) as c:
+        r = None
+        # 火山方舟（豆包 Seedream）原生在 /images/generations 的 JSON 里接 image 字段（data URI 或列表）
+        if pid == "doubao":
+            body: dict = {"model": model, "prompt": prompt, "n": 1, "response_format": "b64_json"}
+            if size:
+                body["size"] = size
+            if ref_files:
+                imgs = [f"data:image/png;base64,{base64.b64encode(p.read_bytes()).decode('ascii')}" for p in ref_files[:3]]
+                body["image"] = imgs if len(imgs) > 1 else imgs[0]
+            r = await c.post(base.rstrip("/") + "/images/generations", json=body, headers=headers)
+        elif ref_files:
+            try:
+                files_arg = [("image[]" if len(ref_files) > 1 else "image", (p.name, p.read_bytes(), "image/png")) for p in ref_files[:3]]
+                form = {"model": model, "prompt": prompt, "n": "1"}
+                if size:
+                    form["size"] = size
+                r_ed = await c.post(base.rstrip("/") + "/images/edits", data=form, files=files_arg, headers=headers, timeout=45)
+                if r_ed.status_code < 400 and (r_ed.json() or {}).get("data"):
+                    r = r_ed
+            except Exception:  # noqa: BLE001 — 网关不支持 /images/edits 或超时时回退 /images/generations
+                r = None
+        if r is None:
+            body = {"model": model, "prompt": prompt, "n": 1}
+            if size:
+                body["size"] = size
+            if "gpt-image" not in model:  # gpt-image 系列不认 response_format，其它要 b64_json
+                body["response_format"] = "b64_json"
+            r = await c.post(base.rstrip("/") + "/images/generations", json=body, headers=headers)
         if r.status_code >= 400:
             raise MediaError(f"生图失败：HTTP {r.status_code} {r.text[:160]}")
         items = (r.json() or {}).get("data") or []
@@ -151,7 +177,7 @@ async def image(prompt: str, out_dir: Path, *, size: str = "", refs: list[str] |
     out_dir.mkdir(parents=True, exist_ok=True)
     since = time.time() - 1
     if b[0] == "openai":
-        return await _openai_image(b[1], b[2], prompt, size, out_dir), f"用 {b[1]} 的 {b[2]} 生成"
+        return await _openai_image(b[1], b[2], prompt, size, out_dir, refs=refs), f"用 {b[1]} 的 {b[2]} 生成"
     args: dict = {"prompt": prompt, "out_dir": str(out_dir)}
     if size:
         args["size"] = size
@@ -166,6 +192,52 @@ async def image(prompt: str, out_dir: Path, *, size: str = "", refs: list[str] |
     return got, "用 Switchboard 生成" + (f"，{_cost(text)}" if _cost(text) else "")
 
 
+async def _ark_video(pid: str, model: str, prompt: str, seconds: int, first_frame: str, out_dir: Path,
+                     on_wait=None) -> tuple[list[Path], str]:
+    """火山方舟原生生视频：POST /contents/generations/tasks → 轮询状态 → 下载 mp4。"""
+    data = settings.load()
+    base, key = settings._creds(pid, data["providers"].get(pid, {}))
+    if not (base and key and model):
+        raise MediaError("豆包生视频没配好：要有地址、密钥和模型名")
+    content: list[dict] = [{"type": "text", "text": f"{prompt} --duration {int(seconds or 5)}"}]
+    if first_frame and Path(first_frame).is_file():
+        raw = base64.b64encode(Path(first_frame).read_bytes()).decode("ascii")
+        mime = "image/jpeg" if first_frame.lower().endswith((".jpg", ".jpeg")) else "image/png"
+        content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{raw}"}})
+    headers = {"Authorization": f"Bearer {key}"}
+    url = base.rstrip("/") + "/contents/generations/tasks"
+    async with httpx.AsyncClient(timeout=120, trust_env=False) as c:
+        r = await c.post(url, json={"model": model, "content": content}, headers=headers)
+        if r.status_code >= 400:
+            raise MediaError(f"豆包生视频失败：HTTP {r.status_code} {r.text[:180]}")
+        task_id = str((r.json() or {}).get("id") or "")
+        if not task_id:
+            raise MediaError("豆包生视频没有返回任务号")
+        t0 = time.monotonic()
+        video_url = ""
+        while time.monotonic() - t0 < 900:
+            if on_wait:
+                on_wait(int(time.monotonic() - t0))
+            await asyncio.sleep(8)
+            g = await c.get(f"{url}/{task_id}", headers=headers)
+            if g.status_code >= 400:
+                continue
+            info = g.json() or {}
+            st = str(info.get("status") or "").lower()
+            if st in ("succeeded", "completed"):
+                video_url = str(((info.get("content") or {}).get("video_url")) or info.get("video_url") or "")
+                break
+            if st in ("failed", "cancelled", "expired"):
+                raise MediaError(f"豆包生视频失败：{info.get('error') or st}")
+        if not video_url:
+            raise MediaError("豆包生视频超时，请稍后在方舟控制台查看")
+        raw_mp4 = (await c.get(video_url)).content
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dest = out_dir / f"视频-{time.strftime('%m%d-%H%M%S')}.mp4"
+        dest.write_bytes(raw_mp4)
+        return [dest], f"用 豆包 {model} 生成"
+
+
 async def video(prompt: str, out_dir: Path, *, seconds: int = 5, first_frame: str = "",
                 on_wait=None) -> tuple[list[Path], str]:
     """视频要几分钟：Switchboard 90 秒内没做完会给任务号，这里每 10 秒问一次 get_job，最多等 15 分钟。"""
@@ -173,6 +245,8 @@ async def video(prompt: str, out_dir: Path, *, seconds: int = 5, first_frame: st
     if not b:
         raise MediaError(f"生视频没开：{why_off('video')}")
     out_dir.mkdir(parents=True, exist_ok=True)
+    if b[0] == "ark_video":
+        return await _ark_video(b[1], b[2], prompt, seconds, first_frame, out_dir, on_wait=on_wait)
     since = time.time() - 1
     args: dict = {"prompt": prompt, "seconds": int(seconds or 5), "out_dir": str(out_dir)}
     if first_frame:

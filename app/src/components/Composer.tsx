@@ -73,6 +73,9 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
   const [mode, setMode] = useState<Mode>("auto");
   const [pick, setPick] = useState(0);
   const [err, setErr] = useState("");
+  const [rec, setRec] = useState<"idle" | "recording" | "sending">("idle");
+  const [recSec, setRecSec] = useState(0);
+  const recRef = useRef<{ mr: MediaRecorder; chunks: Blob[]; stream: MediaStream; timer: number; cancel: boolean } | null>(null);
   const ta = useRef<HTMLTextAreaElement>(null);
   const fileIn = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLDivElement>(null);
@@ -104,6 +107,66 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
     window.addEventListener("yip:settings", load);
     return () => window.removeEventListener("yip:settings", load);
   }, []);
+
+  useEffect(() => {
+    if (rec !== "recording") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); stopVoice(true); }
+      else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); stopVoice(false); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rec]);
+
+  async function startVoice() {
+    if (rec !== "idle") return;
+    setErr("");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mr = new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+      const timer = window.setInterval(() => setRecSec((s) => s + 1), 1000);
+      recRef.current = { mr, chunks, stream, timer, cancel: false };
+      mr.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
+      mr.onstop = async () => {
+        const cur = recRef.current;
+        recRef.current = null;
+        window.clearInterval(timer);
+        stream.getTracks().forEach((t) => t.stop());
+        setRecSec(0);
+        window.dispatchEvent(new CustomEvent("yip:activity", { detail: { kind: "" } }));
+        if (!cur || cur.cancel || !chunks.length) {
+          setRec("idle");
+          return;
+        }
+        setRec("sending");
+        try {
+          const blob = new Blob(chunks, { type: mr.mimeType || "audio/webm" });
+          const fd = new FormData();
+          fd.append("file", blob, "voice.webm");
+          await api("/api/chat/voice", { method: "POST", body: fd });
+        } catch (e) {
+          setErr(`语音发送失败：${(e as Error).message}`);
+        } finally {
+          setRec("idle");
+        }
+      };
+      mr.start();
+      setRecSec(0);
+      setRec("recording");
+      window.dispatchEvent(new CustomEvent("yip:activity", { detail: { kind: "listen", text: "正在听…" } }));
+    } catch (e) {
+      setErr(`打不开麦克风：${(e as Error).message}`);
+    }
+  }
+
+  function stopVoice(cancel: boolean) {
+    const cur = recRef.current;
+    if (!cur) return;
+    cur.cancel = cancel;
+    if (cur.mr.state !== "inactive") cur.mr.stop();
+  }
 
   const fit = () => {
     const el = ta.current;
@@ -499,6 +562,13 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
           }}
         />
         <div className="row">
+          {rec === "recording" && (
+            <div className="rec-bar">
+              <span>● 正在听 {Math.floor(recSec / 60)}:{String(recSec % 60).padStart(2, "0")}　回车发送 · Esc 取消</span>
+              <button type="button" className="btn sm" onClick={() => stopVoice(true)}>取消</button>
+              <button type="button" className="btn sm p" onClick={() => stopVoice(false)}>发送</button>
+            </div>
+          )}
           <button className={`plus ${menu === "plus" || menu === "folder" ? "on" : ""}`} aria-label="加文件、换文件夹、斜杠命令、连接器"
             aria-expanded={menu === "plus"} onClick={() => setMenu(menu ? "" : "plus")}>
             <Icon name="plus" />
@@ -529,6 +599,16 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
           <button className={`mode ${mode} ${menu === "mode" ? "on" : ""}`} aria-expanded={menu === "mode"} title={cur[2]}
             onClick={() => setMenu(menu === "mode" ? "" : "mode")}>
             <Icon name="shield" />{cur[1]}<Icon name="chev" />
+          </button>
+          <button
+            type="button"
+            className={`mic-btn ${rec === "recording" ? "on" : ""}`}
+            disabled={rec === "sending"}
+            title={rec === "recording" ? "点一下发送语音（Esc 取消）" : "说话"}
+            aria-label={rec === "recording" ? "发送语音" : "说话"}
+            onClick={() => (rec === "recording" ? stopVoice(false) : void startVoice())}
+          >
+            {rec === "recording" ? <Icon name="stop" size={14} /> : rec === "sending" ? "…" : <Icon name="mic" size={16} />}
           </button>
           {p.running && p.onStop && !text.trim() && !atts.length ? (
             <button className="go stop" onClick={p.onStop} aria-label="停下">

@@ -128,6 +128,9 @@ def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--run-script"]:
         sys.exit(run_script(argv[1:]))
+    if argv[:1] == ["--run-cap-adapter"]:
+        from .caps.runner_entry import run_adapter
+        sys.exit(run_adapter(argv[1:]))
     serve(argv)
 
 

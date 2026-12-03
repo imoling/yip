@@ -74,6 +74,8 @@ TOOLS = [
         {"q": {"type": "string", "description": "关键词，比如「定价」「阿森纳」"},
          "kind": {"type": "string", "enum": ["", "file", "image", "link"]},
          "date": {"type": "string", "description": "某一天，YYYY-MM-DD，可不填"}}, []),
+    _fn("search_heard", "搜听过的会议、录音、随手记逐字稿：主人问「上次会上老王说的那个数」「哪场会提过…」时调它，能给出场次、第几分钟和原话",
+        {"q": {"type": "string", "description": "要搜的人名、关键词或主题"}}, ["q"]),
     _fn("read_url", "读取一个网页或微信公众号文章链接的正文内容（会自动用本机浏览器打开）。主人发了链接问里面写了什么、能不能做到时，先用它读完原文再回答",
         {"url": {"type": "string", "description": "完整网址，以 http:// 或 https:// 开头"}}, ["url"]),
     _fn("quick_search", "快速联网搜索（查价格、查某商品在京东/淘宝有没有卖、查新闻或事实）。查电商商品时可直接用 site:item.jd.com 等限定站点，拿摘要就能回答，不必立项写报告",
@@ -92,6 +94,10 @@ TOOLS = [
          "proactive": {"type": "boolean", "description": "工作日白天偶尔主动说两句"}}, []),
     _fn("add_style_rule", "主人纠正你说话或做事的方式时，记成一条以后都照着做的规矩（比如「回答别超过两句」「别叫我老板」）",
         {"rule": {"type": "string", "description": "一句话，写成陈述句：「回答控制在两句以内」"}}, ["rule"]),
+    _fn("take_selfie", "给自己拍一张当下真实状态的自拍并发给主人（主人要看自拍、问你在干嘛想看一眼、要看工位照时调它，绝不派给队员）",
+        {"hint": {"type": "string", "description": "可选：此刻正在做的具体小动作或想露出的场景，如「在桌边喝花茶」「靠窗伸个懒腰」；留空则按当前真实工作/待命状态自动挑固定角落"}}, []),
+    _fn("take_selfie_video", "给自己录一段几秒钟的自然自拍小视频发给主人（主人要看你的自拍视频、动态小视频、重录一段时调它，后台开录，绝不派给剪辑师或任何队员）",
+        {"action": {"type": "string", "description": "可选：视频里的轻动作，如「朝镜头微笑挥挥手」「在桌边端起茶杯眨眨眼」"}}, []),
     _fn("list_skills", "看技能库里有哪些技能、每个队员会哪些"),
     _fn("install_skill", "装技能进技能库：本机文件夹（比如 ~/.claude/skills/humanizer-zh，或装着好几个技能的文件夹）、zip 文件、GitHub 链接",
         {"source": {"type": "string", "description": "文件夹路径、zip 路径或 GitHub 链接"},
@@ -113,6 +119,13 @@ TOOLS = [
     _fn("set_worker_on", "让一个外部队员（Codex、Claude Code 这些）上岗或停用；本机没装的上不了岗",
         {"id": {"type": "string", "description": "外部队员 id，如 ext-codex；get_setup 里有"}, "on": {"type": "boolean"}},
         ["id", "on"]),
+    _fn("check_worker", "外部队员装没装、接不接得上：主人说某个外部队员连不上、装不上、报错时先调它看原因（会真的拉起来握手一次，不花额度）",
+        {"id": {"type": "string", "description": "外部队员 id，如 ext-codex、ext-agy；get_setup 里有"}}, ["id"]),
+    _fn("install_worker", "用官方安装命令把外部队员装到这台电脑上（npm 全局目录要管理员权限时会自动装到用户目录，不用 sudo）。"
+        "主人让你装、或者让你把它修好时才用；装完再 check_worker；要登录的告诉主人在终端跑哪条命令",
+        {"id": {"type": "string"}}, ["id"]),
+    _fn("set_worker_command", "外部队员的命令装在找不到的地方时，把启动命令指过去（完整路径加参数，如 /opt/x/bin/codex app-server）；传空串改回自动检测",
+        {"id": {"type": "string"}, "command": {"type": "string"}}, ["id", "command"]),
     _fn("finish_welcome", "第一次见面要问的事都问完了（或主人说先不配了）调一次，以后不再问"),
 ]
 
@@ -137,6 +150,8 @@ def get_setup() -> str:
         f"邮箱：{'已接' if t_mail.configured() else '没接'}",
         f"连接器：{'、'.join(conns) or '没有'}",
         f"工作文件夹：{settings.workspace()}",
+        "外部队员：" + "；".join(f"{x['name']}（{x['id']}）{'已上岗' if x['enabled'] else ('装了没上岗' if x['installed'] else '没装')}"
+                              for x in _ext("")[0].list_all() if x["status"] == "ready"),
     ])
 
 
@@ -249,6 +264,55 @@ def set_workspace(path: str) -> str:
     return f"工作文件夹换成了 {settings.workspace()}"
 
 
+def _ext(aid: str):
+    from . import external
+    spec = external.BY_ID.get(aid) or next((x for x in external.SPECS if x.name.lower() == aid.lower()), None)
+    return external, spec
+
+
+async def check_worker(aid: str) -> str:
+    external, spec = _ext(aid)
+    if not spec:
+        return f"没有 {aid} 这个外部队员"
+    cfg = external.get_entry(spec.id)
+    pr = external.probe(spec.id, cfg["command"])
+    lines = [f"{spec.name}：{pr['reason']}" + (f"（{pr['path']}）" if pr.get("path") else ""),
+             f"上岗：{'是' if cfg['enabled'] else '否'}；认证：{'密钥' if cfg['auth_mode'] == 'api_key' else '本机登录'}"]
+    if not pr["installed"]:
+        lines.append(f"下一步：{external.next_step(spec, cfg)}"
+                     + (f"；官方安装命令 {spec.install_cmd}" if spec.install_cmd else ""))
+        return "\n".join(lines)
+    try:
+        r = await external.check_connection(spec.id)
+        lines.append(f"测试连通：{r.get('message') or r}")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"测试连通出错：{str(e)[:200]}")
+    if spec.login_cmd:
+        lines.append(f"要是提示没登录：请主人在终端运行 {spec.login_cmd}")
+    return "\n".join(lines)
+
+
+async def install_worker(aid: str) -> str:
+    external, spec = _ext(aid)
+    if not spec:
+        return f"没有 {aid} 这个外部队员"
+    try:
+        r = await external.assist_install(spec.id)
+    except ValueError as e:
+        return f"装不了：{e}"
+    out = (r.get("output") or "").strip()
+    return r["message"] + (f"\n安装输出（最后一段）：\n{out[-800:]}" if out and not r["ok"] else "")
+
+
+def set_worker_command(aid: str, command: str) -> str:
+    external, spec = _ext(aid)
+    if not spec:
+        return f"没有 {aid} 这个外部队员"
+    external.update(spec.id, {"command": command.strip()})
+    pr = external.probe(spec.id, command.strip())
+    return f"{spec.name} 的启动命令{'改回自动检测' if not command.strip() else '已改'}：{pr['reason']}"
+
+
 def set_worker_on(aid: str, on: bool) -> str:
     from . import external
     if aid not in external.BY_ID:
@@ -340,6 +404,35 @@ async def call(name: str, args: dict) -> str:
         return set_persona(args)
     if name == "add_style_rule":
         return add_style_rule(str(args.get("rule") or ""))
+    if name == "take_selfie":
+        from . import selfie
+        turn = selfie.current_turn()
+        pp = str(turn.get("project_path") or "") if turn is not None else ""
+        hint = str(args.get("hint") or "").strip()
+        if turn is None or not turn.get("selfie_sent"):
+            chosen = selfie.start_selfie_shoot(project_path=pp, hint=hint)
+            if turn is not None:
+                turn["selfie_sent"] = True
+        else:
+            chosen = selfie.pick_scene(hint=hint)
+        return (
+            f"已在后台开拍（你此刻正：{chosen.get('summary') or chosen.get('scene_tag')}），几秒后照片会自动发出来。"
+            "像微信熟人一样随口回一句（例如「等我几秒 刚拍完马上发你」「换好啦 马上发给你看」），"
+            "绝不解释画面细节、构图、全身/半身、有没有裁切，也绝不提拍照工具或生成过程"
+        )
+    if name == "take_selfie_video":
+        from . import selfie
+        turn = selfie.current_turn()
+        pp = str(turn.get("project_path") or "") if turn is not None else ""
+        action = str(args.get("action") or "").strip()
+        if turn is None or not turn.get("video_started"):
+            selfie.start_video_shoot(project_path=pp, action=action)
+            if turn is not None:
+                turn["video_started"] = True
+        return (
+            "已开始在后台录制你的自拍小视频（录完约一两分钟会自动发进对话）。"
+            "请立刻用一两句自然活人感的话告诉主人等我一会儿、正在给你录一段，绝不提价格、模型、工具或没有附件接口"
+        )
     if name == "list_skills":
         return list_skills()
     if name == "install_skill":
@@ -351,6 +444,15 @@ async def call(name: str, args: dict) -> str:
         return get_setup()
     if name == "set_search":
         return await set_search(str(args.get("provider") or ""), str(args.get("api_key") or ""))
+    if name == "search_heard":
+        from . import heard
+        hits = heard.search_heard(str(args.get("q") or ""))
+        if not hits:
+            return "听到的会议和录音里没搜到相关内容"
+        return "\n".join(
+            f"- {h['title']}（{h['created_str']}）第 {h['time_str']}，{h['speaker']}：「{h['text']}」"
+            for h in hits
+        )
     if name == "search_history":
         from . import chatlog
         rows = chatlog.search(str(args.get("q") or ""), str(args.get("kind") or ""), str(args.get("date") or ""), limit=12)
@@ -409,6 +511,12 @@ async def call(name: str, args: dict) -> str:
         return set_workspace(str(args.get("path") or ""))
     if name == "set_worker_on":
         return set_worker_on(str(args.get("id") or ""), args.get("on") is not False)
+    if name == "check_worker":
+        return await check_worker(str(args.get("id") or ""))
+    if name == "install_worker":
+        return await install_worker(str(args.get("id") or ""))
+    if name == "set_worker_command":
+        return set_worker_command(str(args.get("id") or ""), str(args.get("command") or ""))
     if name == "finish_welcome":
         settings.save({"yip": {"welcome_chat": False, "welcomed": True}})
         return "好，第一次见面的事都记下了"

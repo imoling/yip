@@ -49,17 +49,24 @@ fn app_dir() -> PathBuf {
     PathBuf::from(home).join("Library").join("Application Support").join(APP_ID)
 }
 
-/// 日志：<数据目录>/logs/server.log，每次启动一份新的，上一份留成 .old
-fn log_file() -> (Option<std::fs::File>, PathBuf) {
-    let dir = app_dir().join("logs");
-    let path = dir.join("server.log");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return (None, path);
-    }
+/// 日志：<数据目录>/logs/server.log；开发构建写仓库的 data/logs/，不去轮换装好的 Yip 正在写的那份
+fn log_path() -> PathBuf {
+    let dir = if cfg!(debug_assertions) {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/logs")
+    } else {
+        app_dir().join("logs")
+    };
+    dir.join("server.log")
+}
+
+/// 每次启动一份新的，上一份留成 .old；要在单实例检查之后调，否则第二次打开会把正在写的那份改名
+fn open_log(path: &PathBuf) -> Option<std::fs::File> {
+    let dir = path.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
     if path.exists() {
-        let _ = std::fs::rename(&path, dir.join("server.log.old"));
+        let _ = std::fs::rename(path, dir.join("server.log.old"));
     }
-    (std::fs::File::create(&path).ok(), path)
+    std::fs::File::create(path).ok()
 }
 
 /// 后端怎么起，按顺序找：
@@ -131,12 +138,18 @@ pub fn run() {
     let port = free_port();
     let token = launch_token();
     let http = format!("http://127.0.0.1:{port}");
-    let (log, log_path) = log_file();
+    let log_path = log_path();
     let inject = format!(
         "window.__SA_HTTP__={http:?};window.__SA_TOKEN__={token:?};window.__SA_PLATFORM__={:?};window.__SA_LOG__={:?};",
         std::env::consts::OS,
         log_path.display().to_string()
     );
+
+    let mut context = tauri::generate_context!();
+    // 单实例锁按 identifier 算：开发构建换一个，开着装好的 Yip 时开发版也能起，各自仍只开一份
+    if cfg!(debug_assertions) {
+        context.config_mut().identifier = format!("{APP_ID}.dev");
+    }
 
     tauri::Builder::default()
         // 必须第一个注册：再次打开时把已有窗口叫到前面，第二个进程直接退出，不会多起一份后端
@@ -156,7 +169,7 @@ pub fn run() {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW：后端不弹黑色命令行窗口
             }
-            match log {
+            match open_log(&log_path) {
                 Some(f) => {
                     let err = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
                     cmd.stdout(Stdio::from(f)).stderr(err);
@@ -222,7 +235,7 @@ pub fn run() {
                 .build(app)?;
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Yip 启动失败")
         .run(|app, event| match event {
             // 点程序坞图标：把藏起来的窗口叫回来

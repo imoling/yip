@@ -4,7 +4,7 @@ import { Art, type ArtName } from "./Art";
 import { Icon } from "./Icon";
 import icon from "../assets/icon.webp";
 
-export type View = "chat" | "studio" | "records" | "members" | "memory" | "automations" | "skills" | "connectors";
+export type View = "chat" | "studio" | "records" | "heard" | "members" | "memory" | "automations" | "skills" | "connectors" | "settings";
 
 interface Props {
   view: View;
@@ -18,7 +18,7 @@ interface Props {
 // 每项两套图标：线条（Icon）和毛绒（Art），按设置里的「图标」显示一套
 const GROUPS: [View, string, ArtName, string, string?][][] = [
   [["chat", "chat", "chat", "对话", "⌘1"], ["studio", "folder", "folder", "项目", "⌘2"], ["automations", "target", "target", "目标", "⌘3"]],
-  [["records", "list", "list", "记录", "⌘4"]],
+  [["records", "list", "list", "记录", "⌘4"], ["heard", "mic", "media", "听到的", "⌘5"]],
   [["members", "team", "team", "队员"], ["skills", "skill", "skill", "技能"], ["connectors", "plug", "plug", "连接器"], ["memory", "brain", "memory", "记忆"]],
 ];
 
@@ -42,7 +42,7 @@ export function Side({ view, waiting, settings, onView, onSettings }: Props) {
         <div key={i} className="nbg">{i > 0 && <div className="sep" />}{g.map(btn)}</div>
       ))}
       <span className="sp" data-tauri-drag-region />
-      <button className="nb" onClick={onSettings} title="设置 ⌘," aria-label="设置">
+      <button className={`nb ${view === "settings" ? "on" : ""}`} onClick={onSettings} title="设置 ⌘," aria-label="设置">
         <Icon name="gear" />
         <Art name="gear" size={26} />
         <span className="nbl">设置</span>

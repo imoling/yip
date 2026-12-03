@@ -2,11 +2,21 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 
 from . import db
 
 _subs: set[asyncio.Queue] = set()
+_MSG_SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar("yip_msg_source", default="")
+
+
+def set_message_source(source: str) -> contextvars.Token[str]:
+    return _MSG_SOURCE.set(source)
+
+
+def reset_message_source(token: contextvars.Token[str]) -> None:
+    _MSG_SOURCE.reset(token)
 
 
 def subscribe() -> asyncio.Queue:
@@ -44,6 +54,9 @@ def message(task_id: str | None, role: str, content: str, *, project_path: str |
             t = db.task(t["parent_id"]) or t
         pp = (t or {}).get("project_path") or ""
     pp = pp or ""
+    src = _MSG_SOURCE.get()
+    if src and "source" not in meta:
+        meta["source"] = src
     mid = db.insert("messages", task_id=task_id, role=role, content=content, meta=meta or {},
                     project_path=pp, created_at=db.now())
     row = {"id": mid, "task_id": task_id, "role": role, "content": content, "meta": meta,

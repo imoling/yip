@@ -36,7 +36,7 @@ PRESETS: list[Preset] = [
     Preset("kimi", "Kimi", "https://api.moonshot.cn/v1", "kimi-k2.6", "kimi-k2.6",
            "https://platform.moonshot.cn/console/api-keys", anthropic_url="https://api.moonshot.cn/anthropic"),
     Preset("doubao", "豆包", "https://ark.cn-beijing.volces.com/api/v3", "", "",
-           "https://console.volcengine.com/ark", note="模型名填方舟里的推理接入点 ID"),
+           "https://console.volcengine.com/ark", note="填密钥即可用于生图和生视频；用于对话时填对话模型名或推理接入点 ID"),
     Preset("minimax", "MiniMax", "https://api.minimaxi.com/v1", "MiniMax-M2.5", "MiniMax-M2.5",
            "https://platform.minimaxi.com/user-center/basic-information/interface-key",
            anthropic_url="https://api.minimaxi.com/anthropic"),

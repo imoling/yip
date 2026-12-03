@@ -18,6 +18,7 @@ import { avatarOf } from "./Avatar";
 import { Composer, type ComposerHandle } from "./Composer";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
+import { CopyBtn } from "./Copy";
 import { MessageRow, Receipt, Say, type Ctx } from "./Messages";
 import { StudioTerminal } from "./StudioTerminal";
 import { Tray } from "./Tray";
@@ -1551,6 +1552,7 @@ function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
             setSelRange(null);
           }}>交给队员改第 {selRange.a}–{selRange.b} 行 ↗</button>
         )}
+        {!loading && !loadErr && text && <CopyBtn text={isMd ? cleanMd : text} label="复制全文" className="st-copy" />}
         {mode === "edit" && (
           <button className="st-btn-lite" disabled={!dirty || saving} onClick={() => save(false)}>
             {saving ? "正在保存…" : "保存 ⌘S"}

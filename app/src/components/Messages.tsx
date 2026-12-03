@@ -2,14 +2,22 @@
 // 对话里的几种消息：你说的、Yip 回的（像人一样说话）、交付的附件、自动化按钮、记住了。
 // 派活进度卡（JobCard）和插话判断（Receipt）不进对话，放在右栏「进度」里。
 import { useState, type ReactNode } from "react";
-import { api, rawUrl, revealFile, viewUrl } from "../api";
+import { api, apiText, rawUrl, revealFile, viewUrl } from "../api";
 import type { AppState, Artifact, Decision, Intent, Job, Message, Worker } from "../types";
 import { CN, INTENTS, fileBadge, isLive, isNote, pct, size, when, fileTone } from "../util";
 import { avatarOf } from "./Avatar";
 import { Icon } from "./Icon";
 import { Markdown, type FileRef } from "./Markdown";
+import { COPYABLE, CopyBtn } from "./Copy";
 import { GoalMessage } from "./GoalCards";
+import { VideoPlayer } from "./MediaPlayer";
 import icon from "../assets/icon.webp";
+
+function revealChatMedia(url: string) {
+  const name = (url || "").split("/").pop()?.split("?")[0];
+  if (!name) return;
+  void api(`/api/chat-media/${encodeURIComponent(name)}/reveal`, { method: "POST" }).catch(() => {});
+}
 
 export interface Ctx {
   state: AppState;
@@ -68,11 +76,74 @@ export function Mentions({ text, ctx, jobId }: { text: string; ctx: Ctx; jobId?:
   );
 }
 
-export function Say({ children, think }: { children: ReactNode; think?: boolean }) {
+function VoiceBar({ url, duration, mine }: { url: string; duration: number; mine?: boolean }) {
+  const [playing, setPlaying] = useState(false);
+  const [audio, setAudio] = useState<HTMLAudioElement | null>(null);
+  function toggle() {
+    if (audio && playing) {
+      audio.pause();
+      setPlaying(false);
+      return;
+    }
+    const a = audio || new Audio(rawUrl(url));
+    if (!audio) {
+      a.onended = () => setPlaying(false);
+      a.onerror = () => setPlaying(false);
+      setAudio(a);
+    }
+    a.currentTime = 0;
+    void a.play();
+    setPlaying(true);
+  }
+  const bars = [6, 12, 15, 9, 14, 7, 12, 16, 8, 11];
+  return (
+    <button type="button" className={`vbar ${mine ? "mine" : ""} ${playing ? "on" : ""}`} onClick={toggle}>
+      <span className="vpl">{playing ? "■" : "▶"}</span>
+      <span className="vwave">{bars.map((h, i) => <i key={i} style={{ height: h }} />)}</span>
+      <small>{Math.max(1, Math.round(duration || 1))}″</small>
+    </button>
+  );
+}
+
+function SpeakBtn({ text }: { text: string }) {
+  const [state, setState] = useState<"idle" | "busy" | "playing">("idle");
+  const [audio, setAudio] = useState<HTMLAudioElement | null>(null);
+  async function toggle() {
+    if (audio && state === "playing") {
+      audio.pause();
+      setState("idle");
+      return;
+    }
+    setState("busy");
+    try {
+      const r = await api<{ url: string }>("/api/chat/speak", { body: { text } });
+      const a = new Audio(rawUrl(r.url));
+      a.onended = () => setState("idle");
+      a.onerror = () => setState("idle");
+      setAudio(a);
+      await a.play();
+      setState("playing");
+    } catch {
+      setState("idle");
+    }
+  }
+  return (
+    <button type="button" className={`copy-ic msg-copy ${state === "playing" ? "ok" : ""}`}
+      title={state === "playing" ? "停止朗读" : "念出来"} aria-label="念出来" onClick={() => void toggle()}>
+      {state === "playing" ? "■" : state === "busy" ? "…" : "♪"}
+    </button>
+  );
+}
+
+/** copy：给了就在气泡旁边放一个复制按钮和轻喇叭按钮（鼠标移上去才出现） */
+export function Say({ children, think, copy }: { children: ReactNode; think?: boolean; copy?: string }) {
+  const customAv = (window as unknown as { __yipAvatar?: string }).__yipAvatar;
   return (
     <div className={`say ${think ? "think" : ""}`}>
-      <img src={icon} alt="" />
+      <img src={customAv ? rawUrl(customAv) : icon} alt="" />
       <div className={`bub sel ${think ? "think" : ""}`}>{children}</div>
+      {copy && <CopyBtn icon text={copy} className="msg-copy" />}
+      {copy && !think && copy.length <= 240 && <SpeakBtn text={copy} />}
     </div>
   );
 }
@@ -233,7 +304,7 @@ function Delivery({ m, ctx }: { m: Message; ctx: Ctx }) {
   const pics = rows.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f.name));  // 图片直接显示，点一下在右栏看大图
   return (
     <>
-      <Say><Mentions text={m.content} ctx={ctx} jobId={m.task_id} /></Say>
+      <Say copy={m.content}><Mentions text={m.content} ctx={ctx} jobId={m.task_id} /></Say>
       {rows.length > 0 && (
         <div className="deliv">
           {web && (
@@ -263,6 +334,9 @@ function Delivery({ m, ctx }: { m: Message; ctx: Ctx }) {
                     <small>{[f === sum ? "汇总文档" : kid ? kid.title : "", size(f.size)].filter(Boolean).join(" · ")}</small>
                   </span>
                 </button>
+                {COPYABLE.test(f.name) && (
+                  <CopyBtn icon get={() => apiText(`/api/artifacts/${f.id}/content`)} onError={ctx.onError} />
+                )}
                 <button className="icon-btn" title="在访达中显示" onClick={() => revealFile(f.id).catch((e) => ctx.onError((e as Error).message))}>
                   <Icon name="folder" />
                 </button>
@@ -296,6 +370,9 @@ export function FileCard({ a, ctx, final }: { a: Artifact; ctx: Ctx; final?: boo
         <button className="btn p sm" onClick={() => ctx.onOpenFile(a)}>
           打开
         </button>
+        {COPYABLE.test(a.name) && (
+          <CopyBtn get={() => apiText(`/api/artifacts/${a.id}/content`)} label="复制全文" onError={ctx.onError} />
+        )}
         <button className="btn sm" onClick={() => revealFile(a.id).catch((e) => ctx.onError((e as Error).message))}>
           在访达中显示
         </button>
@@ -317,7 +394,7 @@ function AutoSay({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: boolean }) {
   }
   return (
     <>
-      <Say>{m.content}</Say>
+      <Say copy={m.content}>{m.content}</Say>
       {m.meta?.automation_id && !stale ? (
         <div className="fchips">
           <button className="fchip" disabled={ran} onClick={run}><Icon name="play" />{ran ? "已开始跑" : "现在先跑一次"}</button>
@@ -343,9 +420,23 @@ export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: bo
     const job = m.task_id ? ctx.state.jobs.find((j) => j.id === m.task_id) : undefined;
     const pinnedKid = job?.worker_id ? job.children.find((k) => k.worker_id === job.worker_id) || job.children[0] : undefined;
     const hasAt = m.content.startsWith("@") && pinnedKid && ctx.onMember;
+    if (meta.voice) {
+      return (
+        <div className="you-voice-col">
+          <div className="you">
+            {m.content.trim() && <CopyBtn icon text={m.content} className="msg-copy" />}
+            <span className="sel voice-pill">
+              <VoiceBar url={meta.voice.url} duration={meta.voice.duration} mine />
+            </span>
+          </div>
+          {m.content.trim() && <div className="uvoice-sub sel">{m.content}</div>}
+        </div>
+      );
+    }
     return (
       <>
         <div className="you">
+          {m.content.trim() && <CopyBtn icon text={m.content} className="msg-copy" />}
           <span className="sel">
             {hasAt ? <Mentions text={m.content} ctx={ctx} jobId={m.task_id} /> : m.content}
           </span>
@@ -364,7 +455,7 @@ export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: bo
   }
   if (m.role === "decision") return null; // 插话怎么理解的、要改成别的：在右栏「进度」里
   if (meta.kind?.startsWith("goal_")) {
-    if (meta.kind === "goal_ask" && meta.review) return <Say>{m.content}</Say>;
+    if (meta.kind === "goal_ask" && meta.review) return <Say copy={m.content}>{m.content}</Say>;
     return <GoalMessage m={m} ctx={ctx} />;
   }
   if (meta.kind === "plan")
@@ -377,7 +468,7 @@ export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: bo
     const a = ctx.state.artifacts.find((x) => x.id === meta.artifact_id);
     return (
       <>
-        <Say>{m.content}</Say>
+        <Say copy={m.content}>{m.content}</Say>
         {a && <FileCard a={a} ctx={ctx} final={meta.final} />}
         {meta.files?.length ? (
           <div className="fchips">
@@ -397,7 +488,7 @@ export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: bo
       </>
     );
   }
-  if (meta.kind === "artifact") return <Say>{m.content}</Say>;
+  if (meta.kind === "artifact") return <Say copy={m.content}>{m.content}</Say>;
   if (meta.kind === "automation") return <AutoSay m={m} ctx={ctx} stale={stale} />;
   if (meta.kind === "memory")
     return (
@@ -411,10 +502,43 @@ export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: bo
     const waiting = (meta as { plan_ask?: boolean }).plan_ask && !stale
       && ctx.state.jobs.some((j) => j.id === m.task_id && j.note === "等你点头")
       && !ctx.state.messages.some((x) => x.id > m.id && x.task_id === m.task_id && (x.meta as { plan_ask?: boolean } | null)?.plan_ask);
+    if (meta.voice && !meta.selfie && !meta.video) {
+      return (
+        <div className="say-voice-col">
+          <Say copy={m.content}>
+            <VoiceBar url={meta.voice.url} duration={meta.voice.duration} />
+          </Say>
+          {m.content.trim() && <div className="avoice-sub sel">{m.content}</div>}
+        </div>
+      );
+    }
     return (
       <>
-        <Say>
-          <Markdown text={m.content} fileRef={fileRefOf(ctx)} />
+        <Say copy={m.content}>
+          {meta.voice && <VoiceBar url={meta.voice.url} duration={meta.voice.duration} />}
+          {m.content && (
+            <div className={meta.voice ? "avoice-tx" : ""}>
+              <Markdown text={m.content} fileRef={fileRefOf(ctx)} />
+            </div>
+          )}
+          {meta.selfie && (
+            <div className="chat-media-pic">
+              <img src={rawUrl(meta.selfie.url)} alt={meta.selfie.caption || "自拍"} />
+              <button type="button" className="ymp-vid-reveal" onClick={() => revealChatMedia(meta.selfie!.url)} title="在访达中显示图片">
+                <Icon name="folder" size={13} />
+                <span>访达</span>
+              </button>
+            </div>
+          )}
+          {meta.video && (
+            <div className="chat-media-vid">
+              <VideoPlayer
+                src={rawUrl(meta.video.url)}
+                poster={meta.video.poster ? rawUrl(meta.video.poster) : undefined}
+                onReveal={() => revealChatMedia(meta.video!.url)}
+              />
+            </div>
+          )}
         </Say>
         {waiting && ctx.onSay && (
           <div className="fchips">
@@ -424,7 +548,37 @@ export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: bo
       </>
     );
   }
-  return <Say><Mentions text={m.content} ctx={ctx} jobId={m.task_id} /></Say>;
+  if (meta.voice || meta.selfie || meta.video) {
+    return (
+      <Say copy={m.content}>
+        {meta.voice && <VoiceBar url={meta.voice.url} duration={meta.voice.duration} />}
+        {m.content && (
+          <div className={meta.voice ? "avoice-tx" : ""}>
+            <Markdown text={m.content} fileRef={fileRefOf(ctx)} />
+          </div>
+        )}
+        {meta.selfie && (
+          <div className="chat-media-pic">
+            <img src={rawUrl(meta.selfie.url)} alt={meta.selfie.caption || "自拍"} />
+            <button type="button" className="ymp-vid-reveal" onClick={() => revealChatMedia(meta.selfie!.url)} title="在访达中显示图片">
+              <Icon name="folder" size={13} />
+              <span>访达</span>
+            </button>
+          </div>
+        )}
+        {meta.video && (
+          <div className="chat-media-vid">
+            <VideoPlayer
+              src={rawUrl(meta.video.url)}
+              poster={meta.video.poster ? rawUrl(meta.video.poster) : undefined}
+              onReveal={() => revealChatMedia(meta.video!.url)}
+            />
+          </div>
+        )}
+      </Say>
+    );
+  }
+  return <Say copy={m.content}><Mentions text={m.content} ctx={ctx} jobId={m.task_id} /></Say>;
 }
 
 export type MsgCtx = Ctx;
@@ -433,7 +587,7 @@ export type MsgCtx = Ctx;
 function ChangesDelivery({ m, ctx }: { m: Message; ctx: Ctx }) {
   return (
     <>
-      <Say><Markdown text={m.content} fileRef={fileRefOf(ctx)} /></Say>
+      <Say copy={m.content}><Markdown text={m.content} fileRef={fileRefOf(ctx)} /></Say>
       <ChangesCard m={m} ctx={ctx} />
     </>
   );
@@ -444,7 +598,10 @@ function TurnReply({ m, ctx }: { m: Message; ctx: Ctx }) {
   const wid = m.meta?.worker_id || "";
   return (
     <>
-      <div className="turn-reply sel" data-worker={wid}><Markdown text={m.content} fileRef={fileRefOf(ctx)} /></div>
+      <div className="turn-reply sel" data-worker={wid}>
+        <Markdown text={m.content} fileRef={fileRefOf(ctx)} />
+        <CopyBtn icon text={m.content} className="msg-copy" />
+      </div>
       {m.meta?.changes && <ChangesCard m={m} ctx={ctx} turn />}
     </>
   );

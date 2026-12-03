@@ -30,6 +30,7 @@ YIP_DEFAULTS: dict = {
     "max_rounds": 16,               # 每个子任务最多几轮工具调用
     "max_task_tokens": 300000,      # 单子任务 Token 软上限（0 表示不限）
     "workspace": "~/Documents/Yip",  # 读写和产出都限定在这里
+    "heard_dir": "",                 # 「听到的」知识库目录；空 = 工作文件夹/听到的
     "recent_workspaces": [],         # 最近用过的工作文件夹（最多保留 6 个）
     # 平时搜索 provider：keenable（默认，免 key）/ ddgs（免 key）/ tavily、bocha（要 key）；深度搜索是 Tavily 连接器
     "search": {"provider": "keenable", "api_key": "", "deep_provider": "", "deep_key": ""},
@@ -40,7 +41,11 @@ YIP_DEFAULTS: dict = {
     "welcomed": False,              # 第一次的欢迎浮层走完或跳过了
     "welcome_chat": False,          # 主人选了在对话里聊着配：Yip 接下来几句把没配的问完（soul.onboarding_hint）
     "soul": {"name": "", "call_me": "", "tone": "steady", "relation": "assistant", "emoji": "few", "intro": "",
-             "proactive": False, "asked": False},
+             "proactive": False, "asked": False,
+             "appearance_kind": "mascot",
+             "appearance_desc": "绘本毛绒质感，一只奶茶色的草原犬鼠，圆脸大眼，头顶别一朵白色茉莉花；干活时戴一副墨绿色头戴耳机",
+             "selfie_on_ask": True, "selfie_proactive": False, "selfie_on_deliver": False,
+             "voice_proactive": False},
 }
 APPROVAL = ("auto", "plan", "ask_writes", "allow_all", "ask_all")
 ENGINES = ("classic", "deep", "sdk")
@@ -127,7 +132,7 @@ def _creds(pid: str, prov: dict) -> tuple[str, str]:
     mod = managed(pid)
     if mod:
         return mod.creds()
-    base = prov.get("base_url") or (providers.BY_ID[pid].base_url if pid in providers.BY_ID else "")
+    base = _norm_base(prov.get("base_url")) or (providers.BY_ID[pid].base_url if pid in providers.BY_ID else "")
     return base, prov.get("api_key", "")
 
 
@@ -208,15 +213,26 @@ def public() -> dict:
     feishu = dict(data.get("feishu") or {})
     if feishu.get("app_secret"):
         feishu["app_secret"] = MASK
+    wechat = dict(data.get("wechat") or {})
     return {"providers": provs, "model": data["model"], "fast_model": data["fast_model"], "mail": mail,
-            "feishu": feishu, "vision_model": data.get("vision_model", ""),
+            "feishu": feishu, "wechat": wechat, "vision_model": data.get("vision_model", ""),
             "image_model": data.get("image_model", "auto"), "video_model": data.get("video_model", "auto"),
+            "caps": dict(data.get("caps") or {}),
             "presets": providers.public(), "yip": y, "configured": configured(),
             "provider": main["provider"], "model_name": main["model"]}
 
 
 def _clean(v) -> str:
     return str(v if v is not None else "").strip()
+
+
+def _norm_base(url: str) -> str:
+    """把用户从文档误粘进来的具体接口后缀清掉，保留到 /v1 或 /v3 根路径。"""
+    u = _clean(url).rstrip("/")
+    for suf in ("/contents/generations/tasks", "/images/generations", "/chat/completions", "/audio/speech", "/audio/transcriptions", "/models"):
+        if u.lower().endswith(suf):
+            u = u[: -len(suf)].rstrip("/")
+    return u
 
 
 def save(patch: dict) -> dict:
@@ -244,7 +260,9 @@ def save(patch: dict) -> dict:
             prov.clear()
             continue
         if "base_url" in p:
-            prov["base_url"] = _clean(p["base_url"])
+            prov["base_url"] = _norm_base(p["base_url"])
+        if "model" in p:
+            prov["model"] = _clean(p["model"])
         if "api_key" in p and _clean(p["api_key"]) != MASK:
             if _clean(p["api_key"]) != prov.get("api_key"):
                 prov.pop("anthropic", None)  # 换了密钥：Anthropic 入口要重新测
@@ -253,6 +271,11 @@ def save(patch: dict) -> dict:
         for k in ("model", "fast_model", "vision_model", "image_model", "video_model"):
             if k in patch:
                 data[k] = _clean(patch[k])
+        if isinstance(patch.get("caps"), dict):
+            cur_caps = dict(data.get("caps") or {})
+            for ck, cv in patch["caps"].items():
+                cur_caps[str(ck)] = _clean(cv)
+            data["caps"] = cur_caps
     if isinstance(patch.get("mail"), dict):
         mail = dict(data.get("mail") or {})
         for k, v in patch["mail"].items():
@@ -275,6 +298,14 @@ def save(patch: dict) -> dict:
             elif k == "app_secret" and _clean(v) and _clean(v) != MASK:
                 fs[k] = _clean(v)
         data["feishu"] = fs
+    if isinstance(patch.get("wechat"), dict):
+        wx = dict(data.get("wechat") or {})
+        for k, v in patch["wechat"].items():
+            if k in ("enabled", "push_deliveries", "push_approvals"):
+                wx[k] = bool(v)
+            elif k in ("account_id", "owner_id", "allow_users", "base_url"):
+                wx[k] = _clean(v)
+        data["wechat"] = wx
     if isinstance(patch.get("yip"), dict):
         y = data["yip"]
         for k, v in patch["yip"].items():
@@ -305,7 +336,7 @@ def save(patch: dict) -> dict:
                     rec = [x for x in rec if x != rp]
                     rec.insert(0, rp)
                 y["recent_workspaces"] = rec[:6]
-            elif k == "note":
+            elif k in ("note", "heard_dir"):
                 y[k] = _clean(v)
             elif k in ("welcomed", "welcome_chat"):
                 y[k] = bool(v)
@@ -327,6 +358,6 @@ def override(body: dict) -> dict:
     key = _clean(body.get("api_key"))
     if not key or key == MASK:
         key = saved.get("api_key", "")
-    base = _clean(body.get("base_url")) or saved.get("base_url") or (
+    base = _norm_base(body.get("base_url")) or _norm_base(saved.get("base_url")) or (
         providers.BY_ID[pid].base_url if pid in providers.BY_ID else "")
     return {"provider": pid, "base_url": base, "api_key": key, "model": _clean(body.get("model"))}

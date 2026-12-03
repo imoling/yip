@@ -131,7 +131,7 @@ def test_api_endpoints_and_avatar_and_dump():
         up = c.post("/api/soul/avatar", files={"file": ("me.png", b"\x89PNG\r\n\x1a\nfake", "image/png")})
         assert up.status_code == 200 and up.json()["ok"]
         assert c.get("/api/soul/avatar").status_code == 200
-        assert c.get("/api/state").json()["avatar"] == "/api/soul/avatar"
+        assert c.get("/api/state").json()["avatar"].startswith("/api/soul/avatar")
         assert c.delete("/api/soul/avatar").status_code == 200
         assert c.get("/api/state").json()["avatar"] == ""
 

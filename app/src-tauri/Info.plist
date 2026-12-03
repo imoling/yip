@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Yip 需要使用麦克风来听懂你的语音消息和会议发言，录音只留在本机。</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Yip 在线上会议时仅采集电脑系统声音用于离线转写，不录屏、不上传。</string>
+</dict>
+</plist>

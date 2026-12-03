@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from . import apps, artifacts, automation, db, events, goals, graph, llm, memory, project, remote_approval, runner, settings, starters, team, uploads, worker
+from . import apps, artifacts, automation, db, events, goals, graph, llm, memory, project, remote_approval, runner, settings, starters, team, uploads, wechat, worker
 from .router import actions, classify, front
 from .tools import mcp as t_mcp
 from .tools import mail as t_mail
@@ -58,7 +58,10 @@ async def lifespan(app: FastAPI):
         watcher = asyncio.create_task(project.watch_loop())
         remote_approval.BRIDGE.configure_handlers(on_approval=resolve_approval, on_decision=resolve_decision)
         await remote_approval.BRIDGE.start()
+        wechat.BRIDGE.configure_handlers(on_say=say, on_approval=resolve_approval, on_decision=resolve_decision)
+        await wechat.BRIDGE.start()
         yield
+        await wechat.BRIDGE.stop()
         await remote_approval.BRIDGE.stop()
         watcher.cancel()
         nudger.cancel()
@@ -333,7 +336,61 @@ async def interject(body: Interject):
     return await interject_job(text, main)
 
 
+# 闲聊连发防抖合并：短时间内连发多条消息（如「穿高跟鞋」+「看看腿」），按通道合并成一次回复，避免重复回话与重复拍图
+CHAT_COALESCE_PC_SEC = 1.0
+CHAT_COALESCE_WX_SEC = 1.8
+_CHAT_BUF: dict[tuple[str, str], dict] = {}
+
+
+def _schedule_chat(text: str, files: list[dict] | None, *, project_path: str = "", source: str = "") -> None:
+    key = (project_path or "", source or "")
+    delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else (CHAT_COALESCE_WX_SEC if source == "wechat" else CHAT_COALESCE_PC_SEC)
+    if delay <= 0:
+        asyncio.create_task(_chat(text, files, project_path=project_path))
+        return
+
+    slot = _CHAT_BUF.get(key)
+    if slot is None:
+        slot = {"texts": [], "files": [], "timer": None}
+        _CHAT_BUF[key] = slot
+    if text:
+        slot["texts"].append(text)
+    if files:
+        slot["files"].extend(files)
+
+    old_timer = slot.get("timer")
+    if old_timer and not old_timer.done():
+        old_timer.cancel()
+
+    async def _flush() -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        cur = _CHAT_BUF.pop(key, None)
+        if not cur or (not cur["texts"] and not cur["files"]):
+            return
+        merged_text = "\n".join(cur["texts"])
+        merged_files = cur["files"] or None
+        tok = events.set_message_source(source) if source else None
+        try:
+            await _chat(merged_text, merged_files, project_path=project_path)
+        finally:
+            if tok is not None:
+                events.reset_message_source(tok)
+
+    slot["timer"] = asyncio.create_task(_flush())
+
+
 async def _chat(text: str, files: list[dict] | None = None, *, project_path: str = "") -> None:
+    try:
+        await _chat_inner(text, files, project_path=project_path)
+    except Exception as e:  # noqa: BLE001
+        print(f"[chat] 异常：{e}", flush=True)
+        events.message(None, "assistant", f"刚才出了点小岔子：{str(e)[:120]}", project_path=project_path, kind="chat")
+
+
+async def _chat_inner(text: str, files: list[dict] | None = None, *, project_path: str = "") -> None:
     what = memory.explicit(text) if not files else None
     if what:
         row = memory.add(memory.guess_kind(what), what, source="manual")
@@ -343,8 +400,56 @@ async def _chat(text: str, files: list[dict] | None = None, *, project_path: str
                        project_path=project_path, kind="memory", memory_id=row["id"] if row else None)
         return
     renamed = memory.quick(text)
-    answer = await front.reply(text, files or [], project_path=project_path)
-    events.message(None, "assistant", answer, project_path=project_path, kind="chat")
+    from . import selfie as _selfie, soul as _soul
+    want_vid = _selfie.wants_video(text) or _selfie.is_confirm_video(text)
+    if want_vid:
+        _selfie.clear_pending_video()
+        if not llm.configured():
+            tone = _soul.card().get("tone") or "steady"
+            say_wait = {
+                "warm": "好呀 等我一会儿 我去录一段发你",
+                "cheeky": "行 别催 等我两分钟给你录一段",
+            }.get(tone, "好 等我一会儿 录完发你")
+            events.message(None, "assistant", say_wait, project_path=project_path, kind="chat")
+            _selfie.start_video_shoot(project_path=project_path)
+            return
+
+    turn_media: dict = {
+        "project_path": project_path,
+        "selfie_sent": False,
+        "video_started": False,
+        "selfie_payload": None,
+    }
+    tok = _selfie.bind_turn(turn_media)
+    try:
+        answer = await front.reply(text, files or [], project_path=project_path)
+    finally:
+        _selfie.reset_turn(tok)
+
+    extra_meta: dict = {}
+    try:
+        from . import voice
+        if voice.should_reply_voice(text, answer):
+            events.publish("activity", {"kind": "speak", "text": "正在说…"})
+            try:
+                v = await voice.synthesize_chat_voice(answer)
+                extra_meta["voice"] = {"url": v["url"], "duration": v["duration"]}
+            finally:
+                events.publish("activity", {"kind": ""})
+    except Exception:  # noqa: BLE001 — 没配语音或合成失败，静默回纯文字
+        pass
+    events.message(None, "assistant", answer, project_path=project_path, kind="chat", **extra_meta)
+
+    # 工具里拍好的自拍紧跟着文字发出（先说再发、话画一致）
+    if turn_media.get("selfie_payload"):
+        events.message(None, "assistant", "", project_path=project_path, kind="chat",
+                       selfie=turn_media["selfie_payload"])
+    # 兜底：主人明确要自拍视频但模型这轮忘了调 take_selfie_video，自动补拉后台录制
+    if want_vid and not turn_media.get("video_started"):
+        _selfie.start_video_shoot(project_path=project_path)
+    # 兜底：主人明确问在干嘛 / 要自拍且开启自拍、模型本轮未调 take_selfie 时自动异步补拍
+    elif _selfie.wants_selfie(text) and _soul.card().get("selfie_on_ask", True) and not turn_media.get("selfie_sent"):
+        _selfie.start_selfie_shoot(project_path=project_path)
     learned = [renamed] if renamed else await memory.learn_from_chat(text, answer)
     for row in learned:
         if project_path and row.get("kind") in ("preference", "workflow", "lesson"):
@@ -356,6 +461,16 @@ async def _chat(text: str, files: list[dict] | None = None, *, project_path: str
 @app.post("/api/say")
 async def say(body: dict):
     """对话框的唯一入口：先分流，再走闲聊 / 新的活 / 插话。可带附件 id 与目录作用域 project_path。"""
+    src = str(body.get("_source") or "").strip()
+    src_tok = events.set_message_source(src) if src else None
+    try:
+        return await _say_impl(body)
+    finally:
+        if src_tok is not None:
+            events.reset_message_source(src_tok)
+
+
+async def _say_impl(body: dict):
     from . import setup
     text, _ = setup.hide_secrets(str(body.get("text", "")).strip())  # key 一进来就打码：库里、模型、记忆都只见占位符
     files = uploads.many(body.get("attachments") or [])
@@ -435,6 +550,24 @@ async def say(body: dict):
             events.message(d0["task_id"], "assistant", "好，不推翻，接着把这件事做完", project_path=pp)
             return {"kind": "keep", "job": d0["task_id"]}
     r = await front.route(text, project_path=pp) if not files or len(text) > 6 else {"kind": "chat", "source": "rule"}
+    # 听会期间轻量口令拦截：只截「这句记下来 / 标成待办 / 散会」，其余正常聊天与派活并行不耽误
+    from . import heard as _heard
+    _active_heard = _heard.active_session()
+    if _active_heard and text:
+        t_h = text.strip()
+        if re.match(r"^(?:这句记下来|记下来|标成待办|记成待办|这句标黄)[！!。.～~]*$", t_h):
+            events.message(None, "user", text, project_path=pp, attachments=att)
+            cue = _heard.mark_cue(_active_heard["id"], note="待办" if "待办" in t_h else "重点")
+            reply = f"记了 {cue['speaker']} 说的：{cue['text'][:60]}" if cue else "还没录到句子，说完再跟我说一声"
+            events.message(None, "assistant", reply, project_path=pp, kind="chat")
+            return {"kind": "heard_mark", "source": "rule"}
+        if re.match(r"^(?:散会|散会了|停下听写|结束听写|不用听了)[！!。.～~]*$", t_h):
+            events.message(None, "user", text, project_path=pp, attachments=att)
+            done = await _heard.finish_session(_active_heard["id"])
+            mins = max(1, round(float(done.get("duration") or 0) / 60))
+            events.message(None, "assistant", f"听完了，{mins} 分钟，纪要已存进 听到的/{done['folder']}：{done.get('summary') or '已保存完整逐字稿'}",
+                           project_path=pp, kind="chat")
+            return {"kind": "heard_finish", "session_id": done["id"], "source": "rule"}
     if r["kind"] == "stop":
         live = [j for j in db.main_tasks(project_path=pp) if j["status"] not in db.TERMINAL]
         j = db.task(r["job"]) if r.get("job") else (live[0] if live else None)
@@ -449,7 +582,7 @@ async def say(body: dict):
     if r["kind"] == "chat":
         events.message(None, "user", text, project_path=pp, attachments=att)
         expanded, _ = project.expand_file_refs(pp, text) if pp else (text, [])
-        asyncio.create_task(_chat(expanded, files, project_path=pp))
+        _schedule_chat(expanded, files, project_path=pp, source=events._MSG_SOURCE.get())
         return {"kind": "chat", "source": r["source"]}
     if r["kind"] == "schedule":
         events.message(None, "user", text, project_path=pp, attachments=att)
@@ -639,7 +772,7 @@ async def state(project_path: str = ""):
             if p and p != str(settings.workspace())
         ][:5],
         "name": memory.assistant_name(),
-        "avatar": "/api/soul/avatar" if (db.DATA_DIR / "avatar.img").exists() else "",
+        "avatar": _active_avatar_url(),
         "goals": goals.listing("active"),
         "connectors": sum(1 for c in t_mcp.load().values() if c.get("enabled", True)),
         "projects": project.list_projects(12),
@@ -1814,35 +1947,267 @@ async def import_memory(body: dict):
     return {"added": len(rows), "items": rows}
 
 
+def _avatar_file_for(kind: str | None = None, preset: str | None = None) -> Path | None:
+    from . import selfie as _selfie, soul as _soul
+    k = kind if kind in ("mascot", "human") else (_soul.card().get("appearance_kind") or "mascot")
+    if k == "human":
+        pr = _selfie._active_preset(preset)
+        if pr == "custom":
+            scoped_custom = db.DATA_DIR / "avatar_human_custom.img"
+            if scoped_custom.is_file():
+                return scoped_custom
+            return _selfie.ref_file_for("front", "human", "custom")
+        # 预置真人角色始终返回内置原图，不被自定义覆盖
+        return _selfie.ref_file_for("front", "human", pr)
+    scoped = db.DATA_DIR / "avatar_mascot.img"
+    if scoped.is_file():
+        return scoped
+    legacy = db.DATA_DIR / "avatar.img"
+    if legacy.is_file():
+        return legacy
+    return None
+
+
+def _active_avatar_url() -> str:
+    from . import selfie as _selfie, soul as _soul
+    c = _soul.card()
+    k = c.get("appearance_kind") or "mascot"
+    pr = _selfie._active_preset(c.get("human_preset"))
+    f = _avatar_file_for(k, pr)
+    if not f:
+        return ""
+    try:
+        mt = int(f.stat().st_mtime)
+    except OSError:
+        mt = 0
+    return f"/api/soul/avatar?kind={k}&preset={pr}&v={mt}"
+
+
 @app.post("/api/soul/avatar")
-async def upload_soul_avatar(file: UploadFile):
+async def upload_soul_avatar(file: UploadFile, kind: str = "", preset: str = ""):
+    from . import selfie as _selfie, soul as _soul
     data = await file.read()
     if not data or len(data) > 5 * 1024 * 1024:
         raise HTTPException(400, "头像图片不能超过 5 MB")
     if not (file.content_type or "").startswith("image/"):
         raise HTTPException(400, "只能传图片文件")
-    dest = db.DATA_DIR / "avatar.img"
+    k = kind if kind in ("mascot", "human") else (_soul.card().get("appearance_kind") or "mascot")
+    if k == "human":
+        # 自定义头像只落到 custom 角色，不改动预置角色
+        dest = db.DATA_DIR / "avatar_human_custom.img"
+        settings.save({"yip": {"soul": {"appearance_kind": "human", "human_preset": "custom"}}})
+    else:
+        dest = db.DATA_DIR / "avatar_mascot.img"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
-    events.publish("settings", {"avatar": "/api/soul/avatar"})
-    return {"ok": True, "url": "/api/soul/avatar"}
+    url = _active_avatar_url()
+    events.publish("settings", {"avatar": url})
+    return {"ok": True, "url": url, "human_preset": "custom" if k == "human" else ""}
 
 
 @app.get("/api/soul/avatar")
-async def get_soul_avatar():
-    dest = db.DATA_DIR / "avatar.img"
-    if not dest.exists():
+async def get_soul_avatar(kind: str = "", preset: str = ""):
+    from . import soul as _soul
+    dest = _avatar_file_for(kind or None, preset or None)
+    if not dest or not dest.is_file():
         _404("头像")
-    return FileResponse(dest, headers={"Cache-Control": "no-store"})
+    cc = "public, max-age=86400" if (kind == "human" and preset in _soul.HUMAN_BUILTIN_PRESET_IDS) else "no-store"
+    return FileResponse(dest, headers={"Cache-Control": cc})
 
 
 @app.delete("/api/soul/avatar")
-async def reset_soul_avatar():
-    dest = db.DATA_DIR / "avatar.img"
-    if dest.exists():
-        dest.unlink()
-    events.publish("settings", {"avatar": ""})
+async def reset_soul_avatar(kind: str = "", preset: str = ""):
+    from . import selfie as _selfie, soul as _soul
+    k = kind if kind in ("mascot", "human") else (_soul.card().get("appearance_kind") or "mascot")
+    targets: list[Path] = []
+    if k == "human":
+        pr = _selfie._active_preset(preset or None)
+        targets.append(db.DATA_DIR / f"avatar_human_{pr}.img")
+        if pr == "gentle":
+            targets.append(db.DATA_DIR / "avatar_human.img")
+    else:
+        targets += [db.DATA_DIR / "avatar_mascot.img", db.DATA_DIR / "avatar.img"]
+    for p in targets:
+        if p.exists():
+            p.unlink()
+    events.publish("settings", {"avatar": _active_avatar_url()})
     return {"ok": True}
+
+
+_REF_SLOTS = ("front", "full", "side")
+
+
+def _ref_path(slot: str, kind: str | None = None, preset: str | None = None) -> Path:
+    from . import selfie as _selfie, soul as _soul
+    if slot not in _REF_SLOTS:
+        raise HTTPException(400, "参考图位置只能是 front / full / side")
+    k = kind if kind in ("mascot", "human") else (_soul.card().get("appearance_kind") or "mascot")
+    if k == "human":
+        pr = _selfie._active_preset(preset)
+        return db.DATA_DIR / "soul_refs" / f"human_{pr}_{slot}.img"
+    return db.DATA_DIR / "soul_refs" / f"mascot_{slot}.img"
+
+
+@app.get("/api/soul/selfie-sample/{preset}/{idx}")
+async def get_soul_selfie_sample(preset: str, idx: int):
+    from . import selfie as _selfie
+    target = _selfie.selfie_sample_file(preset, idx)
+    if target and target.is_file():
+        return FileResponse(target, headers={"Cache-Control": "public, max-age=86400"})
+    _404("自拍示例图")
+
+
+@app.get("/api/soul/refs/{slot}")
+async def get_soul_ref(slot: str, kind: str = "", preset: str = ""):
+    if slot not in _REF_SLOTS:
+        raise HTTPException(400, "参考图位置只能是 front / full / side")
+    from . import selfie as _selfie, soul as _soul
+    target = _selfie.ref_file_for(slot, kind or None, preset or None)
+    if target and target.is_file():
+        cc = "public, max-age=86400" if (kind == "human" and preset in _soul.HUMAN_BUILTIN_PRESET_IDS) else "no-store"
+        return FileResponse(target, headers={"Cache-Control": cc})
+    _404("形象参考图")
+
+
+@app.post("/api/soul/refs/{slot}")
+async def upload_soul_ref(slot: str, file: UploadFile, kind: str = "", preset: str = ""):
+    from . import soul as _soul
+    data = await file.read()
+    if not data or len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "参考图不能超过 8 MB")
+    if not (file.content_type or "").startswith("image/"):
+        raise HTTPException(400, "只能传图片文件")
+    k = kind if kind in ("mascot", "human") else (_soul.card().get("appearance_kind") or "mascot")
+    # 真人参考图上传一律写入 custom 槽位，绝不修改预置角色
+    target_preset = "custom" if k == "human" else None
+    dest = _ref_path(slot, k, target_preset)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+    if k == "human":
+        settings.save({"yip": {"soul": {"appearance_kind": "human", "human_preset": "custom"}}})
+        events.publish("settings", {"avatar": _active_avatar_url()})
+    return {"ok": True, "url": f"/api/soul/refs/{slot}", "human_preset": "custom" if k == "human" else ""}
+
+
+@app.delete("/api/soul/refs/{slot}")
+async def reset_soul_ref(slot: str, kind: str = "", preset: str = ""):
+    from . import selfie as _selfie, soul as _soul
+    k = kind if kind in ("mascot", "human") else (_soul.card().get("appearance_kind") or "mascot")
+    pr = _selfie._active_preset(preset or None)
+    dest = _ref_path(slot, k, pr)
+    if dest.is_file():
+        dest.unlink()
+    if k == "human" and pr == "gentle":
+        old = db.DATA_DIR / "soul_refs" / f"human_{slot}.img"
+        if old.is_file():
+            old.unlink()
+    elif k == "mascot":
+        legacy = db.DATA_DIR / "soul_refs" / f"{slot}.img"
+        if legacy.is_file():
+            legacy.unlink()
+    return {"ok": True}
+
+
+@app.get("/api/soul/examples")
+async def get_soul_examples(kind: str = "", preset: str = ""):
+    from . import caps, selfie as _selfie, soul as _soul
+    from .caps import builtin as _builtin, secrets as _sec
+    st = caps.status()
+    speak_row = next((r for r in st["rows"] if r["slot"] == "speak"), None)
+    xf_sec = _sec.get_service("xfyun-tts")
+    c = _soul.card()
+    cur_kind = kind if kind in ("mascot", "human") else (c.get("appearance_kind") or "mascot")
+    cur_pr = _selfie._active_preset(preset or c.get("human_preset"))
+    human_custom_refs = {
+        pr: {
+            k: _ref_path(k, "human", pr).is_file() if pr == "custom" else False
+            for k in _REF_SLOTS
+        }
+        for pr in _soul.HUMAN_PRESET_IDS
+    }
+    return {
+        "examples": _soul.TONE_EXAMPLES,
+        "rules": _soul.rules(),
+        "rule_items": [{"id": m["id"], "content": m["content"]} for m in memory.listing("persona")[:20]],
+        "speak_who": speak_row["who"] if speak_row else "还没接服务",
+        "speak_ref": speak_row["ref"] if speak_row else "",
+        "speak_state": speak_row["state"] if speak_row else "off",
+        "xfyun_ready": _builtin.xfyun_tts_ready()[0],
+        "xfyun_voices": [
+            {"id": vcn, "label": label, "note": note, "gender": _builtin.XFYUN_GENDER_BY_VCN.get(vcn, "female")}
+            for vcn, label, note in _builtin.XFYUN_VOICES
+        ],
+        "xfyun_speed": int(xf_sec.get("speed") or 58),
+        "human_presets": _soul.HUMAN_PRESETS,
+        "has_custom_avatar": {
+            "mascot": (db.DATA_DIR / "avatar_mascot.img").is_file() or (db.DATA_DIR / "avatar.img").is_file(),
+            "human": cur_pr == "custom" and (db.DATA_DIR / "avatar_human_custom.img").is_file(),
+        },
+        "custom_refs": {
+            "mascot": {k: _ref_path(k, "mascot").is_file() or (db.DATA_DIR / "soul_refs" / f"{k}.img").is_file() for k in _REF_SLOTS},
+            "human": human_custom_refs.get(cur_pr, {}),
+            "human_by_preset": human_custom_refs,
+            **{k: _ref_path(k, cur_kind, cur_pr).is_file() for k in _REF_SLOTS},
+        },
+        "recent_selfies": _selfie.preview_selfies(cur_kind, cur_pr),
+    }
+
+
+@app.post("/api/soul/human/generate")
+async def post_soul_human_generate(body: dict | None = None):
+    from . import selfie as _selfie, soul as _soul
+    b = body or {}
+    desc = str(b.get("appearance_desc") or _soul.card().get("appearance_desc") or _soul.DEFAULT_HUMAN_DESC).strip()
+    try:
+        settings.save({"yip": {"soul": {"appearance_kind": "human", "human_preset": "custom", "appearance_desc": desc}}})
+        await _selfie.generate_human_refs(desc, preset="custom")
+        events.publish("settings", {"avatar": _active_avatar_url()})
+        return {"ok": True, "avatar": _active_avatar_url(), "human_preset": "custom"}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/soul/selfie/try")
+async def post_soul_selfie_try():
+    from . import selfie as _selfie
+    try:
+        shot = await _selfie.take_selfie()
+        return {"ok": True, "url": shot["url"], "attempts": shot["attempts"]}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/chat/voice")
+async def post_chat_voice(file: UploadFile, project_path: str = ""):
+    """用户发一条语音消息：存 chat_media/ → 本机 SenseVoice 转文字 → 落带语音条+转写小字的用户消息并正常回复。"""
+    from . import voice
+    raw = await file.read()
+    if not raw or len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(400, "语音文件为空或超过 25 MB")
+    ext = Path(file.filename or "voice.webm").suffix or ".webm"
+    try:
+        res = await voice.transcribe_user_voice(raw, ext)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+    text = res["text"] or "（没听清说了什么）"
+    pp = project.norm(project_path) if project_path else ""
+    events.message(None, "user", text, project_path=pp, voice={"url": res["url"], "duration": res["duration"]})
+    if res["text"]:
+        asyncio.create_task(_chat(res["text"], [], project_path=pp))
+    return {"ok": True, "text": text, "voice": {"url": res["url"], "duration": res["duration"]}}
+
+
+@app.post("/api/chat/speak")
+async def post_chat_speak(body: dict):
+    """点一下消息旁的喇叭：现场把文字念出来。"""
+    from . import voice
+    text = str((body or {}).get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "没有可朗读的文字")
+    try:
+        return await voice.synthesize_chat_voice(text)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
 
 
 @app.put("/api/memory/{mid}")
@@ -1940,6 +2305,37 @@ async def delete_trial(mid: str):
     db.ex("DELETE FROM artifacts WHERE main_id=?", (mid,))
     db.ex("DELETE FROM tasks WHERE id=? OR parent_id=?", (mid, mid))
     events.publish("task", {"id": mid, "deleted": True})
+    return {"ok": True}
+
+
+@app.delete("/api/records/{mid}")
+async def delete_record(mid: str):
+    """删除一条已结束的任务记录（只清记录库，保留工作文件夹里的原文件）。"""
+    t = db.task(mid) or _404("记录")
+    if t.get("parent_id"):
+        raise HTTPException(400, "只能删除主任务记录")
+    if t.get("status") not in db.TERMINAL:
+        raise HTTPException(400, "这件事还在做，先停下再删")
+    for k in db.children(mid):
+        db.ex("DELETE FROM task_events WHERE task_id=?", (k["id"],))
+        db.ex("DELETE FROM approvals WHERE task_id=?", (k["id"],))
+    db.ex("DELETE FROM task_events WHERE task_id=?", (mid,))
+    db.ex("DELETE FROM approvals WHERE task_id=?", (mid,))
+    db.ex("DELETE FROM decisions WHERE task_id=?", (mid,))
+    db.ex("DELETE FROM messages WHERE task_id=?", (mid,))
+    db.ex("DELETE FROM artifacts WHERE main_id=?", (mid,))
+    db.ex("DELETE FROM tasks WHERE id=? OR parent_id=?", (mid, mid))
+    events.publish("task", {"id": mid, "deleted": True})
+    return {"ok": True}
+
+
+@app.delete("/api/messages/{mid}")
+async def delete_message(mid: int):
+    """删除单条聊天记录。"""
+    row = db.q1("SELECT id FROM messages WHERE id=?", (mid,))
+    if not row:
+        _404("消息")
+    db.ex("DELETE FROM messages WHERE id=?", (mid,))
     return {"ok": True}
 
 
@@ -2059,11 +2455,23 @@ async def install_external_agent(aid: str):
         raise HTTPException(400, str(e)) from e
 
 
+@app.post("/api/external-agents/{aid}/open-login")
+async def open_external_agent_login(aid: str):
+    from . import external
+    try:
+        return await external.open_login_in_terminal(aid)
+    except KeyError:
+        _404("外部队员")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
 # ---------- 模型服务 ----------
 @app.get("/api/settings")
 async def get_settings():
     s = settings.public()
     s["feishu"] = {**(s.get("feishu") or {}), **remote_approval.BRIDGE.status()}
+    s["wechat"] = {**(s.get("wechat") or {}), **wechat.BRIDGE.status()}
     from . import media, worker_sdk
     why = worker_sdk.why_not()
     if why.startswith("还没测过"):  # 当前服务没测过：后台补测，下次打开设置就有结果
@@ -2096,7 +2504,10 @@ async def put_settings(body: dict):
     llm.STATUS.update(ok=None, error="")
     if "feishu" in body:
         remote_approval.BRIDGE.restart_client()
+    if "wechat" in body:
+        wechat.BRIDGE.restart_client()
     s["feishu"] = {**(s.get("feishu") or {}), **remote_approval.BRIDGE.status()}
+    s["wechat"] = {**(s.get("wechat") or {}), **wechat.BRIDGE.status()}
     from . import media, worker_sdk
     why = worker_sdk.why_not()
     if why.startswith("还没测过"):  # 当前服务没测过：后台补测，下次打开设置就有结果
@@ -2110,27 +2521,583 @@ async def feishu_test(body: dict | None = None):
     return await remote_approval.BRIDGE.send_test(body or {})
 
 
+@app.get("/api/settings/wechat/status")
+async def wechat_status():
+    return wechat.BRIDGE.status()
+
+
+@app.post("/api/settings/wechat/qr/start")
+async def wechat_qr_start():
+    return await wechat.BRIDGE.start_qr_login()
+
+
+@app.post("/api/settings/wechat/test")
+async def wechat_test():
+    return await wechat.BRIDGE.send_test()
+
+
+@app.delete("/api/settings/wechat")
+async def wechat_disconnect():
+    return await wechat.BRIDGE.disconnect_account()
+
+
 @app.post("/api/settings/test")
 async def test_settings(body: dict | None = None):
+    b = body or {}
+    pid = str(b.get("provider") or "")
     try:
-        o = settings.override(body or {})
+        o = settings.override(b)
+        if not o.get("model"):
+            # 先尝试 /models 枚举（OpenAI / DeepSeek / 通义 / Switchboard 等）
+            try:
+                ms = await llm.list_models(o)
+            except Exception as e:  # noqa: BLE001
+                err_s = str(e)
+                if "HTTP 401" in err_s or "HTTP 403" in err_s:
+                    return {"ok": False, "error": "密钥不对或没有权限", "detail": err_s[:300]}
+                # 火山方舟等不提供标准 /models 接口的媒体服务：发一次空模型探测只验 401/403 鉴权
+                if pid == "doubao" and o.get("api_key"):
+                    import httpx
+                    async with httpx.AsyncClient(timeout=12, trust_env=False) as c:
+                        r = await c.post(
+                            o["base_url"].rstrip("/") + "/chat/completions",
+                            json={"model": "probe", "messages": [{"role": "user", "content": "hi"}]},
+                            headers={"Authorization": f"Bearer {o['api_key']}"},
+                        )
+                    if r.status_code in (401, 403):
+                        return {"ok": False, "error": "密钥不对或没有权限", "detail": f"HTTP {r.status_code}: {r.text[:200]}"}
+                    return {"ok": True, "text": "密钥有效（生图和生视频可直接用；对话请填对话模型 ID）"}
+                return {"ok": False, "error": "先填一个模型名再测", "detail": err_s[:300]}
+            if not ms:
+                return {"ok": False, "error": "先填一个模型名或推理接入点 ID 再测"}
+            o["model"] = ms[0]
         await llm.chat([{"role": "user", "content": "回复 ok"}], json_mode=False, timeout=15, override=o)
         from . import worker_sdk  # 顺带看这个地址有没有 Anthropic 入口：有就能用 Agent SDK 引擎
-        b = body or {}
-        await worker_sdk.probe_and_remember(str(b.get("provider") or ""), o.get("base_url") or "",
-                                            o.get("api_key") or "", str(b.get("model") or ""))
-        return {"ok": True}
+        await worker_sdk.probe_and_remember(pid, o.get("base_url") or "",
+                                            o.get("api_key") or "", str(o.get("model") or ""))
+        return {"ok": True, "model": o.get("model") or "", "text": "已连上"}
     except Exception as e:
-        return {"ok": False, "error": f"连不上：{llm.human_reason(str(e))}", "detail": str(e)[:300]}
+        err_s = str(e)
+        if pid == "doubao" and not ("HTTP 401" in err_s or "HTTP 403" in err_s):
+            return {
+                "ok": False,
+                "error": "该模型/接入点无法用于对话（若是生图或视频接入点，清空模型名保存即可在分工的画/拍里选用）",
+                "detail": err_s[:300],
+            }
+        return {"ok": False, "error": f"连不上：{llm.human_reason(err_s)}", "detail": err_s[:300]}
 
 
 @app.post("/api/settings/models")
 async def settings_models(body: dict | None = None):
-    """设置页模型名下拉：拉这个服务的 /models；拉不到就空着，照样能手填。"""
+    """设置页模型名下拉：拉这个服务的 /models；拉到后顺手缓存进该服务，供「分工」页直接选。"""
+    b = body or {}
+    pid = str(b.get("provider") or "")
     try:
-        return {"models": await llm.list_models(settings.override(body or {}))}
+        ms = await llm.list_models(settings.override(b))
+        if pid and ms:
+            from . import caps
+            caps.cache_provider_models(pid, ms)
+        return {"models": ms}
     except Exception as e:  # noqa: BLE001
         return {"models": [], "error": llm.human_reason(str(e)), "detail": str(e)[:300]}
+
+
+@app.post("/api/caps/refresh-models")
+async def post_caps_refresh_models():
+    """后台刷新已接通但尚未缓存模型列表的 OpenAI 兼容服务，拉完返回最新分工状态。"""
+    from . import caps
+    await caps.refresh_all_provider_models()
+    return caps.status()
+
+
+# ---------- 能力中心：分工、服务、本机模型、自主接入 ----------
+@app.get("/api/caps")
+async def get_caps():
+    from . import caps
+    return caps.status()
+
+
+@app.put("/api/caps/slots")
+async def put_caps_slots(body: dict):
+    from . import caps
+    llm.STATUS.update(ok=None, error="")
+    return caps.save_slots(body or {})
+
+
+@app.post("/api/caps/try")
+async def post_caps_try(body: dict):
+    from . import caps
+    return await caps.try_once(str((body or {}).get("target") or ""))
+
+
+@app.get("/api/caps/services/{sid}")
+async def get_caps_service(sid: str):
+    from . import caps
+    try:
+        return caps.service_detail(sid)
+    except caps.CapError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.put("/api/caps/services/{sid}/secrets")
+async def put_caps_service_secrets(sid: str, body: dict):
+    from . import caps
+    from .caps import secrets as cap_secrets
+    vals = (body or {}).get("secrets") if isinstance((body or {}).get("secrets"), dict) else (body or {})
+    cap_secrets.set_service(sid, {str(k): str(v) for k, v in vals.items()})
+    return caps.service_detail(sid)
+
+
+@app.get("/api/caps/adapters/{aid}/code")
+async def get_caps_adapter_code(aid: str):
+    from .caps import adapters
+    try:
+        return adapters.read_code(aid)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(404, str(e)) from e
+
+
+@app.delete("/api/caps/services/{sid}")
+async def delete_caps_service(sid: str):
+    from . import caps
+    from .caps import adapters, secrets as cap_secrets
+    if adapters.get_adapter(sid):
+        adapters.delete_adapter(sid)
+    elif sid == "xfyun-tts":
+        cap_secrets.remove_service("xfyun-tts")
+    elif sid in providers.BY_ID:
+        settings.save({"providers": {sid: None}})
+    return caps.status()
+
+
+@app.post("/api/caps/local/{mid}/install")
+async def post_local_install(mid: str):
+    from .caps import local_models
+    return await local_models.install_model(mid)
+
+
+@app.post("/api/caps/local/{mid}/pause")
+async def post_local_pause(mid: str):
+    from .caps import local_models
+    return local_models.pause_download(mid)
+
+
+@app.delete("/api/caps/local/{mid}")
+async def delete_local_model(mid: str):
+    from .caps import local_models
+    return local_models.remove_model(mid)
+
+
+@app.post("/api/caps/local/ollama/start")
+async def post_local_ollama_start():
+    from .caps import local_models
+    return await local_models.start_ollama()
+
+
+@app.post("/api/caps/discover/{item_id}/adopt")
+async def post_adopt_discovered(item_id: str):
+    from . import caps
+    from .caps import builtin
+    try:
+        r = await builtin.adopt_discovered(item_id)
+        if r.get("service_id") == "xfyun-tts":
+            caps.save_slots({"speak": "xfyun-tts:x6_lingxiaoxuan_pro"})
+        return {**r, "caps": caps.status()}
+    except caps.CapError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/caps/discover/{item_id}/dismiss")
+async def post_dismiss_discovered(item_id: str):
+    from . import caps
+    from .caps import builtin
+    builtin.dismiss_discovered(item_id)
+    return caps.status()
+
+
+@app.post("/api/caps/connect/start")
+async def post_connect_start(body: dict | None = None):
+    from .caps import onboarding
+    return onboarding.start_session(str((body or {}).get("hint_provider") or ""))
+
+
+@app.post("/api/caps/connect/{sid}/send")
+async def post_connect_send(sid: str, body: dict):
+    from .caps import onboarding
+    b = body or {}
+    return await onboarding.send(
+        sid,
+        str(b.get("text") or ""),
+        image_b64=str(b.get("image_b64") or ""),
+        image_mime=str(b.get("image_mime") or "image/png"),
+        confirm_expensive=bool(b.get("confirm_expensive")),
+    )
+
+
+@app.get("/api/chat-media/{name}")
+async def get_chat_media(name: str):
+    """聊天专属媒体（语音条、自拍、小视频）：与工作文件夹产物隔离，存在 SA_DATA_DIR/chat_media/。"""
+    safe = Path(name).name
+    p = (db.DATA_DIR / "chat_media" / safe).resolve()
+    root = (db.DATA_DIR / "chat_media").resolve()
+    if not str(p).startswith(str(root)) or not p.is_file():
+        raise HTTPException(404, "找不到文件")
+    return FileResponse(p)
+
+
+@app.post("/api/chat-media/{name}/reveal")
+async def reveal_chat_media(name: str):
+    safe = Path(name).name
+    p = (db.DATA_DIR / "chat_media" / safe).resolve()
+    root = (db.DATA_DIR / "chat_media").resolve()
+    if not str(p).startswith(str(root)) or not p.is_file():
+        raise HTTPException(404, "找不到文件")
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(p)])
+    return {"ok": True, "path": str(p)}
+
+
+@app.post("/api/chat-media/{name}/copy")
+async def copy_chat_media(name: str):
+    safe = Path(name).name
+    p = (db.DATA_DIR / "chat_media" / safe).resolve()
+    root = (db.DATA_DIR / "chat_media").resolve()
+    if not str(p).startswith(str(root)) or not p.is_file():
+        raise HTTPException(404, "找不到文件")
+    _copy_files_to_clipboard([p])
+    return {"ok": True, "name": p.name}
+
+
+# ---------- 帮我听：会议听写、导入录音、本地知识库 ----------
+@app.get("/api/heard")
+async def api_heard_list(q: str = ""):
+    from . import heard
+    return {
+        "active": heard.active_session(),
+        "interrupted": heard.recover_interrupted(),
+        "sessions": heard.list_sessions(),
+        "hits": heard.search_heard(q) if q.strip() else [],
+        "voiceprints": heard.list_voiceprints(),
+        "root": str(heard.heard_root()),
+    }
+
+
+@app.post("/api/heard/start")
+async def api_heard_start(body: dict | None = None):
+    from . import heard, system_audio
+    b = body or {}
+    mode = str(b.get("mode") or "mic")
+    sess = heard.start_session(
+        str(b.get("title") or ""),
+        mode=mode,
+        local_only=bool(b.get("local_only")),
+    )
+    sys_note = ""
+    if mode == "both":
+        ok, why = await system_audio.start_capture(sess["id"], Path(sess["dir"]))
+        if not ok:
+            sys_note = why
+    return {**sess, "system_audio_note": sys_note}
+
+
+@app.post("/api/heard/{sid}/chunk")
+async def api_heard_chunk(sid: str, file: UploadFile, channel: str = "mic"):
+    from . import heard
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "音频片为空")
+    ext = Path(file.filename or "chunk.webm").suffix or ".webm"
+    try:
+        return await heard.append_chunk(sid, raw, channel=channel, ext=ext)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/heard/{sid}/mark")
+async def api_heard_mark(sid: str, body: dict | None = None):
+    from . import heard
+    b = body or {}
+    cue = heard.mark_cue(sid, int(b.get("index", -1)), str(b.get("note") or ""))
+    return {"ok": cue is not None, "cue": cue}
+
+
+@app.post("/api/heard/{sid}/finish")
+async def api_heard_finish(sid: str, body: dict | None = None):
+    from . import heard, system_audio
+    await system_audio.stop_capture()
+    b = body or {}
+    try:
+        return await heard.finish_session(sid, local_only=b.get("local_only"))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/heard/import")
+async def api_heard_import(file: UploadFile, title: str = "", local_only: bool = False):
+    from . import heard
+    raw = await file.read()
+    if not raw or len(raw) > 200 * 1024 * 1024:
+        raise HTTPException(400, "音视频文件为空或超过 200 MB")
+    try:
+        return await heard.import_media(raw, file.filename or "audio.m4a", title=title, local_only=local_only)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/heard/{sid}")
+async def api_heard_detail(sid: str):
+    from . import heard
+    d = heard.get_session(sid)
+    if not d:
+        raise HTTPException(404, "找不到这场听写记录")
+    return d
+
+
+@app.get("/api/heard/{sid}/audio")
+async def api_heard_audio(sid: str):
+    from . import heard
+    p = heard.audio_path_of(sid)
+    if not p:
+        raise HTTPException(404, "没有保存录音文件")
+    return FileResponse(p)
+
+
+@app.post("/api/heard/{sid}/reveal")
+async def api_heard_reveal(sid: str):
+    from . import heard
+    p = heard.audio_path_of(sid)
+    if p and p.is_file():
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(p)])
+        return {"ok": True, "path": str(p)}
+    d = heard.get_session(sid)
+    folder = Path(str((d or {}).get("folder") or ""))
+    if folder.is_dir():
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(folder)])
+        return {"ok": True, "path": str(folder)}
+    raise HTTPException(404, "找不到这场听写的本地文件")
+
+
+def _build_heard_export(sid: str, what: str) -> tuple[str, str, bytes | None, Path | None]:
+    """构建听写记录导出内容，返回 (filename, media_type, content_bytes, src_file_path)。"""
+    import io
+    import zipfile
+    from . import heard
+
+    d = heard.get_session(sid)
+    if not d:
+        raise HTTPException(404, "找不到这场听写记录")
+    safe_title = re.sub(r'[\\/:*?"<>|\s]+', "_", str(d.get("title") or "会议记录")).strip("_") or "会议记录"
+    folder = Path(str(d.get("folder") or ""))
+
+    def _notes_md() -> str:
+        nf = folder / "纪要.md"
+        if nf.is_file():
+            return nf.read_text("utf-8")
+        lines = [f"# {d['title']} · 会议纪要", "", f"- 时间：{d.get('created_str') or ''}", ""]
+        if d.get("summary"):
+            lines += ["## 摘要", str(d["summary"]), ""]
+        if d.get("decisions"):
+            lines += ["## 决定", *[f"- {x}" for x in d["decisions"]], ""]
+        if d.get("todos"):
+            lines.append("## 待办")
+            for t in d["todos"]:
+                when_s = f"（{t['when']}）" if t.get("when") else ""
+                item = f"{t.get('who') or ''} {t.get('what') or ''} {when_s}".strip()
+                lines.append(f"- {item}")
+            lines.append("")
+        return "\n".join(lines).strip() + "\n"
+
+    def _transcript_md() -> str:
+        tf = folder / "逐字稿.md"
+        if tf.is_file():
+            return tf.read_text("utf-8")
+        lines = [f"# {d['title']} · 逐字稿", ""]
+        for c in d.get("cues") or []:
+            sec = int(float(c.get("start") or 0))
+            ts = f"{sec // 60:02d}:{sec % 60:02d}"
+            lines.append(f"- [{ts}] **{c.get('speaker') or '说话人'}**：{c.get('text') or ''}")
+        return "\n".join(lines).strip() + "\n"
+
+    if what == "notes":
+        return f"{safe_title}-纪要.md", "text/markdown; charset=utf-8", _notes_md().encode("utf-8"), None
+    if what == "transcript":
+        return f"{safe_title}-逐字稿.md", "text/markdown; charset=utf-8", _transcript_md().encode("utf-8"), None
+    if what == "audio":
+        p = heard.audio_path_of(sid)
+        if not p or not p.is_file():
+            raise HTTPException(404, "这场记录没有保存录音文件")
+        return f"{safe_title}{p.suffix or '.wav'}", "application/octet-stream", None, p
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{safe_title}/纪要.md", _notes_md().encode("utf-8"))
+        zf.writestr(f"{safe_title}/逐字稿.md", _transcript_md().encode("utf-8"))
+        p = heard.audio_path_of(sid)
+        if p and p.is_file():
+            zf.write(p, arcname=f"{safe_title}/录音{p.suffix or '.wav'}")
+    return f"{safe_title}.zip", "application/zip", buf.getvalue(), None
+
+
+def _unique_download_path(filename: str) -> Path:
+    dl = Path.home() / "Downloads"
+    dl.mkdir(parents=True, exist_ok=True)
+    base = dl / filename
+    if not base.exists():
+        return base
+    stem, suffix = base.stem, base.suffix
+    for i in range(2, 1000):
+        cand = dl / f"{stem} ({i}){suffix}"
+        if not cand.exists():
+            return cand
+    return dl / f"{stem}_{int(time.time())}{suffix}"
+
+
+@app.get("/api/heard/{sid}/export")
+async def api_heard_export(sid: str, what: str = "bundle"):
+    """导出会议纪要 (.md) / 逐字稿 (.md) / 录音原文件 / 全部打包 (.zip)。"""
+    from urllib.parse import quote
+
+    fname, mtype, raw, src_path = _build_heard_export(sid, what)
+    if src_path is not None:
+        return FileResponse(src_path, filename=fname)
+    return Response(
+        raw or b"",
+        media_type=mtype,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
+    )
+
+
+def _copy_files_to_clipboard(paths: list[Path]) -> None:
+    """把一个或多个本地文件复制到系统剪贴板（macOS 使用原生 NSPasteboard，支持直接 ⌘V 粘贴文件）。"""
+    valid = [str(p.resolve()) for p in paths if p and p.is_file()]
+    if not valid:
+        raise HTTPException(404, "没有可复制的文件")
+    if sys.platform != "darwin":
+        raise HTTPException(400, "当前系统暂不支持直接复制文件到剪贴板，请点访达打开")
+    jxa = (
+        'ObjC.import("AppKit");\n'
+        'ObjC.import("Foundation");\n'
+        'function run(argv) {\n'
+        '  const pb = $.NSPasteboard.generalPasteboard;\n'
+        '  pb.clearContents;\n'
+        '  const urls = $.NSMutableArray.alloc.init;\n'
+        '  for (let i = 0; i < argv.length; i++) {\n'
+        '    urls.addObject($.NSURL.fileURLWithPath(argv[i]));\n'
+        '  }\n'
+        '  if (!pb.writeObjects(urls)) throw new Error("writeObjects failed");\n'
+        '  return "ok";\n'
+        '}\n'
+    )
+    res = subprocess.run(
+        ["osascript", "-l", "JavaScript", "-e", jxa, "--", *valid],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    if res.returncode != 0:
+        raise HTTPException(500, f"复制到剪贴板失败：{(res.stderr or res.stdout).strip()[:160]}")
+
+
+@app.post("/api/heard/{sid}/copy")
+async def api_heard_copy_files(sid: str, body: dict | None = None):
+    """复制会议纪要、逐字稿、录音或全部文件到系统剪贴板。"""
+    from . import heard
+
+    b = body or {}
+    what = str(b.get("what") or "all")
+    d = heard.get_session(sid)
+    if not d:
+        raise HTTPException(404, "找不到这场听写记录")
+    folder = Path(str(d.get("folder") or ""))
+    if not folder.is_dir():
+        folder.mkdir(parents=True, exist_ok=True)
+
+    def _ensure_notes() -> Path:
+        nf = folder / "纪要.md"
+        if not nf.is_file():
+            _, _, raw, _ = _build_heard_export(sid, "notes")
+            nf.write_bytes(raw or b"")
+        return nf
+
+    def _ensure_transcript() -> Path:
+        tf = folder / "逐字稿.md"
+        if not tf.is_file():
+            _, _, raw, _ = _build_heard_export(sid, "transcript")
+            tf.write_bytes(raw or b"")
+        return tf
+
+    paths: list[Path] = []
+    if what == "notes":
+        paths = [_ensure_notes()]
+    elif what == "transcript":
+        paths = [_ensure_transcript()]
+    elif what == "audio":
+        ap = heard.audio_path_of(sid)
+        if not ap or not ap.is_file():
+            raise HTTPException(404, "这场记录没有保存录音文件")
+        paths = [ap]
+    else:
+        paths = [_ensure_notes(), _ensure_transcript()]
+        ap = heard.audio_path_of(sid)
+        if ap and ap.is_file():
+            paths.append(ap)
+
+    _copy_files_to_clipboard(paths)
+    return {"ok": True, "count": len(paths), "files": [p.name for p in paths]}
+
+
+@app.post("/api/heard/{sid}/export")
+async def api_heard_export_save(sid: str, body: dict | None = None):
+    """桌面端安全导出：直接写入 ~/Downloads 并在访达中定位选中，避免 WebView 跳页。"""
+    import shutil
+
+    b = body or {}
+    what = str(b.get("what") or "bundle")
+    reveal = bool(b.get("reveal", True))
+    fname, _mtype, raw, src_path = _build_heard_export(sid, what)
+    dst = _unique_download_path(fname)
+    if src_path is not None:
+        shutil.copy2(src_path, dst)
+    else:
+        dst.write_bytes(raw or b"")
+    if reveal and sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(dst)])
+    return {"ok": True, "name": dst.name, "path": str(dst)}
+
+
+@app.put("/api/heard/{sid}/speaker")
+async def api_heard_rename_speaker(sid: str, body: dict):
+    from . import heard
+    b = body or {}
+    try:
+        return heard.rename_speaker(
+            sid,
+            int(b.get("cue_index", 0)),
+            str(b.get("name") or ""),
+            scope=str(b.get("scope") or "session"),
+        )
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
+@app.delete("/api/heard/{sid}")
+async def api_heard_delete(sid: str):
+    from . import heard
+    try:
+        ok = heard.delete_session(sid)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if not ok:
+        raise HTTPException(404, "找不到这场听写记录")
+    return {"ok": True}
+
+
+@app.delete("/api/heard/voiceprints/{name}")
+async def api_heard_delete_vp(name: str):
+    from . import heard
+    return {"ok": heard.delete_voiceprint(name)}
 
 
 # ---------- SSE ----------
@@ -2166,19 +3133,25 @@ async def _ollama_models() -> list[str]:
 
 @app.get("/api/welcome")
 async def welcome_state():
-    from . import external, soul, switchboard
+    from . import caps, external, soul, switchboard, wechat as _wx
+    from .caps import builtin as _builtin
     y = settings.yip()
     named = soul.named()
     ext = [{"id": e["id"], "name": e["name"], "avatar": e["avatar"], "enabled": e["enabled"],
             "introduction": e["introduction"], "default_on": external.BY_ID[e["id"]].default_on}
            for e in external.list_all() if e["status"] == "ready" and e["installed"]]
     ext.sort(key=lambda e: (not e["default_on"], e["name"]))  # 默认上岗的排前面
+    cap_rows = caps.status().get("rows") or []
     return {
         "show": not y.get("welcomed") and (not settings.configured() or not named),
         "configured": settings.configured(), "named": named, "soul": y["soul"],
         "workspace": str(settings.workspace()), "approval": y["approval"],
         "local": {"switchboard": bool(switchboard.key()), "ollama": await _ollama_models()},
         "externals": ext,
+        "human_presets": soul.HUMAN_PRESETS,
+        "xfyun_ready": _builtin.xfyun_tts_ready()[0],
+        "wechat_connected": bool(_wx.BRIDGE.status().get("connected")),
+        "caps_ready": [{"slot": r["slot"], "title": r["title"], "ok": r["state"] == "ok", "who": r["who"]} for r in cap_rows],
     }
 
 

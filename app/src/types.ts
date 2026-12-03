@@ -118,6 +118,9 @@ export interface Message {
     decision_id?: number;
     unsure?: boolean;
     artifact_id?: number;
+    voice?: { url: string; duration: number };
+    selfie?: { url: string; caption?: string };
+    video?: { url: string; poster?: string; duration?: number };
     final?: boolean;
     files?: number[];
     act?: number; // 这条是哪个判断执行后的回话；改判断后只留最新一条
@@ -335,6 +338,9 @@ export interface ExternalAgent {
   safety_note: string;
   install_hint: string;
   install_cmd: string;
+  login_cmd?: string;
+  /** 没装时那一行：下一步做什么 */
+  next_step?: string;
   enabled: boolean;
   auth_mode: "cli" | "api_key";
   has_key: boolean;
@@ -389,6 +395,27 @@ export interface FeishuConfig {
   error?: string;
 }
 
+export interface WeChatQrState {
+  status: "idle" | "loading" | "wait" | "scanned" | "confirmed" | "expired" | "error";
+  qr_url?: string;
+  qr_image?: string;
+  qrcode?: string;
+  error?: string;
+}
+
+export interface WeChatConfig {
+  enabled?: boolean;
+  paired?: boolean;
+  connected?: boolean;
+  account_id?: string;
+  owner_id?: string;
+  allow_users?: string;
+  push_deliveries?: boolean;
+  push_approvals?: boolean;
+  error?: string;
+  qr?: WeChatQrState;
+}
+
 export interface Soul {
   name: string;
   call_me: string;
@@ -397,6 +424,13 @@ export interface Soul {
   emoji: "none" | "few";
   intro: string;
   proactive: boolean;
+  appearance_kind?: "mascot" | "human";
+  human_preset?: "gentle" | "smart" | "sweet" | "steady_m" | "warm_m" | "bright_m" | "custom";
+  appearance_desc?: string;
+  selfie_on_ask?: boolean;
+  selfie_proactive?: boolean;
+  selfie_on_deliver?: boolean;
+  voice_proactive?: boolean;
 }
 
 export interface Settings {
@@ -412,6 +446,7 @@ export interface Settings {
   sdk_why?: string;
   mail?: MailConfig;
   feishu?: FeishuConfig;
+  wechat?: WeChatConfig;
   presets: Preset[];
   yip: YipSettings;
   configured: boolean;

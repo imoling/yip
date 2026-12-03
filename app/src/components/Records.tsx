@@ -94,6 +94,7 @@ export function Records({ workers }: { workers: Worker[] }) {
         </div>
       </div>
       <div className="pb">
+        <>
         {rows === null && <div className="hempty">正在找…</div>}
         {rows?.length === 0 && (
           <div className="hempty">{!(q || filter) && <Art name="list" size={44} />}{q || filter ? "没找到" : "做完的事会记在这里，正在做的在对话页右栏「进度」里看"}</div>
@@ -113,7 +114,17 @@ export function Records({ workers }: { workers: Worker[] }) {
                       <span className="files">{r.files ? `${r.files} 个文件` : "—"}</span>
                       <span className="time">{time(r.updated_at)}</span>
                     </button>
-                    {open === r.id && <Detail id={r.id} workers={workers} onFile={setFile} />}
+                    {open === r.id && (
+                      <Detail
+                        id={r.id}
+                        workers={workers}
+                        onFile={setFile}
+                        onDeleted={() => {
+                          setOpen("");
+                          setRows((prev) => (prev || []).filter((x) => x.id !== r.id));
+                        }}
+                      />
+                    )}
                   </div>
                 );
               })}
@@ -123,6 +134,7 @@ export function Records({ workers }: { workers: Worker[] }) {
         {rows && rows.length > 0 && more && (
           <button className="btn sm hmore" onClick={() => load(rows[rows.length - 1].updated_at)}>再往前看</button>
         )}
+        </>
       </div>
       {file && <FileSheet a={file} onClose={() => setFile(null)} />}
     </section>
@@ -137,8 +149,10 @@ interface Full {
 }
 
 /** 展开一行：交付时 Yip 说的那句话、各块谁做的、交的文件 */
-function Detail({ id, workers, onFile }: { id: string; workers: Worker[]; onFile: (a: Artifact) => void }) {
+function Detail({ id, workers, onFile, onDeleted }: { id: string; workers: Worker[]; onFile: (a: Artifact) => void; onDeleted: () => void }) {
   const [d, setD] = useState<Full | null>(null);
+  const [sure, setSure] = useState(false);
+  const [err, setErr] = useState("");
   useEffect(() => { api<Full>(`/api/tasks/${id}`).then(setD).catch(() => undefined); }, [id]);
   if (!d) return <div className="rdetail note">正在打开…</div>;
   const fin = [...d.messages].reverse().find((m) => m.role === "assistant" && m.meta?.final);
@@ -146,6 +160,21 @@ function Detail({ id, workers, onFile }: { id: string; workers: Worker[]; onFile
   const files = ids.length ? d.artifacts.filter((a) => ids.includes(a.id)) : d.artifacts.filter((a) => !isNote(a.name, workers));
   const name = (wid: string | null) => workers.find((w) => w.id === wid)?.name || "未派";
   const st = (k: Task) => k.status === "done" ? (k.verdict && !k.verdict.pass ? "有问题没改完" : "交了") : k.status === "failed" ? (k.note || "中断了") : "取消了";
+  async function del() {
+    if (!sure) {
+      setSure(true);
+      window.setTimeout(() => setSure(false), 4000);
+      return;
+    }
+    setErr("");
+    try {
+      await api(`/api/records/${id}`, { method: "DELETE" });
+      onDeleted();
+    } catch (e) {
+      setErr((e as Error).message);
+      setSure(false);
+    }
+  }
   return (
     <div className="rdetail">
       {fin && <p className="said">{fin.content}</p>}
@@ -158,6 +187,13 @@ function Detail({ id, workers, onFile }: { id: string; workers: Worker[]; onFile
         </div>
       ))}
       {files.length > 0 && <div className="rfiles">{files.map((a) => <FileRow key={a.id} a={a} workers={workers} onOpen={onFile} />)}</div>}
+      <div className="rdetail-foot">
+        {err && <span className="note bad">{err}</span>}
+        <span className="sp" />
+        <button type="button" className={`btn sm ${sure ? "danger" : ""}`} onClick={() => void del()}>
+          {sure ? "再点一次确认删除" : "删除记录"}
+        </button>
+      </div>
     </div>
   );
 }

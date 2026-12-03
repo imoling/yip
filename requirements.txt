@@ -22,4 +22,5 @@ pillow
 python-pptx
 pyyaml>=6
 lark-oapi>=1.4
+cryptography>=42
 claude-agent-sdk>=0.2.189  # Claude Code 外部队员（官方 Agent SDK）

@@ -113,7 +113,24 @@ export function History({ name = "Yip", onClose, onOpenFile }: { name?: string; 
                 <div key={r.id} className="hrow">
                   {r.role === "assistant" ? <img className="hav" src={icon} alt="" /> : <span className="hav me"><Icon name="user" size={16} /></span>}
                   <div className="hbody">
-                    <div className="hmeta"><b>{r.role === "assistant" ? name : "我"}</b><span>{hm(r.created_at)}</span></div>
+                    <div className="hmeta">
+                      <b>{r.role === "assistant" ? name : "我"}</b>
+                      <span>{hm(r.created_at)}</span>
+                      <button
+                        type="button"
+                        className="lk hdel"
+                        onClick={async () => {
+                          try {
+                            await api(`/api/messages/${r.id}`, { method: "DELETE" });
+                            setRows((prev) => (prev || []).filter((x) => x.id !== r.id));
+                          } catch {
+                            /* ignore */
+                          }
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
                     {r.content && (
                       <div className="htext sel">
                         {r.role === "assistant" ? <Markdown text={r.content} /> : r.content.trim()}

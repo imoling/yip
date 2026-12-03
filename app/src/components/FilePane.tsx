@@ -6,6 +6,7 @@ import type { Artifact } from "../types";
 import { fileBadge, fileTone } from "../util";
 import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
+import { AudioPlayer, VideoPlayer } from "./MediaPlayer";
 
 export function FilePane({ a, onClose }: { a: Artifact; onClose: () => void }) {
   const [text, setText] = useState<string | null>(null);
@@ -48,9 +49,13 @@ export function FilePane({ a, onClose }: { a: Artifact; onClose: () => void }) {
         <button className="icon-btn" title="在访达中显示" onClick={() => revealFile(a.id)}><Icon name="folder" /></button>
       </div>
       {video ? (
-        <div className="fbody fmedia"><video key={seq} src={viewUrl(a.id, a.name)} controls preload="metadata" /></div>
+        <div className="fbody fmedia">
+          <VideoPlayer key={seq} src={viewUrl(a.id, a.name)} fileHint={a.path} onReveal={() => revealFile(a.id)} />
+        </div>
       ) : audio ? (
-        <div className="fbody fmedia audio"><audio key={seq} src={viewUrl(a.id, a.name)} controls preload="metadata" /></div>
+        <div className="fbody fmedia audio">
+          <AudioPlayer key={seq} src={viewUrl(a.id, a.name)} showRate fileHint={a.path} onReveal={() => revealFile(a.id)} />
+        </div>
       ) : img ? (
         <div className="fbody fimg"><img key={seq} src={`${viewUrl(a.id, a.name)}?t=${a.created_at}`} alt={a.name} /></div>
       ) : web ? (

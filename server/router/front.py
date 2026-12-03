@@ -71,6 +71,9 @@ def pick_job(text: str, jobs: list[dict]) -> dict | None:
 def rule_route(text: str, jobs: list[dict]) -> dict:
     if "【密钥" in text or SETUP.search(text):
         return {"kind": "chat", "source": "rule"}
+    from .. import selfie as _selfie
+    if _selfie.is_self_media_request(text):
+        return {"kind": "chat", "source": "rule"}
     a = recent_automation() if RUN_ONCE.match(text.strip()) else None
     if a:
         return {"kind": "run_auto", "automation": a["id"], "source": "rule"}
@@ -98,8 +101,8 @@ def rule_route(text: str, jobs: list[dict]) -> dict:
 
 
 DECIDE = """你是主人的个人助理 {name}。主人刚说了一句话，你要决定怎么处理，调用且只调用一个工具：
-- reply：闲聊、提问、核实一个事实或价格、问某个平台（京东/淘宝/官网等）有没有卖或怎么买、随口发个网页/公众号链接问里面写了什么、问进度、问文件在哪、问你会什么、问或改你自己的设置——只要主人没有明确要求“写成报告 / 做成表格 / 写代码 / 做网页 / 做 PPT”等交付文件，一律用 reply 自己快速查完直接回答，不要立项派活
-- start_job：一件现在就要动手做并交付产物文件的活（多维深度调研报告、写代码、做网页、做 PPT/Word/Excel、整理多方对照表保存到文件…），和正在做的事不是一回事
+- reply：闲聊、提问、问你在干嘛、要看你自己的自拍/照片/工位照、要录你自己的自拍小视频/动态视频（「给我一段你的自拍视频看看」「拍个视频看看」「发张自拍」「说句话听听」——这些全是你本人的表达，你有 take_selfie / take_selfie_video 工具自己拍，绝不能用 start_job 派给剪辑师或任何队员！）、核实一个事实或价格、问某个平台（京东/淘宝/官网等）有没有卖或怎么买、随口发个网页/公众号链接问里面写了什么、问进度、问文件在哪、问你会什么、问或改你自己的设置、外部队员（Codex、Antigravity、WorkBuddy 这些）装不上或连不上要你看看修好（你有 check_worker / install_worker 工具，自己动手）——只要主人没有明确要求“写成报告 / 做成表格 / 写代码 / 做网页 / 做 PPT / 剪一段项目宣传视频”等外部业务交付文件，一律用 reply 自己快速处理并直接回答，不要立项派活
+- start_job：一件现在就要动手做并交付外部业务产物文件的活（多维深度调研报告、写代码、做网页、做 PPT/Word/Excel、剪辑产品宣传片/课件视频、整理多方对照表保存到文件…），和正在做的事不是一回事；注意：主人要你自己的自拍或自拍视频绝不是 start_job
 - start_goal：主人要长期推进或持续跟进的目标：有期限且跨度超过一周（「3 个月内考下 PMP」「年底前公众号做到 5000 关注」），
   或者要一直坚持、持续盯着（「以后每周帮我盯三家竞品」「坚持每周跑三次步」）。拿不准就当 start_job；只是到点做一件固定的事（每天 8 点播报日程）用 schedule
 - schedule：要你以后到点才做、或按时间反复做的事（每天 / 每个工作日 / 每周几 / 每月几号 / 每隔多久 / 明天几点…）。
@@ -225,6 +228,9 @@ async def route(text: str, *, project_path: str | None = None) -> dict:
     jobs = live_jobs(project_path)
     if memory.explicit(text) or "【密钥" in text:
         return {"kind": "chat", "source": "rule"}
+    from .. import selfie as _selfie
+    if _selfie.is_self_media_request(text):
+        return {"kind": "chat", "source": "rule"}
     if jobs and is_stop(text):
         return {"kind": "stop", "job": pick_job(text, jobs)["id"], "source": "rule"}
     if RUN_ONCE.match(text.strip()) and recent_automation():
@@ -297,6 +303,10 @@ def _tool_status(name: str, args: dict) -> str:
         return f"已弹出登录窗口，等你登录 {args.get('site') or '网站'}"
     if name == "search_history":
         return "正在翻聊天记录"
+    if name == "take_selfie":
+        return "正在自拍…"
+    if name == "take_selfie_video":
+        return "准备录自拍视频…"
     return "正在处理"
 
 
@@ -313,13 +323,17 @@ async def _talk(msgs: list[dict]) -> str:
         "不要叫主人去设置页。key 在对话里显示成【密钥 …】：那是打了码的样子，完整的 key 已经收到，原样传给工具就行，别让主人重发完整的；"
         "改完用一两句话说结果，不要复述 key。"
         "主人给你起名、改称呼、要你换个性格或说话方式时，用 set_persona 改人设卡；纠正你说话或做事的习惯时，用 add_style_rule 记下来。"
+        "主人要看你的自拍、问你在干嘛想看一眼时，直接调 take_selfie 自己拍一张，回话的内容要和工具返回的真实场景对得上；"
+        "主人要看你的自拍视频、动态小视频、重录一段时，直接调 take_selfie_video 在后台开录，然后用自然活人感的一两句话让主人等一会儿，绝不提价格、模型或“没有附件接口”，也绝不贴旧任务视频链接冒充新拍的。"
+        "外部队员装不上、连不上、报错（包括主人贴的报错截图）：先 check_worker 看原因，能装的直接 install_worker，"
+        "装完再 check_worker 确认，好了就 set_worker_on 让它上岗；只有登录、付费账号这类非主人不可的事，才告诉主人在终端跑哪条命令，一次给一条。"
         + soul.onboarding_hint())}
 
     def emit(delta: str) -> None:
         events.publish("chat_stream", {"delta": delta})
 
     try:
-        for _ in range(4):
+        for _ in range(6):  # 修外部队员要查、装、再查、上岗，四步之后还要回话
             r = await llm.chat_tools_stream(msgs, setup.TOOLS, on_delta=emit, timeout=60, temperature=0.5, fast=True)
             calls = r.get("tool_calls") or []
             if not calls:
