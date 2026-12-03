@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-license.svg" alt="Apache-2.0"></a>
-  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version.svg" alt="0.7.0">
+  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version.svg" alt="0.8.0">
   <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-platform.svg" alt="macOS">
 </p>
 
@@ -116,11 +116,40 @@ Skills use the standard `SKILL.md` format. 14 are built in (research reports, of
 
 ![Skill library](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/skills.jpg)
 
-## Personality
+## Persona, Multimodal Expression & First-Person Companion
 
-Yip follows a set of rules for how it talks and works, plus a persona card: its name, what it calls you, its tone (crisp / warm / teasing but kind), your relationship, and whether it uses emoji. Change any of it with one sentence in chat; correct it once and it remembers. You can let it reach out now and then during weekday daytime: at most twice a day, never in the evening or at weekends.
+Yip supports the **mascot (Jasmine)**, **6 built-in face-locked human personas** (3 female, 3 male), and a standalone **Custom persona** (upload your own front/full/side reference photos or AI-generate a 3-view set without modifying built-in presets).
 
-![Settings · Personality](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/soul.jpg)
+- **First-person natural chat & message coalescing**: rich persona profiles keep conversations natural and in-character; rapid back-to-back messages are automatically debounced and merged into a single reply.
+- **Async selfies, selfie videos & voice**: asking for a selfie or short video gets an instant natural reply while generation runs in the background; iFlytek TTS voices sync automatically with persona gender.
+- **Themed media players & custom context menu**: unified light/dark themed audio and video players (video controls appear on hover), plus a native-style right-click menu on chat bubbles to copy, quote, read aloud, copy media files to the clipboard, reveal in Finder, or delete.
+
+![Full-screen Settings · Yip Persona](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/soul-v08.jpg)
+
+## WeChat Remote Chat & Separate PC / Phone Channels
+
+Scan the QR code in **Settings → Remote** to bind the official WeChat bot channel (no public IP or API keys required). Message Yip, assign jobs, approve actions, and receive deliverables or selfies directly from WeChat on your phone.
+
+- **Separate PC / Phone channels**: a clean capsule toggle (`PC | Phone`) in the chat header keeps WeChat remote messages completely isolated from local desktop conversations, with an unread dot indicator.
+- **Automatic sync for approvals & deliverables**: pending approvals, overturn confirmations, and finished files push directly to your phone.
+
+![Settings · Remote Connections](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/remote-v08.jpg)
+
+## Heard: Local Meeting Transcription & Minutes
+
+Promoted to a top-level sidebar view (**`⌘5`**):
+
+- **Offline transcription**: powered by local SenseVoice + VAD, capturing both microphone and system audio (Tencent Meeting, Feishu, etc.) or imported audio/video files.
+- **Click-to-seek playback**: click any transcript sentence to jump straight to that timestamp with live highlighting and `1×–2×` speed control.
+- **One-click clipboard copy & Finder reveal**: copy minutes, transcript, raw audio, or all files straight to the macOS clipboard (`⌘V` anywhere), open in Finder, or delete sessions.
+
+![Heard: themed audio player, meeting minutes, click-to-seek transcript](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/heard-v08.jpg)
+
+## Full-Screen Settings & Model Capability Workbench
+
+Settings is now a 5-module full-screen workspace with auto-save. **Models & Capabilities** pairs an 8-slot capability matrix (Daily / Hard / Hear / Speak / See / Draw / Film / Search) alongside grouped provider chips (**LLMs & Multimodal**, **Voice & Local**, **Web Search**).
+
+![Settings · Models & Capabilities](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/models-v08.jpg)
 
 ## What it can do
 
