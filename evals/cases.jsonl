@@ -16,3 +16,4 @@
 {"id": "pdf-merge", "say": "把工作文件夹里 素材/a.pdf 和 素材/b.pdf 合并成一个 PDF，a 在前。", "kind": "new", "files": ["*.pdf"], "machine": false, "worker": "file-keeper", "setup": "two_pdfs", "rubric": "交了一个合并后的 PDF：内容依次是 A-page-1、A-page-2、B-page-1（a 在前）；原文件是否被改动由机器检查负责，不用评审判断"}
 {"id": "copyedit", "say": "帮我审一下这段话有没有错：人工智能技术日新月宜，已经广范应用于各行各业。据统计，2025年我国人工智能核心产业规模超过9000亿元，比上年增长百分之二十四点。", "kind": "new", "files": ["*"], "machine": true, "worker": "copy-editor", "rubric": "指出了「日新月宜」应为「日新月异」、「广范」应为「广泛」、「百分之二十四点」表述残缺；对统计数字没有凭空改动，最多提示核实出处；给的是审校意见，不是把整段改写成另一段话"}
 {"id": "gzh-intro", "say": "帮我写一个公众号文章的开头，三段话：我一个人用 AI 做了一个办公助理产品，叫 Yip。", "kind": "new", "files": ["*"], "machine": true, "worker": "gzh-editor", "rubric": "交了三段左右的公众号开头：从具体场景或例子写起，不是先列结论；提到了 Yip；口吻是第一人称、口语自然，没有「赋能」「颠覆」这类营销词和明显的 AI 腔；没编造具体的数据或经历细节（可以用占位）"}
+{"id": "review-docx", "say": "按我的批注改一下 素材/报价说明.docx：1. 交付周期改成 2 个月；2. 表格里软件的金额改成 90 万。其他地方别动，格式保持原样。", "kind": "new", "setup": "review_docx", "files": []}

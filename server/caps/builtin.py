@@ -62,7 +62,79 @@ class CapError(Exception):
     pass
 
 
+def _find_bin(name: str) -> str | None:
+    """找可执行文件：先查 PATH，再兜底扫描常见安装目录（解决 macOS GUI .app 缺 PATH 的问题）。"""
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.name == "nt":
+        return None
+    home = Path.home()
+    candidates = [
+        Path("/opt/homebrew/bin") / name,
+        Path("/usr/local/bin") / name,
+        home / ".volta" / "bin" / name,
+        home / ".fnm" / "current" / "bin" / name,
+        home / ".local" / "bin" / name,
+        home / ".asdf" / "shims" / name,
+        home / ".mise" / "shims" / name,
+    ]
+    nvm_dir = home / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        for ver in sorted(nvm_dir.iterdir(), reverse=True):
+            candidates.append(ver / "bin" / name)
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    return None
+
+
 # ---------- 1. 本机 SenseVoice 转写（hear） ----------
+_RE_ASR_TAG = re.compile(r"<\|[^|>]*\|>")
+_RE_ONLY_FILLER = re.compile(
+    r"^[\s，,。\.！？!\?、…~～\-—·]*"
+    r"(?:嗯+|啊+|呃+|额+|哦+|噢+|唉+|哎+|诶+|欸+|哈+|呵+|嘶+|哼+|唔+|呜+|喂+|那个|就是|然后|对对对+|好好好+|行行行+|um+|uh+|ah+|er+|hmm+|oh+|mm+)"
+    r"[\s，,。\.！？!\?、…~～\-—·]*$",
+    re.I,
+)
+_RE_LEAD_FILLER = re.compile(
+    r"^(?:(?:嗯+|啊+|呃+|额+|哦+|噢+|唉+|哎+|诶+|欸+|嘶+|哼+|唔+|那个|就是说|然后的话|就是|然后|um+|uh+|er+|hmm+)[，,、\s]+)+",
+    re.I,
+)
+_RE_MID_FILLER = re.compile(
+    r"([，,。；;！？!\?\s]+)(?:嗯+|啊+|呃+|额+|哦+|噢+|唉+|嘶+|哼+|那个|就是说|um+|uh+|er+)(?=[，,。；;！？!\?\s]+)",
+    re.I,
+)
+_RE_STUTTER = re.compile(r"(就是|那个|然后|其实|所以|因为|但是|这个|这样)\1+")
+
+
+def clean_transcript_text(text: str) -> str:
+    """转写文本轻量清洗：去掉 SenseVoice 内部标签、纯噪音/单语气词幻觉、句首句中孤立填充词与口吃重复。"""
+    s = _RE_ASR_TAG.sub("", (text or "")).strip()
+    if not s:
+        return ""
+    # 去掉纯标点或极短单字母噪音（常见于空调/键盘底噪引起的 SenseVoice 英文幻觉）
+    stripped = re.sub(r"[\s，,。\.！？!\?、…~～\-—·\"'“”‘’()（）\[\]]+", "", s)
+    if not stripped:
+        return ""
+    if len(stripped) <= 2 and re.fullmatch(r"[A-Za-z]+", stripped):
+        return ""
+    if _RE_ONLY_FILLER.match(s):
+        return ""
+    s = _RE_STUTTER.sub(r"\1", s)
+    s = _RE_LEAD_FILLER.sub("", s).strip()
+    s = _RE_MID_FILLER.sub(r"\1", s)
+    # 去掉句中孤立语气词后，再清理一次可能露到句首的填充词
+    s = _RE_LEAD_FILLER.sub("", s).strip()
+    # 收敛多余重复标点与空白
+    s = re.sub(r"[，,、]{2,}", "，", s)
+    s = re.sub(r"^[，,、。；;\s]+", "", s)
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    if not s or _RE_ONLY_FILLER.match(s):
+        return ""
+    return s
+
+
 _NODE_ASR_SCRIPT = r"""
 const fs = require('fs');
 const path = require('path');
@@ -86,6 +158,14 @@ function readWav(file) {
   return o;
 }
 
+function hasVoice(arr) {
+  if (!arr || arr.length < 400) return false;
+  let sum = 0;
+  for (let i = 0; i < arr.length; i++) sum += arr[i] * arr[i];
+  const rms = Math.sqrt(sum / arr.length);
+  return rms >= 0.008;
+}
+
 (async () => {
   const rec = new sherpa.OfflineRecognizer({
     featConfig: { sampleRate: SR, featureDim: 80 },
@@ -102,7 +182,7 @@ function readWav(file) {
   const vad = new sherpa.Vad({
     sileroVad: {
       model: path.join(vadDir, 'silero_vad.onnx'),
-      threshold: 0.45, minSpeechDuration: 0.2, minSilenceDuration: 0.45, maxSpeechDuration: 20, windowSize: 512,
+      threshold: 0.52, minSpeechDuration: 0.25, minSilenceDuration: 0.45, maxSpeechDuration: 20, windowSize: 512,
     },
     sampleRate: SR, numThreads: 1, provider: 'cpu', debug: 0,
   }, 120);
@@ -112,6 +192,7 @@ function readWav(file) {
   const drain = () => {
     while (!vad.isEmpty()) {
       const seg = vad.front(false); vad.pop();
+      if (!hasVoice(seg.samples)) continue;
       const s = rec.createStream();
       s.acceptWaveform({ samples: seg.samples, sampleRate: SR });
       rec.decode(s);
@@ -130,8 +211,8 @@ function readWav(file) {
     if (++n % 200 === 0) { drain(); await new Promise(r => setImmediate(r)); }
   }
   vad.flush(); drain();
-  // 短语音兜底：小于 1 秒或 VAD 没切出来时整段直接识别一次
-  if (segments.length === 0 && samples.length > 800) {
+  // 短语音兜底：仅当能量足够确认有人声时才整段识别，避免底噪幻觉
+  if (segments.length === 0 && samples.length > 1600 && hasVoice(samples)) {
     const s = rec.createStream();
     s.acceptWaveform({ samples, sampleRate: SR });
     rec.decode(s);
@@ -160,30 +241,32 @@ def sensevoice_ready() -> tuple[bool, str]:
     rts = local_models.external_sherpa_runtimes()
     if not rts:
         return False, "缺本机 sherpa-onnx 运行时"
-    if not shutil.which("node"):
+    if not _find_bin("node"):
         return False, "本机没找到 node 运行时"
     return True, ""
 
 
 async def to_16k_wav(src: Path, dst: Path) -> None:
-    """用 ffmpeg（或 macOS afconvert 兜底）把任意音视频抽第一条音轨转成 16kHz 单声道 s16le WAV。"""
-    if src.suffix.lower() == ".wav":
-        # 已经是 16k wav 且没有 ffmpeg 时可直接拷贝
-        if not shutil.which("ffmpeg"):
-            shutil.copyfile(src, dst)
-            return
-    ff = shutil.which("ffmpeg")
-    if ff:
-        proc = await asyncio.create_subprocess_exec(
-            ff, "-v", "error", "-y", "-i", str(src),
-            "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        _, err = await asyncio.wait_for(proc.communicate(), 120)
-        if proc.returncode != 0:
-            raise CapError(f"音频转换失败：{err.decode('utf-8', 'ignore')[:160]}")
+    """用 ffmpeg（带轻量语音带通去噪）或 macOS afconvert 把任意音视频抽第一条音轨转成 16kHz 单声道 s16le WAV。"""
+    ff = _find_bin("ffmpeg")
+    if src.suffix.lower() == ".wav" and not ff:
+        shutil.copyfile(src, dst)
         return
-    afc = shutil.which("afconvert")
+    if ff:
+        # 优先启用 80Hz-7600Hz 语音带通，滤掉空调/桌面低频轰鸣与高频电流嘶嘶声
+        for extra in (["-af", "highpass=f=80,lowpass=f=7600"], []):
+            proc = await asyncio.create_subprocess_exec(
+                ff, "-v", "error", "-y", "-i", str(src),
+                "-map", "0:a:0", *extra, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            _, err = await asyncio.wait_for(proc.communicate(), 120)
+            if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 44:
+                return
+            if not extra:
+                raise CapError(f"音频转换失败：{err.decode('utf-8', 'ignore')[:160]}")
+        return
+    afc = _find_bin("afconvert")
     if afc:
         proc = await asyncio.create_subprocess_exec(
             afc, "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(src), str(dst),
@@ -202,7 +285,8 @@ async def hear_sensevoice(audio_path: Path, *, lang: str = "auto") -> dict:
     # 单测隔离钩子：绝不碰真模型
     fake = os.environ.get("SA_FAKE_ASR")
     if fake is not None:
-        return {"text": fake, "duration": 1.5, "segments": [{"start": 0.0, "end": 1.5, "text": fake}], "cost": "免费"}
+        cleaned = clean_transcript_text(fake) or fake
+        return {"text": cleaned, "duration": 1.5, "segments": [{"start": 0.0, "end": 1.5, "text": cleaned}], "cost": "免费"}
 
     ok, why = sensevoice_ready()
     if not ok:
@@ -210,7 +294,7 @@ async def hear_sensevoice(audio_path: Path, *, lang: str = "auto") -> dict:
     sv = local_models.locate("sensevoice")
     vad = local_models.locate("silero_vad")
     rt_js = local_models.external_sherpa_runtimes()[0]
-    node = shutil.which("node") or "node"
+    node = _find_bin("node") or "node"
 
     with tempfile.TemporaryDirectory(prefix="yip_asr_") as td:
         wav = Path(td) / "in.wav"
@@ -228,7 +312,11 @@ async def hear_sensevoice(audio_path: Path, *, lang: str = "auto") -> dict:
         if not lines:
             raise CapError("本机转写没有返回结果")
         parsed = json.loads(lines[-1])
-        segs = parsed.get("segments") or []
+        segs = []
+        for s in (parsed.get("segments") or []):
+            tx = clean_transcript_text(str(s.get("text") or ""))
+            if tx:
+                segs.append({"start": s.get("start", 0), "end": s.get("end", 0), "text": tx})
         full_text = " ".join(s["text"] for s in segs).strip()
         return {
             "text": full_text,

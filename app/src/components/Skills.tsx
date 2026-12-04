@@ -13,16 +13,21 @@ import { Sheet } from "./Sheet";
 type Init = { id?: string; name: string; description: string; body: string };
 type Modal = { k: "new"; init?: Init } | { k: "draft" } | { k: "install" } | { k: "host" } | { k: "view"; s: GlobalSkill } | null;
 const FROM: Record<string, string> = { builtin: "内置", global: "我装的" };
+let cachedSkills: GlobalSkill[] | null = null;
 
 export function Skills({ workers, configured }: { workers: Worker[]; configured: boolean }) {
-  const [list, setList] = useState<GlobalSkill[]>([]);
+  const [list, setList] = useState<GlobalSkill[] | null>(cachedSkills);
   const [modal, setModal] = useState<Modal>(null);
   const [note, setNote] = useState({ cls: "", text: "" });
-  const load = () => api<GlobalSkill[]>("/api/skills").then(setList);
+  const load = () => api<GlobalSkill[]>("/api/skills").then((rows) => {
+    cachedSkills = rows;
+    setList(rows);
+  });
   useEffect(() => { load(); }, []);
-  const builtin = list.filter((s) => s.source === "builtin");
-  const mine = list.filter((s) => s.source === "global");
-  const own = list.filter((s) => !FROM[s.source]);
+  const items = list || [];
+  const builtin = items.filter((s) => s.source === "builtin");
+  const mine = items.filter((s) => s.source === "global");
+  const own = items.filter((s) => !FROM[s.source]);
 
   const card = (s: GlobalSkill) => {
     const us = workers.filter((w) => s.users?.includes(w.id));
@@ -57,25 +62,29 @@ export function Skills({ workers, configured }: { workers: Worker[]; configured:
         <button className="btn" onClick={() => setModal({ k: "install" })}>装技能</button>
       </div>
       <div className="pb">
-        <div className="sec-t">我装的</div>
-        {mine.length === 0 ? (
-          <div className="empty-sk">
-            <Art name="skill" size={40} />
-            <b>还没装自己的技能</b>
-            <ul>
-              <li><Icon name="folder" size={14} />Claude Code、Hermes 的技能文件夹直接装</li>
-              <li><Icon name="link" size={14} />GitHub 链接、zip 也行</li>
-              <li><Icon name="chat" size={14} />或者跟 Yip 说「把 ~/.claude/skills 里的 xx 装上」</li>
-            </ul>
-            <div className="acts">
-              <button className="btn sm p" onClick={() => setModal({ k: "install" })}>装技能</button>
-              <button className="btn sm" disabled={!configured} onClick={() => setModal({ k: "draft" })}>一句话新建</button>
-            </div>
-          </div>
-        ) : <div className="cards">{mine.map(card)}</div>}
-        <div className="sec-t">内置</div>
-        <div className="cards">{builtin.map(card)}</div>
-        {own.length > 0 && <><div className="sec-t">队员包里带的</div><div className="cards">{own.map(card)}</div></>}
+        {list !== null && (
+          <>
+            <div className="sec-t">我装的</div>
+            {mine.length === 0 ? (
+              <div className="empty-sk">
+                <Art name="skill" size={40} />
+                <b>还没装自己的技能</b>
+                <ul>
+                  <li><Icon name="folder" size={14} />Claude Code、Hermes 的技能文件夹直接装</li>
+                  <li><Icon name="link" size={14} />GitHub 链接、zip 也行</li>
+                  <li><Icon name="chat" size={14} />或者跟 Yip 说「把 ~/.claude/skills 里的 xx 装上」</li>
+                </ul>
+                <div className="acts">
+                  <button className="btn sm p" onClick={() => setModal({ k: "install" })}>装技能</button>
+                  <button className="btn sm" disabled={!configured} onClick={() => setModal({ k: "draft" })}>一句话新建</button>
+                </div>
+              </div>
+            ) : <div className="cards">{mine.map(card)}</div>}
+            <div className="sec-t">内置</div>
+            <div className="cards">{builtin.map(card)}</div>
+            {own.length > 0 && <><div className="sec-t">队员包里带的</div><div className="cards">{own.map(card)}</div></>}
+          </>
+        )}
       </div>
       {modal?.k === "install" && <Install onClose={() => setModal(null)} onDone={(names) => { setModal(null); setNote({ cls: "ok", text: `已装好：${names.join("、")}` }); load(); }} />}
       {modal?.k === "host" && <HostImport onClose={() => setModal(null)} onLinked={(name) => { setNote({ cls: "ok", text: `已引入：${name}` }); load(); }} />}

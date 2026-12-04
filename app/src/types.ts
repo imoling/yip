@@ -283,6 +283,16 @@ export interface StarterPack {
   when?: string;
 }
 
+export interface ResidentCtx {
+  worker_id: string;
+  worker_name: string;
+  turns: number;
+  tokens: number;
+  level: "ok" | "warm" | "high";
+  can_compact: boolean;
+  compacted: boolean;
+}
+
 export interface AppState {
   jobs: Job[];
   messages: Message[];
@@ -299,6 +309,7 @@ export interface AppState {
   avatar?: string;
   goals?: Goal[];
   projects?: ProjectSummary[];
+  resident_ctx?: ResidentCtx | null;
 }
 
 export interface Skill {

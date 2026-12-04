@@ -252,3 +252,147 @@ def set_model(pp: str, model: str) -> str:
     db.ex("UPDATE projects SET resident_model=? WHERE path=?", (model.strip()[:120], pp))
     events.publish("project_updated", {"path": pp})
     return model.strip()
+
+
+# 驻场上下文水位阈值：轮次或 token 任一触发即提示可压缩接力
+COMPACT_WARN_TURNS = 10
+COMPACT_HIGH_TURNS = 18
+COMPACT_WARN_TOKENS = 120_000
+COMPACT_HIGH_TOKENS = 220_000
+
+
+def context_status(pp: str, wid: str = "") -> dict | None:
+    """当前项目当前驻场队员的上下文水位，供界面温和提示或触发压缩。"""
+    if not pp:
+        return None
+    target_wid = wid or choice(pp, project.project_kind(pp))
+    if not target_wid or target_wid == YIP:
+        return None
+    card = registry.get(target_wid)
+    if not card:
+        return None
+    cur = (active(pp, target_wid) or [None])[0]
+    if not cur:
+        return {"worker_id": target_wid, "worker_name": card.name, "turns": 0, "tokens": 0,
+                "level": "ok", "can_compact": False, "compacted": False}
+    kid = kid_of(cur) or {}
+    compact_at = int(kid.get("compact_at") or 0)
+    done_turns = [t for t in turns(cur["id"]) if t.get("reply") and int(t.get("done_at") or t["at"]) > compact_at]
+    n_turns = len(done_turns)
+    tokens = int(kid.get("tokens_used") or 0)
+    if n_turns >= COMPACT_HIGH_TURNS or tokens >= COMPACT_HIGH_TOKENS:
+        level = "high"
+    elif n_turns >= COMPACT_WARN_TURNS or tokens >= COMPACT_WARN_TOKENS:
+        level = "warm"
+    else:
+        level = "ok"
+    return {
+        "worker_id": target_wid,
+        "worker_name": card.name,
+        "turns": n_turns,
+        "tokens": tokens,
+        "level": level,
+        "can_compact": n_turns >= 2,
+        "compacted": compact_at > 0,
+    }
+
+
+def _fallback_compact_summary(rows: list[dict], *, prev_note: str = "", focus: str = "") -> str:
+    """没配日常模型或调用失败时的规则摘要：保留关键轮次与改动文件。"""
+    parts: list[str] = []
+    if focus:
+        parts.append(f"重点保留：{focus}")
+    if prev_note:
+        parts.append("前序压缩摘要：\n" + prev_note[:600])
+    files: list[str] = []
+    seen: set[str] = set()
+    for t in rows:
+        for f in t.get("files") or []:
+            if f not in seen:
+                seen.add(f)
+                files.append(f)
+    if files:
+        parts.append("涉及改动文件：" + "、".join(files[:20]))
+    lines = []
+    for t in rows[-8:]:
+        lines.append(f"- 主人：{t['ask'].strip()[:220]}\n  结论：{(t.get('reply') or '').strip()[:320]}")
+    if lines:
+        parts.append("近期轮次要点：\n" + "\n".join(lines))
+    return "\n\n".join(parts)[:1800]
+
+
+async def _summarize_turns(rows: list[dict], *, prev_note: str = "", focus: str = "") -> str:
+    """把多轮驻场对话浓缩成接力摘要，供新会话轻装接着做。"""
+    from . import llm
+
+    if not llm.configured():
+        return _fallback_compact_summary(rows, prev_note=prev_note, focus=focus)
+    transcript_lines = []
+    for idx, t in enumerate(rows[-20:], 1):
+        files = "、".join((t.get("files") or [])[:10])
+        transcript_lines.append(
+            f"第 {idx} 轮\n主人：{t['ask'].strip()[:400]}\n队员：{(t.get('reply') or '').strip()[:600]}"
+            + (f"\n改动文件：{files}" if files else "")
+        )
+    prompt = "\n\n".join(filter(None, [
+        f"此前已压缩过一次的摘要：\n{prev_note[:800]}" if prev_note else "",
+        "最近对话记录：\n" + "\n\n".join(transcript_lines),
+        f"主人特别指定要保留的重点：{focus}" if focus else "",
+    ]))
+    sys_msg = (
+        "把上面这段项目驻场对话浓缩成一份给下一段新会话接力的简体中文交接摘要，控制在 800 字以内。"
+        "分四小点：1) 当前目标与背景；2) 已完成与已确认结论；3) 涉及的关键文件与路径；4) 约束条件与未完成的下一步。"
+        "只保留事实、路径、命令和结论，不要寒暄。"
+    )
+    try:
+        out = await llm.chat(
+            [{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
+            fast=True, json_mode=False, timeout=18,
+        )
+        cleaned = (out or "").strip()
+        if cleaned:
+            return cleaned[:1800]
+    except Exception:  # noqa: BLE001
+        pass
+    return _fallback_compact_summary(rows, prev_note=prev_note, focus=focus)
+
+
+async def compact(pp: str, *, wid: str = "", focus: str = "", auto: bool = False) -> dict:
+    """压缩驻场上下文：把历史提炼成交接摘要，关掉外部队员旧会话，下一轮用干净新会话无感接力。"""
+    from . import worker_acp
+
+    if not pp:
+        raise ValueError("请先打开一个项目")
+    target_wid = wid or choice(pp, project.project_kind(pp))
+    if not target_wid or target_wid == YIP:
+        raise ValueError("当前是 Yip 派活模式，请先选一个驻场队员再压缩")
+    card = registry.get(target_wid)
+    who = card.name if card else target_wid
+    cur = (active(pp, target_wid) or [None])[0]
+    kid = kid_of(cur) if cur else None
+    if not cur or not kid:
+        return {"ok": False, "reason": f"{who} 还没有开始驻场对话，无需压缩"}
+    if not auto and kid["status"] not in db.TERMINAL:
+        raise ValueError(f"{who} 正在干活，等这一轮做完再压缩")
+
+    compact_at = int(kid.get("compact_at") or 0)
+    recent = [t for t in turns(cur["id"]) if t.get("reply") and int(t.get("done_at") or t["at"]) > compact_at]
+    if not recent and not kid.get("ext_session") and not auto:
+        return {"ok": False, "reason": "当前上下文很轻，还不需要压缩"}
+
+    prev_note = str(kid.get("handoff_note") or "").strip()
+    summary = await _summarize_turns(recent, prev_note=prev_note, focus=focus) if (recent or prev_note) else ""
+    await worker_acp.close_session(kid["id"])
+    now = db.now()
+    db.update("tasks", kid["id"], ext_session="", tokens_used=0, handoff_note=summary, compact_at=now)
+    events.task_changed(cur["id"])
+
+    if recent:
+        asyncio.create_task(project.evolve_context_bg(
+            pp,
+            goal="\n".join(t["ask"][:200] for t in recent[-6:]),
+            result=summary[:800],
+            decisions=[],
+        ))
+
+    return {"ok": True, "worker_id": target_wid, "worker_name": who, "turns": len(recent), "summary": summary}

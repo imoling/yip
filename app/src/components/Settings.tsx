@@ -924,10 +924,14 @@ function WeChatCard({ cfg, onSaved, onFlash }: {
   }
 
   async function disconnect() {
-    const r = await api<WeChatConfig>("/api/settings/wechat", { method: "DELETE" });
-    setSt(r);
-    setNote({ cls: "", text: "已断开微信绑定" });
-    onSaved();
+    try {
+      const r = await api<WeChatConfig>("/api/settings/wechat", { method: "DELETE" });
+      setSt(r);
+      setNote({ cls: "", text: "已解除绑定，要再连扫码即可" });
+      onSaved();
+    } catch (e) {
+      setNote({ cls: "bad", text: `解除绑定失败：${(e as Error).message}` });
+    }
   }
 
   const showQrBox = qrStatus === "loading" || qrStatus === "wait" || qrStatus === "scanned" || qrStatus === "expired" || qrStatus === "error";

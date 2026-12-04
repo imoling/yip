@@ -1,6 +1,6 @@
 [package]
 name = "iml-yip"
-version = "0.8.0"
+version = "0.9.0"
 description = "iML Yip 桌面壳"
 authors = ["imoling <imoling.cn@gmail.com>"]
 license = "Apache-2.0"

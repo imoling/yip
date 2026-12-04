@@ -2,8 +2,8 @@
 // 目录工作台（v10 定稿）：
 // 左栏「项目切换 + 单色文件树」· 中间 C 位「小队调度与对话执行流」· 右栏「按需展开的多页签辅栏工作台（文件/终端/原型/上下文）」。
 // 同时内置项目上下文自动抽取（/init）与执行后自演进沉淀（Self-Improving）。
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, BASE, rawUrl } from "../api";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, rawUrl } from "../api";
 import { pickFolder } from "../tauri";
 import { useTaskStream } from "../store";
 import type {
@@ -17,11 +17,18 @@ import { ContinueCard, KindIcon, Tile, TileNew, kindImg } from "./Tiles";
 import { avatarOf } from "./Avatar";
 import { Composer, type ComposerHandle } from "./Composer";
 import { Icon } from "./Icon";
-import { Markdown } from "./Markdown";
 import { CopyBtn } from "./Copy";
 import { MessageRow, Receipt, Say, type Ctx } from "./Messages";
-import { StudioTerminal } from "./StudioTerminal";
+// 终端（xterm）和富文本编辑器（Tiptap）只在用到时才加载，首屏不背这几百 KB
+const StudioTerminal = lazy(() => import("./StudioTerminal").then((m) => ({ default: m.StudioTerminal })));
 import { Tray } from "./Tray";
+const RichMarkdownEditor = lazy(() => import("./RichMarkdownEditor").then((m) => ({ default: m.RichMarkdownEditor })));
+import { AnnotationComposer, AnnotationPanel, EditorContextMenu, type DocAnnotation, type EditorMenuState } from "./AnnotationDrawer";
+import { OfficeView } from "./OfficeView";
+import { PdfView } from "./PdfView";
+import { ReviewMode } from "./ReviewMode";
+
+type AnnSel = { quote: string; anchor: string; before?: string; after?: string };
 
 interface Props {
   workers: Worker[];
@@ -29,6 +36,7 @@ interface Props {
   recentProjects: ProjectSummary[];
   connectors: number;
   fsTick: number;
+  fileTick: number;
   initialPath?: string | null;
   onConsumeInitial?: () => void;
   onConnectors: () => void;
@@ -85,6 +93,62 @@ function parseSrt(raw: string): SrtCue[] {
   return cues;
 }
 
+interface DroppedItem {
+  file: File;
+  rel: string;
+}
+
+interface FsEntryLike {
+  isFile?: boolean;
+  isDirectory?: boolean;
+  name: string;
+  file?: (ok: (f: File) => void, err?: (e: unknown) => void) => void;
+  createReader?: () => { readEntries: (ok: (entries: FsEntryLike[]) => void, err?: (e: unknown) => void) => void };
+}
+
+/** 从 DataTransfer 递归提取拖入的文件与文件夹（保留目录层级） */
+async function extractDroppedFiles(dt: DataTransfer): Promise<DroppedItem[]> {
+  const out: DroppedItem[] = [];
+  const walk = async (entry: FsEntryLike, prefix: string): Promise<void> => {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isFile && entry.file) {
+      const f = await new Promise<File | null>((res) => entry.file!((file) => res(file), () => res(null)));
+      if (f) out.push({ file: f, rel });
+      return;
+    }
+    if (entry.isDirectory && entry.createReader) {
+      const reader = entry.createReader();
+      while (true) {
+        const batch = await new Promise<FsEntryLike[]>((res) => reader.readEntries((list) => res(list), () => res([])));
+        if (!batch.length) break;
+        for (const child of batch) await walk(child, rel);
+      }
+    }
+  };
+
+  const items = Array.from(dt.items || []);
+  const entries: FsEntryLike[] = [];
+  for (const it of items) {
+    const raw = (it as unknown as { webkitGetAsEntry?: () => FsEntryLike | null }).webkitGetAsEntry?.();
+    if (raw) entries.push(raw);
+  }
+  if (entries.length > 0) {
+    for (const entry of entries) await walk(entry, "");
+  }
+  if (out.length === 0 && dt.files.length > 0) {
+    for (const file of Array.from(dt.files)) {
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      out.push({ file, rel });
+    }
+  }
+  return out;
+}
+
+function parentDir(rel: string): string {
+  const idx = rel.lastIndexOf("/");
+  return idx > 0 ? rel.slice(0, idx) : "";
+}
+
 /** 14px 单色细线文件图标 */
 function FileLineIcon({ kind, dir, open }: { kind?: string; dir?: boolean; open?: boolean }) {
   if (dir) {
@@ -136,7 +200,6 @@ export function Studio(p: Props) {
   const [dirty, setDirty] = useState<CodeChange[]>([]);
   const [switcher, setSwitcher] = useState(false);
   const [ctxBump, setCtxBump] = useState(0);
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [goals, setGoals] = useState<Goal[]>([]);
   const [leftMode, setLeftMode] = useState<"path" | "files">("path");
   const [goalMenu, setGoalMenu] = useState(false);
@@ -144,7 +207,17 @@ export function Studio(p: Props) {
   const [newProj, setNewProj] = useState(false);
   const [banner, setBanner] = useState<string | null>(null); // 第一次打开、自动认的类型：顶上一条横幅能改
   const [termOpen, setTermOpen] = useState(false); // 终端从右栏底部升起
+  const [termSubDir, setTermSubDir] = useState(""); // 右键子文件夹「在终端中打开」时的目录
   const [prevTab, setPrevTab] = useState<WbTab>("file"); // 看上下文前在哪个页签
+  const [dropTarget, setDropTarget] = useState<string | null>(null); // null 未拖；"" 根目录；其他为子文件夹 rel
+  const [pasteDir, setPasteDir] = useState<string>(""); // 最近在目录树点选的目标目录（⌘V 粘贴落点）
+  const [importing, setImporting] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const [treeMenu, setTreeMenu] = useState<{ x: number; y: number; node: TreeNode | null } | null>(null);
+  const [renaming, setRenaming] = useState<{ rel: string; val: string } | null>(null);
+  const [creatingDir, setCreatingDir] = useState<{ parent: string; val: string } | null>(null);
+  const treeRef = useRef<HTMLDivElement>(null);
+  const pasteHandledRef = useRef(0);
 
   const loadGoals = useCallback(() => { api<Goal[]>("/api/goals").then(setGoals).catch(() => {}); }, []);
   useEffect(() => {
@@ -197,6 +270,81 @@ export function Studio(p: Props) {
     setSubs((old) => Object.fromEntries(keep.filter((rel) => old[rel]).map((rel) => [rel, old[rel]])));
     keep.forEach((rel) => loadSub(dirPath, rel));
   }, [loadSub]);
+
+  const refreshAfterImport = useCallback(async (dirPath: string, targetDir: string) => {
+    if (targetDir) {
+      // 展开目标目录及其每一级父目录，让新放入的文件直接可见
+      const parts = targetDir.split("/").filter(Boolean);
+      const expand: Record<string, boolean> = {};
+      parts.forEach((_, i) => { expand[parts.slice(0, i + 1).join("/")] = true; });
+      setOpenDirs((d) => ({ ...d, ...expand }));
+      await loadTree(dirPath);
+      loadSub(dirPath, targetDir);
+    } else {
+      await loadTree(dirPath);
+    }
+  }, [loadTree, loadSub]);
+
+  const importEntries = useCallback(async (items: DroppedItem[], targetDir: string) => {
+    if (!curPath || items.length === 0 || importing) return;
+    setErr("");
+    setImporting(true);
+    try {
+      const fd = new FormData();
+      fd.append("path", curPath);
+      fd.append("target_dir", targetDir);
+      for (const it of items) {
+        fd.append("files", it.file, it.file.name || "未命名文件");
+        fd.append("rels", it.rel || it.file.name || "未命名文件");
+      }
+      await api("/api/projects/import", { method: "POST", body: fd });
+      await refreshAfterImport(curPath, targetDir);
+    } catch (e) {
+      setErr(`放入文件失败：${(e as Error).message}`);
+    } finally {
+      setImporting(false);
+    }
+  }, [curPath, importing, refreshAfterImport]);
+
+  const dropFilesInto = useCallback(async (targetDir: string, dt: DataTransfer) => {
+    setDropTarget(null);
+    const items = await extractDroppedFiles(dt);
+    if (items.length === 0) return;
+    await importEntries(items, targetDir);
+  }, [importEntries]);
+
+  const pasteIntoTree = useCallback(async (targetDir: string, dt?: DataTransfer | null) => {
+    if (!curPath || importing) return;
+    setErr("");
+    setImporting(true);
+    try {
+      const res = await api<{ items: unknown[]; empty?: boolean }>("/api/projects/paste", {
+        body: { path: curPath, target_dir: targetDir },
+      });
+      if (res.items && res.items.length > 0) {
+        await refreshAfterImport(curPath, targetDir);
+        return;
+      }
+      // 系统剪贴板里不是访达文件路径时，回退到网页剪贴板里的文件（例如截图）
+      const files = dt ? Array.from(dt.files || []) : [];
+      if (files.length > 0) {
+        const fd = new FormData();
+        fd.append("path", curPath);
+        fd.append("target_dir", targetDir);
+        for (const f of files) {
+          const nm = f.name || "粘贴的图片.png";
+          fd.append("files", f, nm);
+          fd.append("rels", nm);
+        }
+        await api("/api/projects/import", { method: "POST", body: fd });
+        await refreshAfterImport(curPath, targetDir);
+      }
+    } catch (e) {
+      setErr(`复制文件失败：${(e as Error).message}`);
+    } finally {
+      setImporting(false);
+    }
+  }, [curPath, importing, refreshAfterImport]);
 
   /** 在右侧辅栏打开指定页签 */
   const openWorkbench = useCallback((tab: WbTab, fileRel?: string) => {
@@ -333,24 +481,124 @@ export function Studio(p: Props) {
       } else if (e.shiftKey && k === "m") {
         e.preventDefault();
         openWorkbench("context");
+      } else if (!e.shiftKey && k === "v" && curPath && leftOpen) {
+        const active = document.activeElement as HTMLElement | null;
+        const inEditable = !!active && (
+          active.tagName === "INPUT"
+          || active.tagName === "TEXTAREA"
+          || active.tagName === "SELECT"
+          || active.isContentEditable
+          || !!active.closest(".xterm")
+        );
+        if (!inEditable) {
+          const stamp = Date.now();
+          window.setTimeout(() => {
+            if (pasteHandledRef.current >= stamp) return;
+            pasteIntoTree(pasteDir);
+          }, 50);
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pickNativeFolder, rightOpen, termOpen, wbTab, openWorkbench, openRel, project?.primary_file]);
+  }, [pickNativeFolder, rightOpen, termOpen, wbTab, openWorkbench, openRel, project?.primary_file, curPath, leftOpen, pasteDir, pasteIntoTree]);
+
+  useEffect(() => {
+    setPasteDir("");
+    setDropTarget(null);
+    setTreeMenu(null);
+    setRenaming(null);
+    setCreatingDir(null);
+    setTermSubDir("");
+  }, [curPath]);
+
+  const commitRename = useCallback(async () => {
+    if (!renaming || !curPath) return;
+    const { rel, val } = renaming;
+    const next = val.trim();
+    setRenaming(null);
+    const oldName = rel.split("/").pop() || "";
+    if (!next || next === oldName) return;
+    setErr("");
+    try {
+      const r = await api<{ old_rel: string; rel: string }>("/api/projects/rename", {
+        body: { path: curPath, rel, name: next },
+      });
+      if (openRel === r.old_rel) setOpenRel(r.rel);
+      else if (openRel.startsWith(`${r.old_rel}/`)) setOpenRel(`${r.rel}${openRel.slice(r.old_rel.length)}`);
+      await loadTree(curPath);
+    } catch (e) {
+      setErr(`重命名失败：${(e as Error).message}`);
+    }
+  }, [renaming, curPath, openRel, loadTree]);
+
+  const commitCreateDir = useCallback(async () => {
+    if (!creatingDir || !curPath) return;
+    const { parent, val } = creatingDir;
+    const next = val.trim();
+    setCreatingDir(null);
+    if (!next) return;
+    setErr("");
+    try {
+      await api("/api/projects/mkdir", { body: { path: curPath, parent, name: next } });
+      await refreshAfterImport(curPath, parent);
+    } catch (e) {
+      setErr(`新建文件夹失败：${(e as Error).message}`);
+    }
+  }, [creatingDir, curPath, refreshAfterImport]);
+
+  const trashTreeNode = useCallback(async (node: TreeNode) => {
+    if (!curPath) return;
+    setErr("");
+    try {
+      await api("/api/projects/delete", { body: { path: curPath, rel: node.rel } });
+      if (openRel === node.rel || openRel.startsWith(`${node.rel}/`)) setOpenRel("");
+      await loadTree(curPath);
+    } catch (e) {
+      setErr(`移到废纸篓失败：${(e as Error).message}`);
+    }
+  }, [curPath, openRel, loadTree]);
+
+  const openTerminalIn = useCallback((sub = "") => {
+    setTermSubDir(sub);
+    setRightOpen(true);
+    setTermOpen(true);
+  }, []);
+
+  const compactResident = useCallback(async () => {
+    if (!curPath || compacting) return;
+    setErr("");
+    setCompacting(true);
+    try {
+      const r = await api<{ ok?: boolean; reason?: string }>("/api/projects/compact", {
+        body: { path: curPath, worker_id: project?.resident_worker || "" },
+      });
+      if (r && r.ok === false && r.reason) setErr(r.reason);
+      await loadState(curPath);
+    } catch (e) {
+      setErr(`压缩失败：${(e as Error).message}`);
+    } finally {
+      setCompacting(false);
+    }
+  }, [curPath, compacting, project?.resident_worker, loadState]);
 
   // SSE 实时刷新文件树、对话状态与演进条数
   useEffect(() => {
     if (!curPath || p.fsTick === 0) return;
+    const t = window.setTimeout(() => { loadState(curPath).catch(() => {}); }, 160);
+    return () => window.clearTimeout(t);
+  }, [p.fsTick, curPath, loadState]);
+  // 文件真变了才重扫文件树、刷项目信息（以前任务每推一次进度都扫一遍）
+  useEffect(() => {
+    if (!curPath || p.fileTick === 0) return;
     const t = window.setTimeout(() => {
       loadTree(curPath).catch(() => {});
-      loadState(curPath).catch(() => {});
       api<{ project: ProjectInfo }>("/api/projects/open", { body: { path: curPath, refresh: true } })
         .then((r) => setProject(r.project))
         .catch(() => {});
-    }, 160);
+    }, 300);
     return () => window.clearTimeout(t);
-  }, [p.fsTick, curPath, loadTree, loadState]);
+  }, [p.fileTick, curPath, loadTree]);
 
   const liveCount = projState.jobs.filter((j) => isLive(j)).length;
   // 代码工程：拉一次全部没提交的改动，左栏文件树给改过的文件标 M
@@ -366,15 +614,7 @@ export function Studio(p: Props) {
         .catch(() => setDirty([]));
     }, 600);
     return () => window.clearTimeout(t);
-  }, [curPath, isCode, p.fsTick]);
-
-  // 有在跑的任务时每秒刷新一次计时器
-  useEffect(() => {
-    if (!liveCount) return;
-    setNowTick(Date.now());
-    const iv = window.setInterval(() => setNowTick(Date.now()), 1000);
-    return () => window.clearInterval(iv);
-  }, [liveCount]);
+  }, [curPath, isCode, p.fileTick]);
 
   useEffect(() => {
     const el = chatBox.current;
@@ -620,7 +860,7 @@ export function Studio(p: Props) {
   };
   const flow = (jb: Job) => (
     <div key={`tr-${jb.id}`} className="rjob">
-      <FlowTrace job={jb} nowMs={nowTick} fsTick={p.fsTick} ctx={msgCtx} projectPath={project.path} />
+      <FlowTrace job={jb} fsTick={p.fsTick} ctx={msgCtx} projectPath={project.path} />
       {receipts(jb)}
     </div>
   );
@@ -642,7 +882,7 @@ export function Studio(p: Props) {
       const kid = rj.children[0];
       if (kid) rows.push(
         <div key={`turn-${m.id}`} className="fl rturn">
-          <KidFlow kid={kid} nowMs={nowTick} fsTick={p.fsTick} ctx={msgCtx} projectPath={project.path} jobId={rj.id}
+          <KidFlow kid={kid} fsTick={p.fsTick} ctx={msgCtx} projectPath={project.path} jobId={rj.id}
             since={m.created_at} until={reply?.created_at} defaultOpen={false} />
         </div>
       );
@@ -775,33 +1015,107 @@ export function Studio(p: Props) {
               </button>
             </div>
           )}
-          {(!goal || leftMode === "files") && <div className="st-tree">
-            <div className={`st-item st-ctx-item ${rightOpen && wbTab === "context" ? "on" : ""}`}>
-              <button className="st-rowbtn" onClick={() => openWorkbench("context")}>
-                <Icon name="bookmark" size={13} />
-                <span className="nm">项目上下文</span>
-              </button>
+          {(!goal || leftMode === "files") && (
+            <div
+              ref={treeRef}
+              tabIndex={-1}
+              className={`st-tree ${dropTarget === "" ? "drop-root" : ""}`}
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) {
+                  setPasteDir("");
+                  treeRef.current?.focus();
+                }
+              }}
+              onDragOver={(e) => {
+                if (!e.dataTransfer.types.includes("Files")) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "copy";
+                setDropTarget("");
+              }}
+              onDragLeave={(e) => {
+                const next = e.relatedTarget as Node | null;
+                if (!next || !treeRef.current?.contains(next)) setDropTarget(null);
+              }}
+              onDrop={(e) => {
+                if (!e.dataTransfer.types.includes("Files")) return;
+                e.preventDefault();
+                e.stopPropagation();
+                dropFilesInto("", e.dataTransfer);
+              }}
+              onPaste={(e) => {
+                e.preventDefault();
+                pasteHandledRef.current = Date.now();
+                pasteIntoTree(pasteDir, e.clipboardData);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setPasteDir("");
+                setTreeMenu({ x: e.clientX, y: e.clientY, node: null });
+              }}
+            >
+              <div className={`st-item st-ctx-item ${rightOpen && wbTab === "context" ? "on" : ""}`}>
+                <button className="st-rowbtn" onClick={() => openWorkbench("context")}>
+                  <Icon name="bookmark" size={13} />
+                  <span className="nm">项目上下文</span>
+                </button>
+              </div>
+              <div className="st-sep" />
+              {importing && <div className="st-importing">正在放入文件…</div>}
+              {creatingDir && creatingDir.parent === "" && (
+                <div className="st-item st-inline-row" style={{ paddingLeft: 8 }}>
+                  <Icon name="folder" size={13} />
+                  <InlineNameInput
+                    value={creatingDir.val}
+                    placeholder="新文件夹名"
+                    onChange={(v) => setCreatingDir((c) => (c ? { ...c, val: v } : null))}
+                    onSubmit={commitCreateDir}
+                    onCancel={() => setCreatingDir(null)}
+                  />
+                </div>
+              )}
+              {tree.length === 0 && !creatingDir ? (
+                <div className="st-empty-tree">空文件夹</div>
+              ) : (
+                <TreeList
+                  nodes={tree}
+                  depth={0}
+                  openRel={rightOpen && wbTab === "file" ? openRel : ""}
+                  openDirs={openDirs}
+                  subs={subs}
+                  marks={marks}
+                  dropTarget={dropTarget}
+                  ctxRel={treeMenu?.node?.rel || ""}
+                  renaming={renaming}
+                  creatingDir={creatingDir}
+                  onRenameChange={(v) => setRenaming((r) => (r ? { ...r, val: v } : null))}
+                  onRenameCommit={commitRename}
+                  onRenameCancel={() => setRenaming(null)}
+                  onCreateChange={(v) => setCreatingDir((c) => (c ? { ...c, val: v } : null))}
+                  onCreateCommit={commitCreateDir}
+                  onCreateCancel={() => setCreatingDir(null)}
+                  onDropTarget={setDropTarget}
+                  onDropFiles={dropFilesInto}
+                  onContextMenu={(e, node) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPasteDir(node.dir ? node.rel : parentDir(node.rel));
+                    setTreeMenu({ x: e.clientX, y: e.clientY, node });
+                  }}
+                  onToggleDir={(rel, partial) => {
+                    setPasteDir(rel);
+                    if (partial && !openDirs[rel] && !subs[rel]) loadSub(curPath, rel);
+                    setOpenDirs((d) => ({ ...d, [rel]: !d[rel] }));
+                  }}
+                  onSelect={(rel) => {
+                    setPasteDir(parentDir(rel));
+                    if (marks.has(rel)) openChanges("", rel);
+                    else openWorkbench("file", rel);
+                  }}
+                  onRef={(rel) => refSnippet(`#${rel}`)}
+                />
+              )}
             </div>
-            <div className="st-sep" />
-            {tree.length === 0 ? (
-              <div className="st-empty-tree">空文件夹</div>
-            ) : (
-              <TreeList
-                nodes={tree}
-                depth={0}
-                openRel={rightOpen && wbTab === "file" ? openRel : ""}
-                openDirs={openDirs}
-                subs={subs}
-                marks={marks}
-                onToggleDir={(rel, partial) => {
-                  if (partial && !openDirs[rel] && !subs[rel]) loadSub(curPath, rel);
-                  setOpenDirs((d) => ({ ...d, [rel]: !d[rel] }));
-                }}
-                onSelect={(rel) => (marks.has(rel) ? openChanges("", rel) : openWorkbench("file", rel))}
-                onRef={(rel) => refSnippet(`#${rel}`)}
-              />
-            )}
-          </div>}
+          )}
         </aside>
       )}
       {leftOpen && <div className="st-resizer" onMouseDown={(e) => startDrag("left", e)} />}
@@ -931,8 +1245,16 @@ export function Studio(p: Props) {
                 onFolderChanged={() => {}}
                 onConnectors={p.onConnectors}
                 tray={<Tray state={projState} workers={p.workers} onError={setErr} onChanged={() => { loadState(project.path).catch(() => {}); }} />}
-                resident={{ value: project.resident_worker || "yip", talking, onChange: pickResident,
-                  model: project.resident_model || "", onModel: pickResidentModel }}
+                resident={{
+                  value: project.resident_worker || "yip",
+                  talking,
+                  onChange: pickResident,
+                  model: project.resident_model || "",
+                  onModel: pickResidentModel,
+                  ctx: projState.resident_ctx,
+                  compacting,
+                  onCompact: compactResident,
+                }}
                 running={!!pickJob && isLive(pickJob)}
                 onStop={pickJob ? () => { api(`/api/tasks/${pickJob.id}/cancel`, { body: {} }).then(() => loadState(project.path)).catch(() => {}); } : undefined}
               />
@@ -976,7 +1298,7 @@ export function Studio(p: Props) {
                 projectPath={project.path}
                 taskId={changeTask}
                 rel={changeRel}
-                fsTick={p.fsTick}
+                fsTick={p.fileTick}
                 onScope={(t) => openChanges(t, "")}
                 onPick={setChangeRel}
                 onOpenFile={(rel) => openWorkbench("file", rel)}
@@ -985,7 +1307,7 @@ export function Studio(p: Props) {
             ) : wbTab === "proto" ? (
               <ProtoWorkbench
                 project={project}
-                fsTick={p.fsTick}
+                fsTick={p.fileTick}
                 onSelectFile={(rel) => openWorkbench("file", rel)}
                 onRef={refSnippet}
                 onError={setErr}
@@ -1003,7 +1325,7 @@ export function Studio(p: Props) {
                 project={project}
                 rel={project.context_rel}
                 flatFiles={flatFiles}
-                fsTick={p.fsTick + ctxBump}
+                fsTick={p.fileTick + ctxBump}
                 onRef={refSnippet}
                 onError={setErr}
               />
@@ -1028,8 +1350,10 @@ export function Studio(p: Props) {
                   project={project}
                   rel={openRel}
                   flatFiles={flatFiles}
-                  fsTick={p.fsTick}
+                  fsTick={p.fileTick}
+                  sending={sending}
                   onRef={refSnippet}
+                  onSendPrompt={(prompt) => send(prompt, [])}
                   onError={setErr}
                 />
               </div>
@@ -1037,14 +1361,41 @@ export function Studio(p: Props) {
           </div>
           {termOpen && (
             <div className="st-wb-term">
-              <StudioTerminal
-                projectPath={project.path}
-                onRefOutput={(snippet) => composer.current?.append(snippet)}
-                onClose={() => setTermOpen(false)}
-              />
+              <Suspense fallback={<div className="st-pad note">正在打开终端…</div>}>
+                <StudioTerminal
+                  projectPath={project.path}
+                  subDir={termSubDir}
+                  onRefOutput={(snippet) => composer.current?.append(snippet)}
+                  onClose={() => setTermOpen(false)}
+                />
+              </Suspense>
             </div>
           )}
         </aside>
+      )}
+      {treeMenu && (
+        <TreeContextMenu
+          menu={treeMenu}
+          projectPath={project.path}
+          onClose={() => setTreeMenu(null)}
+          onOpen={(rel) => openWorkbench("file", rel)}
+          onRef={(rel) => refSnippet(`#${rel}`)}
+          onNewFolder={(parent) => {
+            if (parent) {
+              setOpenDirs((d) => ({ ...d, [parent]: true }));
+              if (!subs[parent]) loadSub(curPath, parent);
+            }
+            setCreatingDir({ parent, val: "" });
+          }}
+          onPaste={(dir) => pasteIntoTree(dir)}
+          onReveal={(rel, open) => {
+            api("/api/projects/reveal", { body: { path: project.path, rel, open } }).catch((e) => setErr((e as Error).message));
+          }}
+          onTerminal={openTerminalIn}
+          onRename={(node) => setRenaming({ rel: node.rel, val: node.name })}
+          onDelete={trashTreeNode}
+          onError={setErr}
+        />
       )}
     </div>
   );
@@ -1178,10 +1529,223 @@ function ProjectSetupCard({ project, profiles, workers, onPickOther, onSubmit, o
   );
 }
 
+/** 文件树行内输入框（重命名 / 新建文件夹） */
+function InlineNameInput({ value, placeholder, selectBase, onChange, onSubmit, onCancel }: {
+  value: string; placeholder?: string; selectBase?: boolean;
+  onChange: (v: string) => void; onSubmit: () => void; onCancel: () => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  const doneRef = useRef(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    if (selectBase) {
+      const dot = value.lastIndexOf(".");
+      el.setSelectionRange(0, dot > 0 ? dot : value.length);
+    } else {
+      el.select();
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <input
+      ref={ref}
+      className="st-inline-input"
+      value={value}
+      placeholder={placeholder}
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") {
+          e.preventDefault();
+          doneRef.current = true;
+          onSubmit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          doneRef.current = true;
+          onCancel();
+        }
+      }}
+      onBlur={() => {
+        if (!doneRef.current) onCancel();
+      }}
+    />
+  );
+}
+
+/** 文件树右键上下文菜单（复用对话右键菜单 .msg-ctx 视觉，仅保留高频必要项） */
+function TreeContextMenu({
+  menu, projectPath, onClose, onOpen, onRef, onNewFolder, onPaste, onReveal, onTerminal, onRename, onDelete, onError,
+}: {
+  menu: { x: number; y: number; node: TreeNode | null };
+  projectPath: string;
+  onClose: () => void;
+  onOpen: (rel: string) => void;
+  onRef: (rel: string) => void;
+  onNewFolder: (parent: string) => void;
+  onPaste: (dir: string) => void;
+  onReveal: (rel: string, open?: boolean) => void;
+  onTerminal: (sub: string) => void;
+  onRename: (node: TreeNode) => void;
+  onDelete: (node: TreeNode) => void;
+  onError: (m: string) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onClose, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onClose, true);
+    };
+  }, [onClose]);
+
+  const node = menu.node;
+  const isFile = !!node && !node.dir;
+  const isDir = !!node && node.dir;
+  const absPath = node ? `${projectPath.replace(/\/$/, "")}/${node.rel}` : projectPath;
+
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  const estH = node ? 340 : 160;
+  const left = Math.max(8, Math.min(menu.x, vw - 196));
+  const top = Math.max(8, Math.min(menu.y, vh - estH));
+
+  async function copy(text: string) {
+    onClose();
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      onError("复制路径失败");
+    }
+  }
+
+  return (
+    <div
+      ref={ref}
+      className="msg-ctx-menu"
+      style={{ left, top }}
+      role="menu"
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {isFile && (
+        <>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onOpen(node.rel); }}>
+            <span>打开</span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onRef(node.rel); }}>
+            <span>引用到对话</span>
+          </button>
+          <div className="msg-ctx-sep" />
+          <button type="button" role="menuitem" onClick={() => { onClose(); onReveal(node.rel, false); }}>
+            <span>在访达中显示</span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onReveal(node.rel, true); }}>
+            <span>用默认应用打开</span>
+          </button>
+          <div className="msg-ctx-sep" />
+          <button type="button" role="menuitem" onClick={() => void copy(node.rel)}>
+            <span>复制相对路径</span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => void copy(absPath)}>
+            <span>复制绝对路径</span>
+          </button>
+          <div className="msg-ctx-sep" />
+          <button type="button" role="menuitem" onClick={() => { onClose(); onRename(node); }}>
+            <span>重命名…</span>
+          </button>
+          <button type="button" role="menuitem" className="danger" onClick={() => { onClose(); onDelete(node); }}>
+            <span>移到废纸篓</span>
+          </button>
+        </>
+      )}
+
+      {isDir && (
+        <>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onRef(node.rel); }}>
+            <span>引用到对话</span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onNewFolder(node.rel); }}>
+            <span>新建文件夹…</span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onPaste(node.rel); }}>
+            <span>粘贴文件</span>
+          </button>
+          <div className="msg-ctx-sep" />
+          <button type="button" role="menuitem" onClick={() => { onClose(); onReveal(node.rel, false); }}>
+            <span>在访达中显示</span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onTerminal(node.rel); }}>
+            <span>在终端中打开</span>
+          </button>
+          <div className="msg-ctx-sep" />
+          <button type="button" role="menuitem" onClick={() => void copy(node.rel)}>
+            <span>复制相对路径</span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => void copy(absPath)}>
+            <span>复制绝对路径</span>
+          </button>
+          <div className="msg-ctx-sep" />
+          <button type="button" role="menuitem" onClick={() => { onClose(); onRename(node); }}>
+            <span>重命名…</span>
+          </button>
+          <button type="button" role="menuitem" className="danger" onClick={() => { onClose(); onDelete(node); }}>
+            <span>移到废纸篓</span>
+          </button>
+        </>
+      )}
+
+      {!node && (
+        <>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onNewFolder(""); }}>
+            <span>新建文件夹…</span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onPaste(""); }}>
+            <span>粘贴文件</span>
+          </button>
+          <div className="msg-ctx-sep" />
+          <button type="button" role="menuitem" onClick={() => { onClose(); onReveal("", false); }}>
+            <span>在访达中显示</span>
+          </button>
+          <button type="button" role="menuitem" onClick={() => { onClose(); onTerminal(""); }}>
+            <span>在终端中打开</span>
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
 /** 单色细线文件树 */
-function TreeList({ nodes, depth, openRel, openDirs, subs, marks, onToggleDir, onSelect, onRef }: {
+function TreeList({
+  nodes, depth, openRel, openDirs, subs, marks, dropTarget, ctxRel, renaming, creatingDir,
+  onRenameChange, onRenameCommit, onRenameCancel, onCreateChange, onCreateCommit, onCreateCancel,
+  onDropTarget, onDropFiles, onContextMenu, onToggleDir, onSelect, onRef,
+}: {
   nodes: TreeNode[]; depth: number; openRel: string; openDirs: Record<string, boolean>; subs: Record<string, TreeNode[]>;
   marks: Set<string>;
+  dropTarget: string | null;
+  ctxRel: string;
+  renaming: { rel: string; val: string } | null;
+  creatingDir: { parent: string; val: string } | null;
+  onRenameChange: (v: string) => void;
+  onRenameCommit: () => void;
+  onRenameCancel: () => void;
+  onCreateChange: (v: string) => void;
+  onCreateCommit: () => void;
+  onCreateCancel: () => void;
+  onDropTarget: (rel: string | null) => void;
+  onDropFiles: (targetDir: string, dt: DataTransfer) => void;
+  onContextMenu: (e: React.MouseEvent, node: TreeNode) => void;
   onToggleDir: (rel: string, partial: boolean) => void; onSelect: (rel: string) => void; onRef: (rel: string) => void;
 }) {
   return (
@@ -1189,20 +1753,73 @@ function TreeList({ nodes, depth, openRel, openDirs, subs, marks, onToggleDir, o
       {nodes.map((n) => {
         const isOpen = !!openDirs[n.rel];
         const kids = n.partial ? subs[n.rel] : n.children;
+        const isDropOver = n.dir && dropTarget === n.rel;
+        const isCtx = ctxRel === n.rel;
+        const isRenaming = renaming?.rel === n.rel;
         return (
           <div key={n.rel}>
-            <div className={`st-item ${!n.dir && openRel === n.rel ? "on" : ""} ${!n.dir && marks.has(n.rel) ? "mod" : ""}`} style={{ paddingLeft: 8 + depth * 13 }}>
-              <button className="st-rowbtn" onClick={() => (n.dir ? onToggleDir(n.rel, !!n.partial) : onSelect(n.rel))} title={n.rel}>
-                <FileLineIcon dir={n.dir} open={isOpen} kind={n.kind} />
-                <span className="nm">{n.name}</span>
-                {n.active_worker && <span className="st-busy" title={`${n.active_worker}正在修改`} />}
-                {!n.dir && marks.has(n.rel) && <span className="st-mod mono">M</span>}
-              </button>
-              <button className="st-refbtn" title="引用到输入框" onClick={() => onRef(n.rel)}>#</button>
+            <div
+              className={`st-item ${!n.dir && openRel === n.rel ? "on" : ""} ${!n.dir && marks.has(n.rel) ? "mod" : ""} ${isDropOver ? "drop-over" : ""} ${isCtx ? "ctx-on" : ""}`}
+              style={{ paddingLeft: 8 + depth * 13 }}
+              onContextMenu={(e) => onContextMenu(e, n)}
+              onDragOver={n.dir ? (e) => {
+                if (!e.dataTransfer.types.includes("Files")) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = "copy";
+                onDropTarget(n.rel);
+              } : undefined}
+              onDrop={n.dir ? (e) => {
+                if (!e.dataTransfer.types.includes("Files")) return;
+                e.preventDefault();
+                e.stopPropagation();
+                onDropFiles(n.rel, e.dataTransfer);
+              } : undefined}
+            >
+              {isRenaming ? (
+                <div className="st-rowbtn">
+                  <FileLineIcon dir={n.dir} open={isOpen} kind={n.kind} />
+                  <InlineNameInput
+                    value={renaming.val}
+                    selectBase={!n.dir}
+                    onChange={onRenameChange}
+                    onSubmit={onRenameCommit}
+                    onCancel={onRenameCancel}
+                  />
+                </div>
+              ) : (
+                <>
+                  <button className="st-rowbtn" onClick={() => (n.dir ? onToggleDir(n.rel, !!n.partial) : onSelect(n.rel))} title={n.rel}>
+                    <FileLineIcon dir={n.dir} open={isOpen} kind={n.kind} />
+                    <span className="nm">{n.name}</span>
+                    {n.active_worker && <span className="st-busy" title={`${n.active_worker}正在修改`} />}
+                    {!n.dir && marks.has(n.rel) && <span className="st-mod mono">M</span>}
+                  </button>
+                  <button className="st-refbtn" title="引用到输入框" onClick={() => onRef(n.rel)}>#</button>
+                </>
+              )}
             </div>
+            {n.dir && isOpen && creatingDir && creatingDir.parent === n.rel && (
+              <div className="st-item st-inline-row" style={{ paddingLeft: 8 + (depth + 1) * 13 }}>
+                <Icon name="folder" size={13} />
+                <InlineNameInput
+                  value={creatingDir.val}
+                  placeholder="新文件夹名"
+                  onChange={onCreateChange}
+                  onSubmit={onCreateCommit}
+                  onCancel={onCreateCancel}
+                />
+              </div>
+            )}
             {n.dir && isOpen && kids && kids.length > 0 && (
-              <TreeList nodes={kids} depth={depth + 1} openRel={openRel} openDirs={openDirs} subs={subs} marks={marks}
-                onToggleDir={onToggleDir} onSelect={onSelect} onRef={onRef} />
+              <TreeList
+                nodes={kids} depth={depth + 1} openRel={openRel} openDirs={openDirs} subs={subs} marks={marks}
+                dropTarget={dropTarget} ctxRel={ctxRel} renaming={renaming} creatingDir={creatingDir}
+                onRenameChange={onRenameChange} onRenameCommit={onRenameCommit} onRenameCancel={onRenameCancel}
+                onCreateChange={onCreateChange} onCreateCommit={onCreateCommit} onCreateCancel={onCreateCancel}
+                onDropTarget={onDropTarget} onDropFiles={onDropFiles} onContextMenu={onContextMenu}
+                onToggleDir={onToggleDir} onSelect={onSelect} onRef={onRef}
+              />
             )}
           </div>
         );
@@ -1324,20 +1941,22 @@ function GeneralLedgerStage({ tree, onSelect, onRef }: { tree: TreeNode[]; onSel
   );
 }
 
-/** 文件检视器：支持音视频 + 同步 SRT 字幕条、代码带行号与选区气泡、写作温润纸面、Office/PDF/网页渲染 */
-function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
-  project: ProjectInfo; rel: string; flatFiles: string[]; fsTick: number;
-  onRef: (snippet: string) => void; onError: (m: string) => void;
+/** 文件检视器：支持音视频 + 同步 SRT 字幕条、代码带行号与选区气泡、Markdown 所见即所得双写编辑与批注、Office 划词批注 */
+function StageViewer({ project, rel, flatFiles, fsTick, sending = false, onRef, onSendPrompt, onError }: {
+  project: ProjectInfo; rel: string; flatFiles: string[]; fsTick: number; sending?: boolean;
+  onRef: (snippet: string) => void; onSendPrompt?: (prompt: string) => Promise<boolean>; onError: (m: string) => void;
 }) {
   const projectPath = project.path;
   const lower = rel.toLowerCase();
   const isVideo = /\.(mp4|mov|mkv|webm|m4v)$/.test(lower);
   const isAudio = /\.(mp3|m4a|wav|flac|aac)$/.test(lower);
   const isImg = /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(lower);
-  const isWeb = /\.(html|htm|pdf)$/.test(lower);
+  const isPdf = lower.endsWith(".pdf");
+  const isWeb = /\.(html|htm)$/.test(lower);
   const isOffice = /\.(docx|xlsx|xlsm|pptx)$/.test(lower);
   const isMd = /\.(md|markdown)$/.test(lower);
   const isPaperMode = isMd && (project.kind === "writing" || project.kind === "proposal" || project.kind === "solution");
+  const supportsAnn = isMd || isOffice || lower.endsWith(".pdf");
 
   const [text, setText] = useState<string>("");
   const [mtime, setMtime] = useState<number | null>(null);
@@ -1352,10 +1971,66 @@ function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
   const [rate, setRate] = useState(1);
   const [curTime, setCurTime] = useState(0);
   const [cues, setCues] = useState<SrtCue[]>([]);
-  const [officeHtml, setOfficeHtml] = useState<string | null>(null);
+  const [anns, setAnns] = useState<DocAnnotation[]>([]);
+  const [annOpen, setAnnOpen] = useState(false);
+  const [focusAnn, setFocusAnn] = useState<string | null>(null);
+  const [wordCount, setWordCount] = useState(0);
+  const [docSel, setDocSel] = useState<AnnSel | null>(null);
+  const [addingAnn, setAddingAnn] = useState<AnnSel | null>(null);
+  const [editorMenu, setEditorMenu] = useState<EditorMenuState | null>(null);
+  const [reviewing, setReviewing] = useState(false);  // 审阅模式：铺满主窗口
 
   const taRef = useRef<HTMLTextAreaElement>(null);
   const mediaRef = useRef<HTMLMediaElement>(null);
+
+  const loadAnns = useCallback(() => {
+    if (!supportsAnn || !rel) { setAnns([]); return; }
+    api<{ items: DocAnnotation[] }>(`/api/projects/annotations?path=${encodeURIComponent(projectPath)}&rel=${encodeURIComponent(rel)}`)
+      .then((r) => setAnns(r.items || []))
+      .catch(() => {});
+  }, [projectPath, rel, supportsAnn]);
+
+  useEffect(() => {
+    setDocSel(null);
+    setAddingAnn(null);
+    setFocusAnn(null);
+    setReviewing(false);
+    loadAnns();
+  }, [loadAnns]);
+
+  // Word 里别人用 Word / WPS 写的批注：数一下还有几条没收进批注栏
+  const loadWordCount = useCallback(() => {
+    if (!lower.endsWith(".docx")) { setWordCount(0); return; }
+    api<{ items: { word_id: string }[] }>(`/api/projects/office/comments?path=${encodeURIComponent(projectPath)}&rel=${encodeURIComponent(rel)}`)
+      .then((r) => {
+        const have = new Set(anns.map((a) => a.word_id).filter(Boolean));
+        setWordCount(r.items.filter((x) => !have.has(x.word_id)).length);
+      })
+      .catch(() => setWordCount(0));
+  }, [projectPath, rel, lower, anns]);
+  useEffect(() => { loadWordCount(); }, [loadWordCount, fsTick]);
+
+  async function importWord() {
+    try {
+      const r = await api<{ count: number }>("/api/projects/office/comments/import", { body: { path: projectPath, rel } });
+      loadAnns();
+      if (!r.count) onError("Word 里的批注都已经在这了");
+    } catch (e) {
+      onError(`收批注失败：${(e as Error).message}`);
+    }
+  }
+
+  async function exportWord() {
+    try {
+      const r = await api<{ count: number; failed: { comment: string; error: string }[] }>(
+        "/api/projects/office/comments/export", { body: { path: projectPath, rel } },
+      );
+      loadAnns();
+      if (r.failed.length) onError(`写进 Word ${r.count} 条，${r.failed.length} 条对不上原文：${r.failed[0].error}`);
+    } catch (e) {
+      onError(`写进 Word 失败：${(e as Error).message}`);
+    }
+  }
 
   useEffect(() => {
     setMode(isMd ? "view" : "edit");
@@ -1376,24 +2051,7 @@ function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
   }, [projectPath, rel, isVideo, isAudio, flatFiles, fsTick]);
 
   const loadText = useCallback(async (silent = false) => {
-    if (isVideo || isAudio || isImg || isWeb) return;
-    if (isOffice) {
-      setLoading(true);
-      try {
-        const token = window.__SA_TOKEN__;
-        const r = await fetch(
-          `${BASE}/api/projects/preview?path=${encodeURIComponent(projectPath)}&rel=${encodeURIComponent(rel)}`,
-          { headers: token ? { authorization: `Bearer ${token}` } : {} }
-        );
-        if (!r.ok) throw new Error("这类文件要用系统里的应用打开");
-        setOfficeHtml(await r.text());
-      } catch (e) {
-        setLoadErr((e as Error).message);
-      } finally {
-        setLoading(false);
-      }
-      return;
-    }
+    if (isVideo || isAudio || isImg || isWeb || isOffice || isPdf) return;
     if (!silent) setLoading(true);
     try {
       const r = await api<{ content: string; mtime: number; size: number }>(
@@ -1414,7 +2072,7 @@ function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [projectPath, rel, isVideo, isAudio, isImg, isWeb, isOffice, dirty, mtime]);
+  }, [projectPath, rel, isVideo, isAudio, isImg, isWeb, isOffice, isPdf, dirty, mtime]);
 
   useEffect(() => { loadText(false); }, [projectPath, rel]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (fsTick > 0) loadText(true); }, [fsTick]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1450,6 +2108,12 @@ function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
     setSelRange({ a, b });
   }
 
+  const lineCount = Math.max(1, text.split("\n").length);
+  // hook 要在所有提前 return 之前。行号栏只在行数变了时重建：以前每敲一个字都重建最多 2000 个 div
+  const gutter = useMemo(
+    () => Array.from({ length: Math.min(lineCount, 2000) }, (_, i) => <div key={i}>{i + 1}</div>),
+    [lineCount],
+  );
   const rawSrc = rawUrl(`/api/projects/raw?path=${encodeURIComponent(projectPath)}&rel=${encodeURIComponent(rel)}`);
 
   if (isVideo || isAudio) {
@@ -1525,35 +2189,247 @@ function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
   if (isWeb) {
     return <iframe className="fview" src={rawSrc} title={rel} sandbox="allow-scripts allow-same-origin allow-forms" />;
   }
-  if (isOffice) {
-    return loadErr ? <div className="st-pad note bad">{loadErr}</div>
-      : officeHtml ? <iframe className="fview" srcDoc={officeHtml} title={rel} sandbox="" />
-      : <div className="st-pad note">正在打开…</div>;
+  const openAnnCount = anns.filter((x) => x.status === "open").length;
+  const fallbackSend = async (prompt: string) => {
+    if (onSendPrompt) return onSendPrompt(prompt);
+    onRef(prompt);
+    return true;
+  };
+
+  function openEditorMenu(e: React.MouseEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    const target = e.target as HTMLElement | null;
+    let quote = "";
+    let hasSelection = false;
+    let anchor = docSel?.anchor || "";
+    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+      const s = target.selectionStart ?? 0;
+      const en = target.selectionEnd ?? 0;
+      if (en > s) {
+        quote = target.value.slice(s, en).trim();
+        hasSelection = true;
+      } else if (target.value.trim()) {
+        quote = target.value.trim().slice(0, 200);
+      }
+    } else {
+      const ws = window.getSelection?.()?.toString().trim() || "";
+      if (ws) {
+        quote = ws;
+        hasSelection = true;
+      }
+    }
+    if (!quote && docSel?.quote) quote = docSel.quote;
+    setEditorMenu({
+      x: e.clientX,
+      y: e.clientY,
+      quote: quote.slice(0, 400),
+      anchor,
+      hasSelection,
+      targetEl: target,
+    });
   }
 
-  // 阅读 Markdown 时隐藏顶栏内部标记注释，编辑态保留完整原文
-  const cleanMd = text.replace(/^<!--\s*yip-project-context:[^>]+-->\s*\n?/, "");
-  const lineCount = Math.max(1, text.split("\n").length);
+  function refFromMenu(sel: { quote: string; anchor: string }) {
+    const loc = sel.anchor ? `（${sel.anchor}）` : "";
+    const q = sel.quote ? `「${sel.quote.replace(/\s+/g, " ").slice(0, 100)}」` : "";
+    onRef(`#${rel}${loc}${q ? ` ${q}` : ""}`);
+  }
+
+  const reviewEl = reviewing ? (
+    <ReviewMode
+      projectPath={projectPath}
+      rel={rel}
+      fsTick={fsTick}
+      sending={sending}
+      onSendPrompt={async (prompt) => { const ok = await fallbackSend(prompt); if (ok) setReviewing(false); return ok; }}
+      onClose={() => { setReviewing(false); loadAnns(); }}
+      onError={onError}
+      onChanged={() => {}}
+    />
+  ) : null;
+  const reviewBtn = (
+    <button type="button" className="st-btn-lite accent" title="铺满窗口审阅，批注贴在原文旁边" onClick={() => setReviewing(true)}>
+      <Icon name="edit" size={13} /> 审阅
+    </button>
+  );
+
+  if (isPdf) {
+    return (
+      <div className="st-doc">
+        <div className="st-dbar">
+          <span className="note">划选加批注</span>
+          <span className="sp" />
+          {docSel && (
+            <button type="button" className="st-ask-pill" onClick={() => { setAddingAnn(docSel); setAnnOpen(true); }}>
+              + 批注{docSel.anchor ? `（${docSel.anchor}）` : ""}
+            </button>
+          )}
+          <button type="button" className={`st-btn-lite ${openAnnCount > 0 ? "accent" : ""}`} onClick={() => setAnnOpen((v) => !v)}>
+            批注{anns.length > 0 ? ` (${anns.length})` : ""}
+          </button>
+          {reviewBtn}
+        </div>
+        {addingAnn && (
+          <AnnotationComposer
+            projectPath={projectPath}
+            rel={rel}
+            selection={addingAnn}
+            onAdded={() => { setAddingAnn(null); setDocSel(null); window.getSelection()?.removeAllRanges(); loadAnns(); setAnnOpen(true); }}
+            onCancel={() => setAddingAnn(null)}
+            onError={onError}
+          />
+        )}
+        {reviewing ? <div className="st-pad note">正在审阅…</div>
+          : <PdfView url={`/api/projects/office/raw?path=${encodeURIComponent(projectPath)}&rel=${encodeURIComponent(rel)}`} fsTick={fsTick} onSelect={setDocSel} />}
+        {annOpen && !reviewing && (
+          <AnnotationPanel
+            projectPath={projectPath}
+            rel={rel}
+            items={anns}
+            sending={sending}
+            focusId={focusAnn}
+            onFocus={setFocusAnn}
+            onChanged={loadAnns}
+            onSendPrompt={fallbackSend}
+            onError={onError}
+          />
+        )}
+        {reviewEl}
+      </div>
+    );
+  }
+
+  if (isOffice) {
+    const isWord = lower.endsWith(".docx");
+    const unexported = anns.filter((x) => x.status !== "resolved" && !x.word_id).length;
+    return (
+      <div className="st-doc" onContextMenu={openEditorMenu}>
+        <div className="st-dbar">
+          <span className="note">双击改字，划选加批注</span>
+          <span className="sp" />
+          {docSel && (
+            <button type="button" className="st-ask-pill" onClick={() => { setAddingAnn(docSel); setAnnOpen(true); }}>
+              + 批注{docSel.anchor ? `（${docSel.anchor}）` : ""}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`st-btn-lite ${openAnnCount > 0 ? "accent" : ""}`}
+            onClick={() => setAnnOpen((v) => !v)}
+          >
+            批注{anns.length > 0 ? ` (${anns.length})` : ""}
+          </button>
+          {reviewBtn}
+          <button
+            type="button"
+            className="st-btn-lite"
+            title="用 Word、WPS、PowerPoint 或 Excel 打开；那边保存后这里自动刷新"
+            onClick={() => api("/api/projects/reveal", { body: { path: projectPath, rel, open: true } }).catch((e) => onError((e as Error).message))}
+          >
+            用本机应用打开
+          </button>
+        </div>
+        {addingAnn && (
+          <AnnotationComposer
+            projectPath={projectPath}
+            rel={rel}
+            selection={addingAnn}
+            onAdded={() => { setAddingAnn(null); setDocSel(null); window.getSelection()?.removeAllRanges(); loadAnns(); setAnnOpen(true); }}
+            onCancel={() => setAddingAnn(null)}
+            onError={onError}
+          />
+        )}
+        {reviewing ? <div className="st-pad note">正在审阅…</div> : <OfficeView
+          projectPath={projectPath}
+          rel={rel}
+          fsTick={fsTick}
+          annQuotes={anns}
+          focusAnn={focusAnn}
+          onSelect={setDocSel}
+          onEdited={() => {}}
+          onError={onError}
+          onOpenAnn={(id) => { setAnnOpen(true); setFocusAnn(id); }}
+        />}
+        {annOpen && !reviewing && (
+          <AnnotationPanel
+            projectPath={projectPath}
+            rel={rel}
+            items={anns}
+            sending={sending}
+            focusId={focusAnn}
+            onFocus={setFocusAnn}
+            wordImport={isWord ? wordCount : 0}
+            onImportWord={isWord ? importWord : undefined}
+            onExportWord={isWord && unexported > 0 ? exportWord : undefined}
+            onChanged={loadAnns}
+            onSendPrompt={fallbackSend}
+            onError={onError}
+          />
+        )}
+        {editorMenu && (
+          <EditorContextMenu
+            menu={editorMenu}
+            supportsAnn
+            annCount={anns.length}
+            dirty={false}
+            onClose={() => setEditorMenu(null)}
+            onAddAnn={(sel) => { setAddingAnn({ ...(docSel || {}), ...sel }); setAnnOpen(true); }}
+            onToggleAnn={() => setAnnOpen((v) => !v)}
+            onRefToChat={refFromMenu}
+            onError={onError}
+          />
+        )}
+        {reviewEl}
+      </div>
+    );
+  }
+
+  // 富文本双写时隐藏顶栏内部标记注释，保存时自动拼回原标记
+  const markerMatch = /^<!--\s*yip-project-context:[^>]+-->\s*\n?/.exec(text);
+  const markerPrefix = markerMatch ? markerMatch[0] : "";
+  const cleanMd = markerPrefix ? text.slice(markerPrefix.length) : text;
 
   return (
-    <div className="st-doc">
+    <div className="st-doc" onContextMenu={openEditorMenu}>
       <div className="st-dbar">
         {isMd && (
           <div className="st-seg">
-            <button className={mode === "view" ? "on" : ""} onClick={() => setMode("view")}>阅读</button>
-            <button className={mode === "edit" ? "on" : ""} onClick={() => setMode("edit")}>编辑</button>
+            <button className={mode === "view" ? "on" : ""} onClick={() => setMode("view")}>双写</button>
+            <button className={mode === "edit" ? "on" : ""} onClick={() => setMode("edit")}>源码</button>
           </div>
         )}
         <span className="note">{size(fsize)}{dirty ? " · 未保存" : ""}</span>
         <span className="sp" />
-        {selRange && (
-          <button className="st-ask-pill" onClick={() => {
-            onRef(`#${rel}:L${selRange.a}-L${selRange.b}`);
-            setSelRange(null);
-          }}>交给队员改第 {selRange.a}–{selRange.b} 行 ↗</button>
+        {isMd && docSel && mode === "view" && (
+          <button type="button" className="st-ask-pill" onClick={() => { setAddingAnn(docSel); setAnnOpen(true); }}>
+            + 批注{docSel.anchor ? `（${docSel.anchor}）` : ""}
+          </button>
         )}
+        {selRange && mode === "edit" && (
+          <button className="st-ask-pill" onClick={() => {
+            if (isMd) {
+              const lines = text.split("\n").slice(selRange.a - 1, selRange.b).join("\n").trim();
+              setAddingAnn({ quote: lines.slice(0, 400), anchor: `第 ${selRange.a}–${selRange.b} 行` });
+              setAnnOpen(true);
+            } else {
+              onRef(`#${rel}:L${selRange.a}-L${selRange.b}`);
+            }
+            setSelRange(null);
+          }}>{isMd ? `+ 批注第 ${selRange.a}–${selRange.b} 行` : `交给队员改第 ${selRange.a}–${selRange.b} 行 ↗`}</button>
+        )}
+        {isMd && (
+          <button
+            type="button"
+            className={`st-btn-lite ${openAnnCount > 0 ? "accent" : ""}`}
+            onClick={() => setAnnOpen((v) => !v)}
+          >
+            批注{anns.length > 0 ? ` (${anns.length})` : ""}
+          </button>
+        )}
+        {isMd && reviewBtn}
         {!loading && !loadErr && text && <CopyBtn text={isMd ? cleanMd : text} label="复制全文" className="st-copy" />}
-        {mode === "edit" && (
+        {(mode === "edit" || (isMd && dirty)) && (
           <button className="st-btn-lite" disabled={!dirty || saving} onClick={() => save(false)}>
             {saving ? "正在保存…" : "保存 ⌘S"}
           </button>
@@ -1567,23 +2443,38 @@ function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
           <button className="btn sm p" onClick={() => save(true)}>保留我的</button>
         </div>
       )}
+      {addingAnn && (
+        <AnnotationComposer
+          projectPath={projectPath}
+          rel={rel}
+          selection={addingAnn}
+          onAdded={() => { setAddingAnn(null); setDocSel(null); loadAnns(); setAnnOpen(true); }}
+          onCancel={() => setAddingAnn(null)}
+          onError={onError}
+        />
+      )}
       {loadErr ? (
         <div className="st-pad note bad">{loadErr}</div>
       ) : loading ? (
         <div className="st-pad note">正在打开…</div>
       ) : mode === "view" && isMd ? (
-        isPaperMode ? (
-          <div className="st-paper-wrap sel">
-            <div className="st-paper"><Markdown text={cleanMd} /></div>
-          </div>
-        ) : (
-          <div className="fbody sel"><Markdown text={cleanMd} /></div>
-        )
+        <Suspense fallback={<div className="st-pad note">正在打开…</div>}>
+          <RichMarkdownEditor
+            value={cleanMd}
+            paper={isPaperMode}
+            onChange={(nextMd) => {
+              setText(markerPrefix + nextMd);
+              setDirty(true);
+            }}
+            onSave={() => { if (dirty) save(false); }}
+            onSelectQuote={setDocSel}
+          />
+        </Suspense>
       ) : (
         <div className="st-code-wrap">
           {!isMd && (
             <div className="st-gutter mono" aria-hidden="true">
-              {Array.from({ length: Math.min(lineCount, 2000) }, (_, i) => <div key={i}>{i + 1}</div>)}
+              {gutter}
             </div>
           )}
           <textarea
@@ -1602,6 +2493,32 @@ function StageViewer({ project, rel, flatFiles, fsTick, onRef, onError }: {
             }}
           />
         </div>
+      )}
+      {isMd && annOpen && (
+        <AnnotationPanel
+          projectPath={projectPath}
+          rel={rel}
+          items={anns}
+          sending={sending}
+          onChanged={loadAnns}
+          onSendPrompt={fallbackSend}
+          onError={onError}
+        />
+      )}
+      {reviewEl}
+      {editorMenu && (
+        <EditorContextMenu
+          menu={editorMenu}
+          supportsAnn={isMd}
+          annCount={anns.length}
+          dirty={dirty}
+          onClose={() => setEditorMenu(null)}
+          onAddAnn={(sel) => { setAddingAnn(sel); setAnnOpen(true); }}
+          onToggleAnn={() => setAnnOpen((v) => !v)}
+          onRefToChat={refFromMenu}
+          onSave={() => { if (dirty) void save(false); }}
+          onError={onError}
+        />
       )}
     </div>
   );
@@ -1701,8 +2618,8 @@ function toLines(evs: TaskEvent[], arts: Artifact[], root: string): FlowLine[] {
 }
 
 /** 一个队员在这件事里的过程：名字一行，下面一条细线串起他的每一步 */
-function KidFlow({ kid, nowMs, fsTick, ctx, projectPath, jobId, since, until, defaultOpen = true }: {
-  kid: Task; nowMs: number; fsTick: number; ctx: Ctx; projectPath: string; jobId: string;
+function KidFlow({ kid, fsTick, ctx, projectPath, jobId, since, until, defaultOpen = true }: {
+  kid: Task; fsTick: number; ctx: Ctx; projectPath: string; jobId: string;
   /** 驻场模式按轮显示：只看 since 到 until 之间的步骤；until 为空是正在做的这一轮 */
   since?: number; until?: number; defaultOpen?: boolean;
 }) {
@@ -1738,7 +2655,8 @@ function KidFlow({ kid, nowMs, fsTick, ctx, projectPath, jobId, since, until, de
   const name = w?.name || kid.worker_id || "队员";
   const lines = toLines(evs || [], ctx.state.artifacts, projectPath);
   const start = ranged ? since! : evs?.[0]?.created_at || kid.created_at;
-  const end = ranged ? until ?? nowMs : live ? nowMs : kid.updated_at;
+  // 在跑时显示的是 note，不显示耗时，所以不用每秒刷新；这里只给做完的算一次
+  const end = ranged ? until ?? Date.now() : live ? Date.now() : kid.updated_at;
   const sub = ranged ? (live ? kid.note || "正在做" : fmtDur(end - start))
     : kid.status === "waiting" ? "排队中"
     : live ? (kid.note || "正在做")
@@ -1818,8 +2736,8 @@ function KidFlow({ kid, nowMs, fsTick, ctx, projectPath, jobId, since, until, de
 }
 
 /** 执行过程：一条线顺下来，换人用一行名字隔开；做完收成一行，点一下再展开 */
-function FlowTrace({ job, nowMs, fsTick, ctx, projectPath }: {
-  job: Job; nowMs: number; fsTick: number; ctx: Ctx; projectPath: string;
+function FlowTrace({ job, fsTick, ctx, projectPath }: {
+  job: Job; fsTick: number; ctx: Ctx; projectPath: string;
 }) {
   const live = isLive(job);
   const [open, setOpen] = useState<boolean>(live);
@@ -1878,7 +2796,7 @@ function FlowTrace({ job, nowMs, fsTick, ctx, projectPath }: {
         return (
           <div key={k.id}>
             {from && k.status !== "waiting" && <div className="fl-hand">{from}交给{nameOf(k)}</div>}
-            <KidFlow kid={k} nowMs={nowMs} fsTick={fsTick} ctx={ctx} projectPath={projectPath} jobId={job.id} />
+            <KidFlow kid={k} fsTick={fsTick} ctx={ctx} projectPath={projectPath} jobId={job.id} />
           </div>
         );
       })}

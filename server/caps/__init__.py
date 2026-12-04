@@ -207,7 +207,7 @@ def _provider_connected(pid: str, data: dict) -> bool:
 
 
 def _ref_label(slot: str, ref: str, data: dict) -> tuple[str, str]:
-    """把内部引用转成 (显示文字, logo_id)。"""
+    """把内部引用转成（显示文字，logo_id）。"""
     if not ref:
         if slot in ("hard", "see"):
             return ("跟日常一样", "") if _caps_cfg(data)["daily"] else ("还没接服务", "")

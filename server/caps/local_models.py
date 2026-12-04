@@ -143,7 +143,7 @@ def own_models_root() -> Path:
 
 
 def external_asr_dirs() -> list[tuple[str, Path]]:
-    """本机其他应用或技能里现成的 ASR 模型目录：(来源名称, 目录路径)。"""
+    """本机其他应用或技能里现成的 ASR 模型目录：（来源名称，目录路径）。"""
     extra = os.environ.get("SA_EXTERNAL_MODEL_DIRS")
     if extra is not None:
         if not extra.strip():

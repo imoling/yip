@@ -54,6 +54,11 @@ ASK_VIDEO = re.compile(
 CONFIRM_VIDEO = re.compile(r"^(?:拍|拍吧|拍个看看|拍来看看|录|录吧|录个看看|好|好的|可以|行|确认|来吧)[！!。.～~]*$")
 
 _PENDING_VIDEO: dict[str, float] = {}  # 兼容旧确认态（当前直接后台开录，不再询价打断）
+_SELFIE_INFLIGHT: dict[str, dict] = {}  # project_path -> {"task": Task, "scene": dict, "started_at": float}
+_SELFIE_LAST_SENT: dict[str, tuple[float, dict]] = {}  # project_path -> (ts, scene)
+_VIDEO_INFLIGHT: dict[str, object] = {}  # project_path -> Task
+SELFIE_COOLDOWN_SEC = 25.0
+RETAKE_HINT = re.compile(r"重拍|再来|再拍|换一|另一张|新拍")
 
 # 4 个固定工作室空间：每次拍照都在这几个固定角落里发生，避免每次出图房间完全陌生
 FIXED_SPACES = {
@@ -479,10 +484,42 @@ async def take_selfie(*, now: dt.datetime | None = None, hint: str = "", scene: 
     return entry
 
 
-def start_selfie_shoot(project_path: str = "", hint: str = "", scene: dict | None = None) -> dict:
-    """后台异步拍一张自拍：先定场景秒回文字，顶栏亮拍照动效，拍好自动发进对话（自动继承微信/电脑通道）。"""
+def selfie_busy(project_path: str = "") -> bool:
+    """当前会话是否已有正在生成的自拍任务。"""
+    key = project_path or ""
+    cur = _SELFIE_INFLIGHT.get(key)
+    if not cur:
+        return False
+    task = cur.get("task")
+    if task is not None and task.done():
+        _SELFIE_INFLIGHT.pop(key, None)
+        return False
+    return True
+
+
+def start_selfie_shoot(
+    project_path: str = "",
+    hint: str = "",
+    scene: dict | None = None,
+    *,
+    force: bool = False,
+) -> dict:
+    """后台异步拍一张自拍：同一时间只拍一张，正在拍或刚发完时不重复生成。"""
     import asyncio
     from . import events
+
+    key = project_path or ""
+    # 1. 正在拍：直接复用在跑的那一张，绝不并发/连续生成多张
+    if selfie_busy(key):
+        cur_scene = dict(_SELFIE_INFLIGHT[key].get("scene") or {})
+        return {**cur_scene, "status": "busy"}
+
+    # 2. 刚刚发完不久（且不是明确要求重拍）：避免连续发图刷屏
+    last = _SELFIE_LAST_SENT.get(key)
+    if last and not force and not RETAKE_HINT.search(hint or ""):
+        last_ts, last_scene = last
+        if time.time() - last_ts < SELFIE_COOLDOWN_SEC:
+            return {**dict(last_scene), "status": "recent"}
 
     chosen = scene or pick_scene(hint=hint)
 
@@ -496,14 +533,17 @@ def start_selfie_shoot(project_path: str = "", hint: str = "", scene: dict | Non
                 kind="chat",
                 selfie={"url": shot["url"], "caption": shot.get("scene_tag", "")},
             )
+            _SELFIE_LAST_SENT[key] = (time.time(), chosen)
         except Exception as e:  # noqa: BLE001
             print(f"[selfie] 生成失败：{e}", flush=True)
             events.message(None, "assistant", "这会儿有点背光 没拍好 晚点再发你", project_path=project_path, kind="chat")
         finally:
+            _SELFIE_INFLIGHT.pop(key, None)
             events.publish("activity", {"kind": ""})
 
-    asyncio.create_task(_run())
-    return chosen
+    task = asyncio.create_task(_run())
+    _SELFIE_INFLIGHT[key] = {"task": task, "scene": chosen, "started_at": time.time()}
+    return {**chosen, "status": "started"}
 
 
 async def record_video(prompt_hint: str = "", *, seconds: int = 5, now: dt.datetime | None = None) -> dict:
@@ -582,10 +622,15 @@ async def record_video(prompt_hint: str = "", *, seconds: int = 5, now: dt.datet
     }
 
 
-def start_video_shoot(project_path: str = "", action: str = "") -> None:
-    """后台异步录一段自拍小视频：推顶栏录影动效，录完自动发进对话，失败用自然生活口吻兜底。"""
+def start_video_shoot(project_path: str = "", action: str = "") -> bool:
+    """后台异步录一段自拍小视频：同一时间只录一段，避免重复触发。"""
     import asyncio
     from . import events
+
+    key = project_path or ""
+    prev = _VIDEO_INFLIGHT.get(key)
+    if prev is not None and not prev.done():
+        return False
 
     async def _run() -> None:
         events.publish("activity", {"kind": "video", "text": "正在录视频…"})
@@ -596,6 +641,8 @@ def start_video_shoot(project_path: str = "", action: str = "") -> None:
             print(f"[selfie-video] 录制失败：{e}", flush=True)
             events.message(None, "assistant", "刚刚镜头没对上焦 没录好 晚点再拍给你", project_path=project_path, kind="chat")
         finally:
+            _VIDEO_INFLIGHT.pop(key, None)
             events.publish("activity", {"kind": ""})
 
-    asyncio.create_task(_run())
+    _VIDEO_INFLIGHT[key] = asyncio.create_task(_run())
+    return True

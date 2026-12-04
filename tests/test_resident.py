@@ -118,3 +118,78 @@ def test_cli_resume_commands(fresh_db):
     assert worker_acp._resume_cmd(["codex", "exec", "-"], me, False) == ["codex", "exec", "-"]
     assert worker_acp._resume_cmd(["claude", "-p"], me, True) == ["claude", "--resume", "019a-abcdef12", "-p"]
     assert worker_acp.SID_RE.match("session id: 019a2b3c-4d5e").group(1) == "019a2b3c-4d5e"
+
+
+@pytest.mark.asyncio
+async def test_resident_compact_and_context_status(tmp_path, monkeypatch):
+    from server import db, events, llm, project, resident, worker_acp
+    from server.workers import registry
+
+    monkeypatch.setattr(llm, "configured", lambda: False)
+    proj = tmp_path / "demo"
+    proj.mkdir()
+    pp = str(proj.resolve())
+    project.open_project(pp)
+    wid = "developer"
+    resident.set_choice(pp, wid)
+
+    cur = resident._create(pp, wid, "第一轮目标")
+    kid = resident.kid_of(cur)
+    db.update("tasks", kid["id"], status="done", ext_session="sess-old-1", tokens_used=150_000)
+
+    for i in range(10):
+        events.message(cur["id"], "user", f"问题 {i}", project_path=pp)
+        events.message(cur["id"], "assistant", f"结论 {i}", project_path=pp, kind="turn", worker_id=wid)
+
+    st = resident.context_status(pp, wid)
+    assert st is not None
+    assert st["turns"] == 10 and st["level"] == "warm" and st["can_compact"] is True
+
+    res = await resident.compact(pp, wid=wid, focus="保留接口改动")
+    assert res["ok"] is True and res["turns"] == 10
+    assert "保留接口改动" in res["summary"]
+
+    kid_after = db.task(kid["id"])
+    assert kid_after["ext_session"] == ""
+    assert int(kid_after["tokens_used"]) == 0
+    assert "保留接口改动" in (kid_after["handoff_note"] or "")
+
+    # 压缩后水位归零
+    st2 = resident.context_status(pp, wid)
+    assert st2["turns"] == 0 and st2["level"] == "ok" and st2["compacted"] is True
+
+    # 下一轮 fresh prompt 应带上压缩交接摘要
+    card = registry.get(wid)
+    prompt = worker_acp._resident_prompt(card, {"task_id": kid["id"], "goal": "继续下一步", "inbox": ["继续下一步"]}, proj, fresh=True)
+    assert "上下文压缩交接摘要" in prompt and "保留接口改动" in prompt
+
+
+@pytest.mark.asyncio
+async def test_acp_node_auto_compacts_on_context_overflow(tmp_path, monkeypatch):
+    from server import db, events, llm, project, resident, worker_acp
+
+    monkeypatch.setattr(llm, "configured", lambda: False)
+    proj = tmp_path / "demo2"
+    proj.mkdir()
+    pp = str(proj.resolve())
+    project.open_project(pp)
+    wid = "developer"
+    cur = resident._create(pp, wid, "长任务")
+    kid = resident.kid_of(cur)
+    db.update("tasks", kid["id"], status="running", ext_session="sess-full")
+    events.message(cur["id"], "user", "之前一轮", project_path=pp)
+    events.message(cur["id"], "assistant", "之前结论", project_path=pp, kind="turn", worker_id=wid)
+
+    calls = {"n": 0}
+
+    async def fake_once(s: dict) -> dict:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("API error: maximum context length exceeded")
+        assert (db.task(kid["id"]) or {}).get("ext_session") == ""
+        return {"result": "压缩接力后成功", "inbox": []}
+
+    monkeypatch.setattr(worker_acp, "_acp_node_once", fake_once)
+    out = await worker_acp.acp_node({"task_id": kid["id"], "worker_id": wid, "goal": "继续"})
+    assert calls["n"] == 2
+    assert out["result"] == "压缩接力后成功"

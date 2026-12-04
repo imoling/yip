@@ -225,9 +225,11 @@ async def test_test_fixtures_are_not_problems(tmp_path):
 
 
 async def test_easy_job_delivers_first_then_reviews(model, monkeypatch):
-    """一般的活：机器检查过了先交；后台细看发现问题，说一声、退回改，改好再交一版。"""
+    """多块的活：机器检查过了先交；后台细看发现问题，说一声、退回改，改好再交一版。
+    （单兵的简单活交了就完，不在后台细看，见 test_single_easy_job_skips_post_review）"""
     c, st = model
-    monkeypatch.setattr(graph, "rule_plan", lambda g: [{"title": "写", "goal": "写简报", "steps": 3}])
+    monkeypatch.setattr(graph, "rule_plan", lambda g: [{"title": "写", "goal": "写简报", "steps": 3},
+                                                       {"title": "核", "goal": "核对简报里的数", "steps": 3}])
     judged = []
 
     async def judge(msgs, **k):
@@ -252,7 +254,7 @@ async def test_easy_job_delivers_first_then_reviews(model, monkeypatch):
     i = next(i for i, x in enumerate(first) if "细看下来" in x)
     assert first[i - 1].startswith("做完了"), "先交给主人，才在后台细看"
     assert await wait(lambda: says()[-1].startswith("改好了"), 30), says()
-    assert db.task(mid)["status"] == "done" and len(judged) == 2, "交付前没审，后台审一次，改好后再审一次"
+    assert db.task(mid)["status"] == "done" and len(judged) == 3, "交付前没审；后台两块各审一次，退回的那块改好后再审一次"
 
 
 def test_word_format_not_fooled_by_wordcount():

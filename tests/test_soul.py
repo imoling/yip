@@ -1,6 +1,8 @@
 """Yip 的灵魂：内置规矩 + 人设卡；对话里能改名、改性格，纠正一次记成规矩；白天偶尔主动说两句（默认关）。"""
 import datetime as dt
 
+import pytest
+
 from server import db, events, llm, memory, settings, setup, soul
 from server.router import front
 
@@ -52,8 +54,11 @@ async def test_reply_uses_soul_and_asks_name_once(fresh_db, monkeypatch):
     async def fake_tools(msgs, tools, **k):
         seen.append(msgs[0]["content"])
         return {"content": "在呢——有事说。"}
+    async def fake_stream(msgs, tools, on_delta=None, **k):
+        return await fake_tools(msgs, tools, **k)
     monkeypatch.setattr(llm, "configured", lambda: True)
     monkeypatch.setattr(llm, "chat_tools", fake_tools)
+    monkeypatch.setattr(llm, "chat_tools_stream", fake_stream)
     assert await front.reply("在吗") == "在呢，有事说"
     assert seen[0].startswith("你是Yip") and "还没给你起名字" in seen[0]
     await front.reply("在吗")
@@ -77,3 +82,48 @@ def test_nudge_due_rules(fresh_db):
     u2 = events.message(None, "user", "好")
     db.ex("UPDATE messages SET created_at=? WHERE id=?", (int(MON_10.timestamp() * 1000) - 1800_000, u2["id"]))
     assert not soul.due(MON_10, 0.0), "一天最多两次"
+
+
+@pytest.mark.asyncio
+async def test_selfie_shoot_no_duplicate_while_busy_or_recent(monkeypatch):
+    import asyncio
+    from server import events, selfie
+
+    selfie._SELFIE_INFLIGHT.clear()
+    selfie._SELFIE_LAST_SENT.clear()
+
+    gate = asyncio.Event()
+    calls = {"n": 0}
+
+    async def fake_take_selfie(hint: str = "", scene: dict | None = None):
+        calls["n"] += 1
+        await gate.wait()
+        return {"url": "/api/chat-media/test.png", "scene_tag": "茶歇小沙发角"}
+
+    monkeypatch.setattr(selfie, "take_selfie", fake_take_selfie)
+    monkeypatch.setattr(selfie, "pick_scene", lambda hint="": {"summary": "在喝茉莉花茶", "scene_tag": "茶歇小沙发角"})
+    monkeypatch.setattr(events, "publish", lambda *a, **kw: None)
+    monkeypatch.setattr(events, "message", lambda *a, **kw: {})
+
+    r1 = selfie.start_selfie_shoot(project_path="")
+    assert r1["status"] == "started"
+    # 正在拍期间再收到其他消息触发，直接拦截，不新开第二张
+    r2 = selfie.start_selfie_shoot(project_path="")
+    assert r2["status"] == "busy"
+    r3 = selfie.start_selfie_shoot(project_path="")
+    assert r3["status"] == "busy"
+
+    gate.set()
+    await asyncio.sleep(0.05)
+    assert calls["n"] == 1
+
+    # 刚发完不久的冷却期内，普通触发不连续再拍
+    r4 = selfie.start_selfie_shoot(project_path="")
+    assert r4["status"] == "recent"
+    assert calls["n"] == 1
+
+    # 明确说「重拍」时允许再拍一张
+    r5 = selfie.start_selfie_shoot(project_path="", hint="重拍一张")
+    assert r5["status"] == "started"
+    await asyncio.sleep(0.05)
+    assert calls["n"] == 2

@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-license.svg" alt="Apache-2.0"></a>
-  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version.svg" alt="0.8.0">
+  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version.svg" alt="0.9.0">
   <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-platform.svg" alt="macOS">
 </p>
 
@@ -158,7 +158,7 @@ Yip 不只是冰冷的工具，也是一个可以按你喜好定制形象与性�
 
 ### 直接安装
 
-到 [GitHub Releases](https://github.com/imoling/yip/releases) 下载 macOS 安装包（`Yip_0.8.0_aarch64.dmg`）或 Windows 预览版。国内访问 GitHub 较慢可从 [Gitee 镜像](https://gitee.com/imoling/yip) 拉取代码：`git clone https://gitee.com/imoling/yip.git`。
+到 [GitHub Releases](https://github.com/imoling/yip/releases) 下载 macOS 安装包（`Yip_0.9.0_aarch64.dmg`）或 Windows 预览版。国内访问 GitHub 较慢可从 [Gitee 镜像](https://gitee.com/imoling/yip) 拉取代码：`git clone https://gitee.com/imoling/yip.git`。
 
 ### 从源码运行桌面版（macOS）
 

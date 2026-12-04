@@ -31,6 +31,12 @@ export function App() {
   const [prevView, setPrevView] = useState<View>("chat");
   const [studioDir, setStudioDir] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(() => localStorage.getItem("yip.rail") !== "0");
+  const [railW, setRailW] = useState<number>(() => Number(localStorage.getItem("yip.railW")) || 336);
+  const [docRightW, setDocRightW] = useState<number | null>(() => {
+    const v = Number(localStorage.getItem("yip.docRightW"));
+    return v >= 280 ? v : null;
+  });
+  const [resizing, setResizing] = useState(false);
   const [settingsTab, setSettingsTab] = useState<LegacySettingsTab>("soul");
 
   const openSettings = useCallback((tab: LegacySettingsTab = "soul") => {
@@ -51,7 +57,7 @@ export function App() {
     setJumpUrl(null);
     setBrowserOpen(true);
   }, []);
-  const { state, workers, settings, stream, fsTick, reload } = useData(ready, onBrowserEvent);
+  const { state, workers, settings, stream, fsTick, fileTick, reload } = useData(ready, onBrowserEvent);
   // 第一次见面：没走过欢迎、又没配模型或没起名时弹；去设置里填密钥时先收起，关掉设置从「模型」那步接着
   const [welcome, setWelcome] = useState<null | number>(null);
   const sendRef = useRef<(t: string) => Promise<boolean>>(async () => false);  // 「交给 Yip」用，Hook 要在提前 return 之前
@@ -86,6 +92,17 @@ export function App() {
   const composer = useRef<ComposerHandle>(null);
   const onReady = useCallback(() => setReady(true), []);
   const refresh = useCallback(() => { reload().catch(() => {}); }, [reload]);
+
+  // 兜底：按钮里调接口失败又没人接（删连接器、删记忆这类一行写完的），别让它悄悄吞掉，在错误条上说一声
+  useEffect(() => {
+    const onRej = (e: PromiseRejectionEvent) => {
+      const msg = e.reason instanceof Error ? e.reason.message : String(e.reason || "");
+      if (!msg || msg === "连不上后台" || /aborted|AbortError/i.test(msg)) return;
+      setErr(msg.length > 80 ? `${msg.slice(0, 80)}…` : msg);
+    };
+    window.addEventListener("unhandledrejection", onRej);
+    return () => window.removeEventListener("unhandledrejection", onRej);
+  }, []);
 
   // 关窗只是藏到菜单栏，活照常干；要我确认的事多了，窗口不在前台时发通知
   const elsewhereN = (state.elsewhere || []).reduce((n, e) => n + e.count, 0);  // 项目、目标里等你确认的
@@ -195,9 +212,55 @@ export function App() {
   const showFile = view === "chat" && !!file;
   const showBrowser = view === "chat" && !file && browserOpen;
   const showWideRight = showFile || showBrowser;
+  const hasRight = showWideRight || showRail;
+
+  const startResizeRight = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const vw = window.innerWidth;
+    const isDoc = showWideRight;
+    const startW = isDoc ? (docRightW ?? Math.round((vw - 84) * 0.52)) : railW;
+    setResizing(true);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+    let last = startW;
+    const onMove = (ev: MouseEvent) => {
+      const minW = isDoc ? 320 : 260;
+      const maxW = Math.max(minW, vw - 84 - 320);
+      last = Math.max(minW, Math.min(maxW, Math.round(startW + (startX - ev.clientX))));
+      if (isDoc) setDocRightW(last);
+      else setRailW(last);
+    };
+    const onUp = () => {
+      setResizing(false);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      localStorage.setItem(isDoc ? "yip.docRightW" : "yip.railW", String(last));
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const resetResizeRight = () => {
+    if (showWideRight) {
+      setDocRightW(null);
+      localStorage.removeItem("yip.docRightW");
+    } else {
+      setRailW(336);
+      localStorage.removeItem("yip.railW");
+    }
+  };
+
+  const winCols = showWideRight
+    ? `84px minmax(320px, 1fr) 4px ${docRightW ? `${docRightW}px` : "minmax(360px, 1.1fr)"}`
+    : showRail
+      ? `84px minmax(320px, 1fr) 4px ${railW}px`
+      : "84px minmax(0, 1fr)";
 
   return (
-    <div className={`win ${showWideRight ? "doc" : showRail ? "" : "wide"}`}>
+    <div className={`win ${showWideRight ? "doc" : showRail ? "" : "wide"} ${resizing ? "resizing" : ""}`} style={{ gridTemplateColumns: winCols }}>
       <Side view={view === "studio" && goalPage ? "automations" : view} waiting={waiting} settings={settings}
         onView={(v) => {
           if (v === "studio" && view === "studio") window.dispatchEvent(new CustomEvent("yip:studio-home"));
@@ -230,6 +293,7 @@ export function App() {
           recentProjects={state.projects || []}
           connectors={state.connectors}
           fsTick={fsTick}
+          fileTick={fileTick}
           initialPath={studioDir}
           onConsumeInitial={() => setStudioDir(null)}
           onConnectors={() => setView("connectors")}
@@ -259,6 +323,14 @@ export function App() {
               setWelcome(1);
             }
           }}
+        />
+      )}
+      {hasRight && (
+        <div
+          className="win-resizer"
+          title="拖动调整宽度，双击恢复默认"
+          onMouseDown={startResizeRight}
+          onDoubleClick={resetResizeRight}
         />
       )}
       {showFile && file && <FilePane a={file} onClose={() => setFile(null)} />}

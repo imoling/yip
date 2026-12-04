@@ -444,8 +444,16 @@ async def summarize(s: SupervisorState) -> dict:
     folder = context_file.project_dir(mid)
     live = {mid} | {k["id"] for k in kids}  # 推翻前那一轮的队员已经删了，他们写的文件不算这次的交付
     made = [a for a in artifacts.listing(mid) if Path(a["path"]).exists() and a["task_id"] in live]
-    files = sorted({str(Path(a["path"]).relative_to(folder)) if Path(a["path"]).is_relative_to(folder) else a["name"]
-                    for a in made})
+    ws_root = settings.workspace()
+
+    def _shown(a: dict) -> str:
+        # 改的是这件事文件夹外的现有文件（比如 素材/报价说明.docx）：给相对工作文件夹的路径，
+        # 只给文件名的话「还差什么」会以为文件没写回原处
+        p = Path(a["path"])
+        if p.is_relative_to(folder):
+            return str(p.relative_to(folder))
+        return str(p.relative_to(ws_root)) if p.is_relative_to(ws_root) else str(p)
+    files = sorted({_shown(a) for a in made})
     paths = [Path(a["path"]) for a in made]
     deliver = deliverables(made, main["goal"])
     # 交给主人的只有：一份报告 + 能直接用的东西（网页、代码、Office、表格）；各人的笔记、中间稿不给，在「产物」里还能找到

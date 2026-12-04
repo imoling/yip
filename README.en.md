@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-license.svg" alt="Apache-2.0"></a>
-  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version.svg" alt="0.8.0">
+  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version.svg" alt="0.9.0">
   <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-platform.svg" alt="macOS">
 </p>
 
@@ -145,7 +145,7 @@ Settings is a 5-module full-screen workspace (**Yip Persona / Models & Capabilit
 
 ### Install
 
-Download the macOS installer (`Yip_0.8.0_aarch64.dmg`) or Windows preview from [GitHub Releases](https://github.com/imoling/yip/releases). Mirror in China: [Gitee](https://gitee.com/imoling/yip).
+Download the macOS installer (`Yip_0.9.0_aarch64.dmg`) or Windows preview from [GitHub Releases](https://github.com/imoling/yip/releases). Mirror in China: [Gitee](https://gitee.com/imoling/yip).
 
 ### Run from source (macOS)
 

@@ -106,7 +106,10 @@ async def test_chat_key_never_stored(fresh_db, monkeypatch):
         raise llm.LLMError("不调真模型")
     monkeypatch.setattr(llm, "configured", lambda: True)
     monkeypatch.setattr(settings, "configured", lambda: True)
+    async def fake_stream(messages, tools, on_delta=None, **k):
+        return await fake_tools(messages, tools, **k)
     monkeypatch.setattr(llm, "chat_tools", fake_tools)
+    monkeypatch.setattr(llm, "chat_tools_stream", fake_stream)
     monkeypatch.setattr(llm, "chat", no_model)
     monkeypatch.setattr(llm, "chat_json", no_model)
     monkeypatch.setattr(mcp, "test", fake_test)
@@ -139,7 +142,9 @@ async def test_fetch_falls_back_to_keenable(fresh_db, monkeypatch):
 
     async def kf(url):
         return "# 标题\n正文很长"
+    from server.tools import browser
     monkeypatch.setattr(web.httpx, "AsyncClient", C)
     monkeypatch.setattr(web, "keenable_fetch", kf)
+    monkeypatch.setattr(browser, "available", lambda: False)  # 不真起浏览器
     out = await web.web_fetch(Ctx("t", "m", "w", settings.workspace()), "https://spa.example.com")
     assert "正文很长" in out

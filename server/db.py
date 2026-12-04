@@ -86,6 +86,7 @@ COLUMNS = [("tasks", "grants", "TEXT DEFAULT '[]'"), ("memories", "source", "TEX
            ("tasks", "goal_id", "TEXT"), ("memories", "goal_id", "TEXT"),
            ("approvals", "answer", "TEXT"),
            ("tasks", "handoff_note", "TEXT"),
+           ("tasks", "compact_at", "INTEGER DEFAULT 0"),
            ("tasks", "tokens_used", "INTEGER DEFAULT 0"),
            ("tasks", "token_limit", "INTEGER DEFAULT 0"),
            ("tasks", "project_path", "TEXT DEFAULT ''"),

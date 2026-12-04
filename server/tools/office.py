@@ -4,7 +4,7 @@
 - make_docx：标题、一二级标题、段落、要点、表格
 - make_xlsx：几个工作表，首行加粗、冻结、列宽按内容
 - make_pdf：Markdown 排成网页，用本机 Chrome 打印成 PDF
-读这些文件用 read_file（会抽出文字）。颜色和 Yip 界面一致：墨绿主色，不用紫色。
+读这些文件用 read_file（会抽出文字）；改现有文件里的字用 office_outline 看位置、office_edit 按原文改。颜色和 Yip 界面一致：墨绿主色，不用紫色。
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 from .. import artifacts
-from . import WRITE, Ctx, Tool, ToolError, obj
+from . import READ, WRITE, Ctx, Tool, ToolError, clip, obj
 from .files import inside
 
 ACCENT = (0x2F, 0x7D, 0x5B)
@@ -301,7 +301,70 @@ DOC_BLOCK = {"type": "object", "properties": {
     "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "表格，第一行是表头"}},
     "required": ["type"]}
 
+async def office_outline(ctx: Ctx, path: str) -> str:
+    """看一份 Word / PPT / Excel 的每段文字和位置；Word 里别人写的批注也列出来"""
+    import asyncio
+    from .. import officetext
+    from .files import inside
+    p = inside(ctx, path, read=True)
+    if not p.is_file():
+        raise ToolError(f"没有这个文件：{path}")
+    if p.suffix.lower() not in officetext.OFFICE_EXT:
+        raise ToolError("只看 .docx / .pptx / .xlsx")
+    rows = await asyncio.to_thread(officetext.outline, p)
+    lines = [f"[{r['where']}] {r['text']}" for r in rows]
+    if p.suffix.lower() == ".docx":
+        cs = await asyncio.to_thread(officetext.word_comments, p)
+        if cs:
+            lines.append("\n## 文件里的批注")
+            lines += [f"[{c['where']}] {c['author']}：{c['comment']}（圈住：{c['quote'][:60]}）" for c in cs]
+    return clip("\n".join(lines) or "（没有文字）", 20000)
+
+
+async def office_edit(ctx: Ctx, path: str, edits: list) -> str:
+    """按原文改 Office 文件里的字：样式、排版、图片、母版都不动，只换这几个字"""
+    import asyncio
+    from .. import officetext, project
+    from .files import inside
+    p = inside(ctx, path)
+    if not p.is_file():
+        raise ToolError(f"没有这个文件：{path}")
+    if p.suffix.lower() not in officetext.OFFICE_EXT:
+        raise ToolError("只改 .docx / .pptx / .xlsx；别的文件用 edit_file")
+    if not isinstance(edits, list) or not edits:
+        raise ToolError("edits 要给至少一处修改")
+    conflict = project.mark_write_start(p, ctx.task_id, ctx.worker_id)
+    if conflict:
+        raise ToolError(conflict)
+    try:
+        r = await asyncio.to_thread(officetext.edit_file, p, [e for e in edits if isinstance(e, dict)])
+    finally:
+        project.mark_write_end(p, ctx.task_id)
+    if r["changed"]:
+        artifacts.record(ctx, p)
+    out = []
+    for i, x in enumerate(r["results"], 1):
+        out.append(f"{i}. 已改 [{x['where']}]「{x['old'][:40]}」→「{x['new'][:40]}」" if x["ok"]
+                   else f"{i}. 没改：{x['error']}（「{x.get('quote', '')}」）")
+    return f"改了 {r['changed']} 处，其余原样保留\n" + "\n".join(out)
+
+
+OFFICE_EDIT = {"type": "object", "properties": {
+    "quote": {"type": "string", "description": "要换掉的原文，照抄 office_outline 里的字，越短越准"},
+    "new": {"type": "string", "description": "换成什么；删掉就给空串"},
+    "where": {"type": "string", "description": "office_outline 给的位置，如 第 9 页、第 22 段、预算!B4；原文重复时必填"},
+    "before": {"type": "string", "description": "原文前面紧挨着的几个字，原文重复时帮着定位"},
+    "after": {"type": "string", "description": "原文后面紧挨着的几个字"}},
+    "required": ["quote", "new"]}
+
 TOOLS = [
+    Tool("office_outline", "看一份现有的 Word / PPT / Excel：每段文字和它的位置，Word 里别人写的批注也列出来。改之前先看",
+         obj({"path": {"type": "string"}}, ["path"]),
+         office_outline, READ, lambda a: f"看 {a.get('path', '')} 的结构", "看文档结构"),
+    Tool("office_edit", "改现有的 Word / PPT / Excel 里的字：按原文定位，只换这几个字，样式、排版、图片、母版都不动。"
+         "按批注改 Office 文件一律用它，不要用 make_docx / make_pptx 重新生成",
+         obj({"path": {"type": "string"}, "edits": {"type": "array", "items": OFFICE_EDIT}}, ["path", "edits"]),
+         office_edit, WRITE, lambda a: f"改 {a.get('path', '')} · {len(a.get('edits') or [])} 处", "改文档"),
     Tool("make_pptx", "生成 PPT（.pptx，16:9，排好版）：给标题和每页的要点 / 讲稿就行，不要自己写脚本。路径相对工作文件夹",
          obj({"path": {"type": "string", "description": "比如 商务英语自我介绍/自我介绍.pptx"},
               "title": {"type": "string"}, "subtitle": {"type": "string"},

@@ -272,7 +272,7 @@ def system_prompt(card, s: dict, skills) -> str:
         "每一步都会先问主人，所以步骤要少、要准\n"
         f"- 代码、网页这类能运行的东西直接写进项目文件夹（网页入口是 {folder}/index.html，双击能打开，不依赖构建和联网）；"
         "写完自己检查：脚本用 execute 跑一下，网页用 check_page 打开并跑脚本模拟操作\n"
-        "- 要 PPT / Word / Excel / PDF：用 make_pptx / make_docx / make_xlsx / make_pdf 直接生成（给结构化的内容，工具排版），不要自己写脚本；读这类文件用 read_file\n"
+        "- 要 PPT / Word / Excel / PDF：用 make_pptx / make_docx / make_xlsx / make_pdf 直接生成（给结构化的内容，工具排版），不要自己写脚本；读这类文件用 read_file；改现有的 Office 文件先 office_outline 再 office_edit，不要重新生成\n"
         f"- 文字类结果（需求、调研、测试报告、审查意见）写成 Markdown：{folder}/{title}-{mine}.md；写完不要整篇复述\n"
         "- 日期：原文只写了月日、或者说「明天」「下周三」，年份和具体哪天按今天的日期推；写星期几前用 execute 跑 python3 -c 算一下，不要猜\n"
         "- 最后一条回复不调工具，用 3 到 6 行说清：做了什么、交了哪些文件、怎么用、还有什么没做好",

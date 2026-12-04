@@ -70,8 +70,28 @@ def front(text: str) -> dict:
     return out
 
 
+_DOC_CACHE: dict[tuple[str, str], tuple[tuple[int, int, bool], SkillDoc]] = {}
+
+
 def load_dir(d: Path, source: str = "global") -> SkillDoc | None:
+    """读一个技能；按 SKILL.md 的修改时间和大小缓存，没变就不重新解析（队员列表每次都要过一遍全部技能）"""
     f = d / "SKILL.md"
+    try:
+        st = f.stat()
+    except OSError:
+        return None
+    key = (str(d), source)
+    sig = (st.st_mtime_ns, st.st_size, (d / "scripts" / "main.py").is_file())
+    hit = _DOC_CACHE.get(key)
+    if hit and hit[0] == sig:
+        return hit[1]
+    doc = _load_dir(d, source, f)
+    if doc:
+        _DOC_CACHE[key] = (sig, doc)
+    return doc
+
+
+def _load_dir(d: Path, source: str, f: Path) -> SkillDoc | None:
     if not f.is_file():
         return None
     text = f.read_text("utf-8", errors="replace")

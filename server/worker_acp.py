@@ -64,15 +64,31 @@ async def emit_thought(tid: str, text: str) -> None:
         events.event(tid, "thought", await to_zh(text))
 
 
+_OVERFLOW_RE = re.compile(
+    r"context[_\s-]*length|maximum\s+context|prompt\s+is\s+too\s+long|too\s+many\s+tokens|"
+    r"token\s+limit|input\s+is\s+too\s+long|exceed(?:s|ed)?\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:context|token)",
+    re.I,
+)
+
+
+def _is_context_overflow(exc: BaseException) -> bool:
+    return bool(_OVERFLOW_RE.search(str(exc or "")))
+
+
 def _resident_prompt(card, s: dict, project_dir: Path, *, fresh: bool) -> str:
     """驻场模式发给外部队员的话：就是主人的原话。头一轮带一句工作目录的规矩；
-    接不上上一轮的会话（重启过、这个命令行不支持续接）时补上前几轮的来龙去脉。"""
+    刚执行过 /compact 时带压缩交接摘要；接不上上一轮会话时补上前几轮的来龙去脉。"""
     inbox = [x for x in (s.get("inbox") or []) if str(x).strip()]
     words = "\n\n".join(inbox) if inbox else s["goal"]
     if not fresh:
         return words
     head = (f"你是 Yip 里的「{card.name}」，在 `{project_dir}` 里干活，只改这个目录里的文件；"
             "代码仓里不要新建汇报用的 Markdown，编译产物、日志放 `.yip/tmp/`。" + LANG_RULE)
+    me = db.task(s["task_id"]) or {}
+    handoff = str(me.get("handoff_note") or "").strip()
+    if handoff:
+        head += "\n\n## 上下文压缩交接摘要（接着做，不要推倒重来）\n" + handoff
+        return head + "\n\n" + words
     from . import resident
     main = _main_of(s["task_id"])
     past = [t for t in resident.turns(main["id"]) if t.get("reply")][-6:] if main.get("kind") == "resident" else []
@@ -504,6 +520,26 @@ async def ask_owner(s: dict, main: dict, spec, *, tool_key: str, title: str, kin
 
 
 async def acp_node(s: dict) -> dict:
+    """驻场模式若命中外部队员上下文超长报错，自动压缩并新开干净会话重试一次。"""
+    try:
+        return await _acp_node_once(s)
+    except Exception as exc:
+        tid = s["task_id"]
+        me = db.task(tid) or {}
+        main = _main_of(tid)
+        pp = (main.get("project_path") or "").strip()
+        if bool(me.get("resident")) and pp and _is_context_overflow(exc):
+            from . import resident as res_mod
+            wid = s["worker_id"]
+            card = registry.get(wid)
+            events.event(tid, "step", "上下文已满，自动压缩并新开会话接着做",
+                         tool=wid, label=card.name if card else wid)
+            await res_mod.compact(pp, wid=wid, auto=True)
+            return await _acp_node_once(s)
+        raise
+
+
+async def _acp_node_once(s: dict) -> dict:
     """LangGraph 队员节点：调用外部 ACP 队员完成当前任务。"""
     wid = s["worker_id"]
     card = registry.get(wid)

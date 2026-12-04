@@ -5,7 +5,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api, rawUrl, uploadFile, type Upload } from "../api";
 import { pickFolder } from "../tauri";
-import type { Worker } from "../types";
+import type { ResidentCtx, Worker } from "../types";
 import { size } from "../util";
 import { avatarOf } from "./Avatar";
 import yipIcon from "../assets/icon.webp";
@@ -33,7 +33,8 @@ interface Props {
   /** 驻场选择器：value 是选中的队员 id，"yip" 表示 Yip 派活；talking 是这个目录里还在聊的队员和轮数 */
   /** model / onModel：驻场的是外部队员时，临时换它用的模型（空串用队员页配的默认），下一轮生效 */
   resident?: { value: string; talking: Record<string, number>; onChange: (wid: string) => void;
-    model?: string; onModel?: (m: string) => void };
+    model?: string; onModel?: (m: string) => void;
+    ctx?: ResidentCtx | null; compacting?: boolean; onCompact?: () => void };
   /** 选中的驻场队员正在干活：发送键变成停下 */
   running?: boolean;
   onStop?: () => void;
@@ -51,6 +52,7 @@ export const MODES: [Mode, string, string][] = [
   ["allow_all", "全部放行", "除了发邮件，什么都不问"],
 ];
 export const SLASH: [string, string][] = [
+  ["/compact", "压缩驻场上下文，新开会话并带摘要接力"],
   ["/init", "扫描当前项目，自动提炼项目结构、常用命令与协作上下文"],
   ["/新事", "不插进正在做的事，另起一件"],
   ["/自动化", "到点自动做，比如每个工作日 9 点"],
@@ -59,6 +61,33 @@ export const SLASH: [string, string][] = [
   ["/计划", "这件事先给我看计划"],
   ["/清屏", "界面清空，聊天记录和 Yip 的记忆都还在"],
 ];
+
+const CMD_HINTS: Record<string, string> = {
+  "/compact": "可选：要重点保留什么…（回车直接压缩）",
+  "/压缩": "可选：要重点保留什么…（回车直接压缩）",
+  "/init": "可选：补充项目关注点…（回车直接扫描）",
+  "/初始化": "可选：补充项目关注点…（回车直接扫描）",
+  "/新事": "直接回车从头开始，或接着写新任务…",
+  "/记住": "写一条要记住的偏好或事实…",
+  "/自动化": "例如：每个工作日 9 点整理邮件…",
+  "/计划": "写下要先看计划的事…",
+  "/停下": "直接回车停下正在做的事",
+  "/清屏": "直接回车清屏",
+};
+
+function parseCmd(raw: string): { cmd: string; rest: string } | null {
+  const m = /^(\/\S+)\s([\s\S]*)$/.exec(raw);
+  if (!m) return null;
+  if (!(m[1] in CMD_HINTS)) return null;
+  return { cmd: m[1], rest: m[2] };
+}
+
+function fmtTok(n: number): string {
+  if (!n || n <= 0) return "";
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(n);
+}
 
 type Att = Upload & { local?: string; busy?: boolean; key: number };
 type Menu = "" | "plus" | "folder" | "mode" | "whom" | "model";
@@ -299,10 +328,34 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
   const cur = MODES.find(([m]) => m === mode) || MODES[0];
   const extWorker = p.resident ? p.workers.find((x) => x.id === p.resident!.value && x.source === "external") : undefined;
   const extM = useExtModels(extWorker ? extWorker.id : null);
+  const parsedCmd = parseCmd(text);
+  const ctx = p.resident?.ctx;
+  const showCtx = !!ctx && (ctx.turns > 0 || ctx.tokens > 0);
+  const tokLabel = showCtx ? fmtTok(ctx.tokens) : "";
   return (
     <div className="composer">
       {(p.error || err) && <div className="cerr">{p.error || err}</div>}
       {p.tray}
+      {showCtx && (
+        <div className="ctx-strip">
+          <button
+            type="button"
+            className={`ctx-compact ${ctx.level}`}
+            disabled={p.resident?.compacting || p.running || !ctx.can_compact}
+            title={ctx.can_compact ? "当前驻场上下文水位；点一下浓缩成交接摘要并新开会话（同 /compact）" : "当前驻场上下文水位（满 2 轮后可点此压缩）"}
+            onClick={() => p.resident?.onCompact?.()}
+          >
+            <span className="ctx-dot" />
+            {p.resident?.compacting
+              ? "正在压缩…"
+              : [
+                `${ctx.turns} 轮`,
+                tokLabel,
+                ctx.level === "high" ? "建议压缩" : ctx.can_compact ? "压缩" : "",
+              ].filter(Boolean).join(" · ")}
+          </button>
+        </div>
+      )}
       <div ref={box} className={`cbox ${drag ? "drag" : ""}`}
         onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDrag(true); } }}
         onDragLeave={() => setDrag(false)}
@@ -477,20 +530,51 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
             ))}
           </div>
         )}
-        <textarea
-          ref={ta}
-          rows={1}
-          value={text}
-          autoFocus
-          placeholder={drag ? "松手就加进来" : p.resident && p.resident.value !== "yip" ? "接着说，或 #文件…" : p.projectMode ? "交代项目里的任务，@队员 #文件…" : "跟 Yip 说点什么，输入 @ 可指定队员…"}
-          onChange={(e) => setText(e.target.value)}
-          onPaste={(e) => {
-            const fs = Array.from(e.clipboardData.files);
-            if (fs.length) { e.preventDefault(); add(fs); }
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "u") {
+        <div className={`cbox-edit ${parsedCmd ? "has-cmd" : ""}`}>
+          {parsedCmd && (
+            <span className="cmd-pill" title="点 × 或按退格键取消命令">
+              <code>{parsedCmd.cmd}</code>
+              <button
+                type="button"
+                aria-label="取消命令"
+                onClick={() => {
+                  setText(parsedCmd.rest);
+                  requestAnimationFrame(() => ta.current?.focus());
+                }}
+              >
+                <Icon name="x" size={10} />
+              </button>
+            </span>
+          )}
+          <textarea
+            ref={ta}
+            rows={1}
+            value={parsedCmd ? parsedCmd.rest : text}
+            autoFocus
+            placeholder={
+              drag
+                ? "松手就加进来"
+                : parsedCmd
+                  ? CMD_HINTS[parsedCmd.cmd]
+                  : p.resident && p.resident.value !== "yip"
+                    ? "接着说，或 #文件…"
+                    : p.projectMode
+                      ? "交代项目里的任务，@队员 #文件…"
+                      : "跟 Yip 说点什么，输入 @ 可指定队员…"
+            }
+            onChange={(e) => setText(parsedCmd ? `${parsedCmd.cmd} ${e.target.value}` : e.target.value)}
+            onPaste={(e) => {
+              const fs = Array.from(e.clipboardData.files);
+              if (fs.length) { e.preventDefault(); add(fs); }
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (parsedCmd && e.key === "Backspace" && parsedCmd.rest === "") {
+                e.preventDefault();
+                setText("");
+                return;
+              }
+              if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "u") {
               e.preventDefault();
               fileIn.current?.click();
               return;
@@ -560,7 +644,8 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
               send();
             }
           }}
-        />
+          />
+        </div>
         <div className="row">
           {rec === "recording" && (
             <div className="rec-bar">
@@ -578,9 +663,9 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
             const w = p.workers.find((x) => x.id === p.resident!.value);
             return (
               <button className={`whom-pick ${w ? "" : "yip"} ${menu === "whom" ? "on" : ""}`} aria-expanded={menu === "whom"}
-                onClick={() => setMenu(menu === "whom" ? "" : "whom")}>
+                onClick={() => setMenu(menu ? "" : "whom")}>
                 <img src={w ? avatarOf(w.id, p.workers) : yipIcon} alt="" />
-                {w ? w.name : "Yip 派活"}
+                <span className="whom-lbl">{w ? w.name : "Yip 派活"}</span>
                 <Icon name="chev" />
               </button>
             );
@@ -588,10 +673,12 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
           {extWorker && p.resident?.onModel && (
             <button className={`whom-pick model ${menu === "model" ? "on" : ""}`} aria-expanded={menu === "model"}
               title="这个队员用哪个模型" onClick={() => setMenu(menu === "model" ? "" : "model")}>
-              {(() => {
-                const id = p.resident!.model || extM.def;
-                return id ? extM.models.find((m) => m.id === id)?.name || id : "默认模型";
-              })()}
+              <span className="whom-lbl">
+                {(() => {
+                  const id = p.resident!.model || extM.def;
+                  return id ? extM.models.find((m) => m.id === id)?.name || id : "默认模型";
+                })()}
+              </span>
               <Icon name="chev" />
             </button>
           )}

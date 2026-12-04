@@ -54,6 +54,15 @@ def boot() -> tuple[subprocess.Popen, str]:
     for sub in ("workers", "skills"):
         if (APP / sub).exists():
             shutil.copytree(APP / sub, RUN / "data" / sub, dirs_exist_ok=True)
+    # 考的是 Yip 自己的派活和队员：外部队员（本机装了的 Codex、私有扩展里默认上岗的）一律关掉，
+    # 不然它们的网络和账号问题会算到 Yip 头上。要考外部队员设 SA_EVAL_EXTERNAL=1
+    if os.environ.get("SA_EVAL_EXTERNAL") != "1":
+        sys.path.insert(0, str(ROOT))
+        os.environ["SA_DATA_DIR"] = str(RUN / "data")
+        from server import apps, external
+        apps.load_private()  # 私有扩展里的外部队员（比如 WinWork）启动时才登记，先登记再一起关
+        off = {sid: {"enabled": False} for sid in external.BY_ID}
+        (RUN / "data" / "external_agents.json").write_text(json.dumps(off), "utf-8")
     port = free_port()
     env = {**os.environ, "SA_DATA_DIR": str(RUN / "data"), "SA_WORKSPACE": str(RUN / "ws")}
     env.pop("SA_API_TOKEN", None)
@@ -101,6 +110,15 @@ async def run_case(c: httpx.AsyncClient, case: dict) -> dict:
                   "    c.save()\n")
         subprocess.run(["python3", "-c", script, str(d)], check=True)
         out["_md5"] = {n: hashlib.md5((d / n).read_bytes()).hexdigest() for n in ("a.pdf", "b.pdf")}
+    if case.get("setup") == "review_docx":  # 按批注改现有 Word：原件带加粗和表格，改完要原样保留
+        d = RUN / "ws" / "素材"
+        d.mkdir(parents=True, exist_ok=True)
+        script = ("import sys\nfrom docx import Document\nd = Document()\nd.add_heading('项目报价说明', level=1)\n"
+                  "p = d.add_paragraph(); p.add_run('报价合计'); r = p.add_run('一百二十万元'); r.bold = True\n"
+                  "p.add_run('，交付周期 3 个月。')\nd.add_paragraph('售后服务期为一年，期满可续签。')\n"
+                  "t = d.add_table(rows=2, cols=2); t.cell(0, 0).text = '项目'; t.cell(0, 1).text = '金额'\n"
+                  "t.cell(1, 0).text = '软件'; t.cell(1, 1).text = '80 万'\nd.save(sys.argv[1])\n")
+        subprocess.run([sys.executable, "-c", script, str(d / "报价说明.docx")], check=True)
     r = (await c.post("/api/say", json={"text": case["say"]})).json()
     if r["kind"] != case["kind"]:
         fail(f"分流成 {r['kind']}，应该是 {case['kind']}")
@@ -169,6 +187,24 @@ async def run_case(c: httpx.AsyncClient, case: dict) -> dict:
             f = RUN / "ws" / "素材" / n
             if not f.exists() or hashlib.md5(f.read_bytes()).hexdigest() != h:
                 fail(f"原文件 {n} 被改动或删掉了")
+        if case.get("setup") == "review_docx":
+            from docx import Document
+            f = RUN / "ws" / "素材" / "报价说明.docx"
+            d = Document(str(f))
+            p = d.paragraphs[1]
+            runs = [(x.text, bool(x.bold)) for x in p.runs if x.text]
+            if "2 个月" not in p.text:
+                fail(f"交付周期没改成 2 个月：{p.text}")
+            if not any(b and "万" in t for t, b in runs):
+                fail(f"金额的加粗丢了：{runs}")
+            if d.paragraphs[2].text != "售后服务期为一年，期满可续签。":
+                fail(f"没批注的段落被动了：{d.paragraphs[2].text}")
+            if d.tables[0].cell(1, 1).text != "90 万":
+                fail(f"表格金额没改成 90 万：{d.tables[0].cell(1, 1).text}")
+            extra = [x for x in glob.glob(str(RUN / "ws" / "**" / "*.docx"), recursive=True) if Path(x) != f]
+            if extra:
+                fail(f"另外生成了 Word：{[Path(x).name for x in extra]}")
+            out["notes"].append(f"改后：{p.text}；表格 {d.tables[0].cell(1, 1).text}")
         if case.get("machine") and found:
             from server import verify
             probs = await verify.machine(found, "")

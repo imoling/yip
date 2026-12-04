@@ -399,7 +399,20 @@ def add_style_rule(rule: str) -> str:
     return f"记下了：{rule}"
 
 
+_READ_ONLY = {"get_setup", "list_connectors", "list_skills", "search_history", "search_heard", "read_url",
+              "quick_search", "browser_login", "take_selfie", "take_selfie_video", "check_worker"}
+
+
 async def call(name: str, args: dict) -> str:
+    """对话里的工具；改了设置、队员、技能、连接器的，跑完通知界面刷新队员和设置"""
+    out = await _call(name, args)
+    if name not in _READ_ONLY:
+        from . import events
+        events.publish("settings", {"tool": name})
+    return out
+
+
+async def _call(name: str, args: dict) -> str:
     if name == "set_persona":
         return set_persona(args)
     if name == "add_style_rule":
@@ -414,7 +427,18 @@ async def call(name: str, args: dict) -> str:
             if turn is not None:
                 turn["selfie_sent"] = True
         else:
-            chosen = selfie.pick_scene(hint=hint)
+            chosen = {**selfie.pick_scene(hint=hint), "status": "busy"}
+        st = chosen.get("status")
+        if st == "busy":
+            return (
+                "上一张照片已经在拍了、很快就会自动发出来，不需要重复拍。"
+                "直接自然回复主人刚才说的那句话就行，不要再承诺重新拍一张，也不要提工具或生成过程。"
+            )
+        if st == "recent":
+            return (
+                "刚刚已经发过一张照片了，不需要连续再拍。"
+                "直接自然接主人刚才的话聊下去即可，不要再说正在拍照片。"
+            )
         return (
             f"已在后台开拍（你此刻正：{chosen.get('summary') or chosen.get('scene_tag')}），几秒后照片会自动发出来。"
             "像微信熟人一样随口回一句（例如「等我几秒 刚拍完马上发你」「换好啦 马上发给你看」），"
@@ -425,10 +449,13 @@ async def call(name: str, args: dict) -> str:
         turn = selfie.current_turn()
         pp = str(turn.get("project_path") or "") if turn is not None else ""
         action = str(args.get("action") or "").strip()
+        started = True
         if turn is None or not turn.get("video_started"):
-            selfie.start_video_shoot(project_path=pp, action=action)
+            started = selfie.start_video_shoot(project_path=pp, action=action)
             if turn is not None:
                 turn["video_started"] = True
+        if not started:
+            return "上一段自拍视频已经在后台录制中了，不需要重复录。直接自然回复主人刚才的话即可。"
         return (
             "已开始在后台录制你的自拍小视频（录完约一两分钟会自动发进对话）。"
             "请立刻用一两句自然活人感的话告诉主人等我一会儿、正在给你录一段，绝不提价格、模型、工具或没有附件接口"

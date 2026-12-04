@@ -193,6 +193,16 @@ export function ModelCaps({ s, onSaved, onFlashSaved }: {
     const t = trying[row.slot];
     const groups = data.candidates[row.slot] || [];
     const curPid = row.ref.includes(":") ? row.ref.split(":")[0] : "";
+    const askYipFix = () => {
+      const errText = t?.state === "bad" ? t.text : row.text;
+      const msg = [
+        `「${SLOT_CN[row.slot] || row.title}」现在用不了，帮我在这台电脑上排查并修好。`,
+        `当前服务：${row.who || "未选"}（${row.ref || "无"}）`,
+        `报错提示：${errText}`,
+      ].join("\n");
+      window.dispatchEvent(new CustomEvent("yip:ask", { detail: msg }));
+    };
+    const needFix = row.state === "warn" || t?.state === "bad";
     return (
       <div key={row.slot} className="cap-row-wrap">
         <div className="cap-row">
@@ -244,11 +254,21 @@ export function ModelCaps({ s, onSaved, onFlashSaved }: {
               </div>
             )}
           </div>
-          <span className={`cap-st ${row.state}`} onClick={() => curPid && setActiveSid(curPid)} style={{ cursor: curPid ? "pointer" : "default" }}>
+          <span className={`cap-st ${t?.state === "bad" ? "warn" : row.state}`} onClick={() => curPid && setActiveSid(curPid)} style={{ cursor: curPid ? "pointer" : "default" }}>
             <i />
             <span>{t ? t.text : row.text}</span>
           </span>
           <div className="cap-act">
+            {needFix && (
+              <button
+                type="button"
+                className="btn sm"
+                title="切到对话，把报错发给 Yip 让它帮你排查和修复"
+                onClick={askYipFix}
+              >
+                交给 Yip
+              </button>
+            )}
             {row.action && (
               <button
                 type="button"

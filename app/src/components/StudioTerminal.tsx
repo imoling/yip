@@ -1,153 +1,195 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
-// 同色系暖暗灰真终端：去掉多余的第二层输入框，聚焦面板直接在光标处键入，支持粘贴、上下方向键与一键把输出发给小队。
+// 基于 xterm.js + FitAddon 的同色系暖暗灰真终端：完整支持 ANSI 配色、光标控制、自适应列宽与一键把输出发给小队。
 import { useEffect, useRef, useState } from "react";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
 import { wsUrl } from "../api";
 import { Icon } from "./Icon";
 
 interface Props {
   projectPath: string;
+  subDir?: string;
   onRefOutput: (snippet: string) => void;
   onClose: () => void;
 }
 
-const ANSI_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])/g;
-
-function cleanChunk(raw: string): string {
-  return raw.replace(ANSI_RE, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-}
-
-const KEY_MAP: Record<string, string> = {
-  Enter: "\r",
-  Backspace: "\x7f",
-  Tab: "\t",
-  Escape: "\x1b",
-  ArrowUp: "\x1b[A",
-  ArrowDown: "\x1b[B",
-  ArrowRight: "\x1b[C",
-  ArrowLeft: "\x1b[D",
-};
-
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, "~");
 
-export function StudioTerminal({ projectPath, onRefOutput, onClose }: Props) {
-  const [log, setLog] = useState("");
+const THEME = {
+  background: "#222423",
+  foreground: "#dfe3e0",
+  cursor: "#6fcf97",
+  cursorAccent: "#222423",
+  selectionBackground: "rgba(111, 207, 151, 0.28)",
+  black: "#2b2e2c",
+  red: "#e57373",
+  green: "#6fcf97",
+  yellow: "#e5c07b",
+  blue: "#6fa8dc",
+  magenta: "#c678dd",
+  cyan: "#56b6c2",
+  white: "#dfe3e0",
+  brightBlack: "#6d7570",
+  brightRed: "#ef9a9a",
+  brightGreen: "#8be0ad",
+  brightYellow: "#f0d28c",
+  brightBlue: "#8ec0eb",
+  brightMagenta: "#d79ae8",
+  brightCyan: "#7ad0db",
+  brightWhite: "#ffffff",
+};
+
+export function StudioTerminal({ projectPath, subDir = "", onRefOutput, onClose }: Props) {
   const [status, setStatus] = useState<"connecting" | "open" | "closed">("connecting");
-  const [focused, setFocused] = useState(false);
+  const [hasOut, setHasOut] = useState(false);
   const [seq, setSeq] = useState(0);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const outRef = useRef<HTMLDivElement>(null);
-  const sinkRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
-    setLog("");
+    const host = hostRef.current;
+    if (!host) return;
     setStatus("connecting");
-    const ws = new WebSocket(wsUrl(`/api/projects/terminal?path=${encodeURIComponent(projectPath)}`));
+    setHasOut(false);
+
+    const term = new Terminal({
+      cursorBlink: true,
+      cursorStyle: "block",
+      fontFamily: 'ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace',
+      fontSize: 12.5,
+      lineHeight: 1.38,
+      scrollback: 3000,
+      macOptionIsMeta: true,
+      theme: THEME,
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+    try { fit.fit(); } catch { /* ignore */ }
+    termRef.current = term;
+
+    // ⌘K 清屏；⌘C 有选区时复制而不拦截无选区行为
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type === "keydown" && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+        ev.preventDefault();
+        term.clear();
+        return false;
+      }
+      if (ev.type === "keydown" && ev.metaKey && ev.key.toLowerCase() === "c" && term.hasSelection()) {
+        navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        return false;
+      }
+      return true;
+    });
+
+    const cols = Math.max(20, term.cols || 100);
+    const rows = Math.max(5, term.rows || 24);
+    const qs = new URLSearchParams({
+      path: projectPath,
+      cols: String(cols),
+      rows: String(rows),
+    });
+    if (subDir) qs.set("sub", subDir);
+
+    const ws = new WebSocket(wsUrl(`/api/projects/terminal?${qs.toString()}`));
     wsRef.current = ws;
+
+    const sendResize = () => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+    };
+
+    const dataSub = term.onData((data) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "input", data }));
+      }
+    });
+
     ws.onopen = () => {
       setStatus("open");
-      ws.send(JSON.stringify({ type: "resize", cols: 110, rows: 22 }));
-      sinkRef.current?.focus(); // 切到终端就能直接打字，不会打进对话框
+      try { fit.fit(); } catch { /* ignore */ }
+      sendResize();
+      term.focus();
     };
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
         if (msg?.type === "output" && typeof msg.data === "string") {
-          let nextChunk = cleanChunk(msg.data);
-          // 处理退格回显 (\b)
-          setLog((prev) => {
-            let acc = prev;
-            for (const ch of nextChunk) {
-              if (ch === "\b") acc = acc.slice(0, -1);
-              else acc += ch;
-            }
-            return acc.length > 60000 ? acc.slice(-50000) : acc;
-          });
+          term.write(msg.data);
+          setHasOut(true);
         }
       } catch { /* ignore */ }
     };
     ws.onclose = () => setStatus("closed");
     ws.onerror = () => setStatus("closed");
+
+    let timer: number | null = null;
+    const ro = new ResizeObserver(() => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        try {
+          fit.fit();
+          sendResize();
+        } catch { /* ignore */ }
+      }, 40);
+    });
+    ro.observe(host);
+
     return () => {
+      if (timer) window.clearTimeout(timer);
+      ro.disconnect();
+      dataSub.dispose();
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
+      term.dispose();
+      if (termRef.current === term) termRef.current = null;
     };
-  }, [projectPath, seq]);
-
-  useEffect(() => {
-    const el = outRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [log]);
-
-  function sendRaw(data: string) {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "input", data }));
-    }
-  }
+  }, [projectPath, subDir, seq]);
 
   function sendTailToTeam() {
-    const lines = log.trim().split("\n").slice(-25).join("\n").trim();
-    if (!lines) return;
-    onRefOutput(`终端最近输出如下，帮我排查或接着处理：\n\`\`\`\n${lines.slice(-1500)}\n\`\`\``);
+    const term = termRef.current;
+    if (!term) return;
+    const buf = term.buffer.active;
+    const lines: string[] = [];
+    const total = buf.length;
+    for (let i = Math.max(0, total - 40); i < total; i++) {
+      const line = buf.getLine(i);
+      if (line) lines.push(line.translateToString(true));
+    }
+    const text = lines.join("\n").trim();
+    if (!text) return;
+    onRefOutput(`终端最近输出如下，帮我排查或接着处理：\n\`\`\`\n${text.slice(-1500)}\n\`\`\``);
   }
 
+  function clearScreen() {
+    const term = termRef.current;
+    if (!term) return;
+    term.clear();
+    term.focus();
+  }
+
+  const label = subDir ? `${home(projectPath)}/${subDir}` : home(projectPath);
+
   return (
-    <div className="st-term" onClick={() => sinkRef.current?.focus()}>
+    <div className="st-term" onClick={() => termRef.current?.focus()}>
       <div className="st-term-h">
         <Icon name="terminal" size={13} />
-        <span>终端 · {home(projectPath)}</span>
+        <span title={label}>终端 · {label}</span>
         <span className="st-term-st">{status === "open" ? "" : status === "connecting" ? "正在连接…" : "已断开"}</span>
         <span className="sp" />
-        <button className="st-term-act accent" disabled={!log.trim()} onClick={(e) => { e.stopPropagation(); sendTailToTeam(); }}>
+        <button className="st-term-act accent" disabled={!hasOut} onClick={(e) => { e.stopPropagation(); sendTailToTeam(); }}>
           把报错发给小队 ↗
         </button>
         <span className="st-term-dot">·</span>
-        <button className="st-term-act" onClick={(e) => { e.stopPropagation(); setLog(""); }}>清屏</button>
+        <button className="st-term-act" onClick={(e) => { e.stopPropagation(); clearScreen(); }}>清屏</button>
         {status === "closed" && (
           <button className="st-term-act" onClick={(e) => { e.stopPropagation(); setSeq((n) => n + 1); }}>重连</button>
         )}
         <button className="st-term-act" title="收起终端" onClick={(e) => { e.stopPropagation(); onClose(); }}>×</button>
       </div>
-      <div ref={outRef} className="st-term-body mono sel">
-        <span>{log || (status === "connecting" ? "正在启动本机终端…" : "")}</span>
-        {status === "open" && <i className={`st-term-cur ${focused ? "on" : ""}`} />}
-        <textarea
-          ref={sinkRef}
-          className="st-term-sink"
-          aria-label="终端输入"
-          value=""
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
-          onChange={(e) => {
-            if (e.target.value) sendRaw(e.target.value);
-          }}
-          onPaste={(e) => {
-            const pasted = e.clipboardData.getData("text");
-            if (pasted) {
-              e.preventDefault();
-              sendRaw(pasted);
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.ctrlKey && e.key.toLowerCase() === "c") {
-              e.preventDefault();
-              sendRaw("\x03");
-              return;
-            }
-            if (e.ctrlKey && e.key.toLowerCase() === "l") {
-              e.preventDefault();
-              setLog("");
-              return;
-            }
-            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") return;
-            const mapped = KEY_MAP[e.key];
-            if (mapped) {
-              e.preventDefault();
-              sendRaw(mapped);
-            }
-          }}
-        />
-      </div>
+      <div ref={hostRef} className="st-term-xterm" />
     </div>
   );
 }

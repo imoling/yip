@@ -13,7 +13,8 @@ from .workers import registry
 
 SKIP_DIRS = {
     ".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target",
-    ".next", ".nuxt", ".cache", ".yip", ".idea", ".vscode", ".pytest_cache",
+    ".next", ".nuxt", ".cache", ".yip", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".DS_Store", ".Trash",
 }
 FORBIDDEN_ROOTS = {Path("/"), Path("/System"), Path("/Library"), Path("/usr"), Path("/bin"), Path("/sbin"), Path("/etc")}
 
@@ -225,7 +226,7 @@ def scan_tree(root: Path, max_depth: int = 4, max_entries: int = 1500, sub: str 
             continue
         for entry in items:
             name = entry.name
-            if name in SKIP_DIRS or name.startswith("."):
+            if name in SKIP_DIRS or name.startswith("._"):
                 continue
             if count >= max_entries and depth > 0:
                 break
@@ -250,7 +251,7 @@ def scan_tree(root: Path, max_depth: int = 4, max_entries: int = 1500, sub: str 
                 "kind": file_kind(entry),
                 "size": sz,
                 "mtime": mt,
-                "editable": entry.suffix.lower() in TEXT_EDIT_EXT,
+                "editable": entry.suffix.lower() in TEXT_EDIT_EXT or name.lower() in TEXT_EDIT_EXT,
                 "active_worker": active["worker_name"] if active else "",
             })
         else:
@@ -1511,3 +1512,191 @@ def create_project(text: str, *, name: str = "", kind: str = "", parent: str = "
     info = open_project(str(dst))["project"]
     configure_project(str(dst), k, info.get("recommended_squad") or [])
     return open_project(str(dst))
+
+
+def _unique_dest(dest: Path) -> Path:
+    """目标路径已存在时自动追加编号，避免静默覆盖。"""
+    if not dest.exists():
+        return dest
+    parent = dest.parent
+    is_dotfile = dest.name.startswith(".") and dest.name.count(".") == 1
+    stem = dest.name if is_dotfile else dest.stem
+    suffix = "" if is_dotfile else dest.suffix
+    i = 1
+    while True:
+        cand = parent / f"{stem} ({i}){suffix}"
+        if not cand.exists():
+            return cand
+        i += 1
+
+
+def safe_dir(root: Path, rel: str = "") -> Path:
+    """解析项目内目标目录：空串为根目录；指向文件时取其父目录。"""
+    r = (rel or "").strip().strip("/")
+    if not r:
+        return root
+    target = safe_file(root, r)
+    if target.is_file():
+        return target.parent
+    if not target.exists():
+        raise ValueError("目标文件夹不存在")
+    return target
+
+
+def sanitize_rel_parts(rel_path: str) -> list[str]:
+    """清理上传文件的相对路径，去掉越界和非法片段。"""
+    cleaned = (rel_path or "").replace("\\", "/")
+    parts: list[str] = []
+    for seg in cleaned.split("/"):
+        s = seg.strip()
+        if not s or s in (".", ".."):
+            continue
+        if any(ord(ch) < 32 for ch in s):
+            continue
+        parts.append(s)
+    if not parts:
+        raise ValueError("文件名无效")
+    return parts
+
+
+def prepare_upload_dest(raw_path: str, rel_name: str, *, target_dir: str = "") -> tuple[Path, Path]:
+    """校验并返回（项目根目录，最终唯一目标文件路径），自动建好父目录。"""
+    root = resolve_project(raw_path)
+    base = safe_dir(root, target_dir)
+    parts = sanitize_rel_parts(rel_name)
+    raw_dest = (base / Path(*parts)).resolve()
+    if raw_dest != root and root not in raw_dest.parents:
+        raise ValueError("路径超出了当前项目范围")
+    dest = _unique_dest(raw_dest)
+    if dest != root and root not in dest.parents:
+        raise ValueError("路径超出了当前项目范围")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return root, dest
+
+
+def copy_paths_into(raw_path: str, sources: list[str], *, target_dir: str = "") -> list[dict]:
+    """把本机已有文件或文件夹复制到项目目录内，重名自动编号。"""
+    import shutil
+
+    root = resolve_project(raw_path)
+    base = safe_dir(root, target_dir)
+    added: list[dict] = []
+    for raw in sources:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        src = Path(os.path.expanduser(s)).resolve()
+        if not src.exists():
+            continue
+        if src.is_dir():
+            if base == src or src in base.parents:
+                raise ValueError(f"不能把「{src.name}」复制到它自己里面")
+            dest = _unique_dest(base / src.name)
+            shutil.copytree(src, dest, symlinks=True)
+            added.append({"rel": dest.relative_to(root).as_posix(), "name": dest.name, "dir": True})
+        elif src.is_file():
+            dest = _unique_dest(base / src.name)
+            shutil.copy2(src, dest)
+            added.append({"rel": dest.relative_to(root).as_posix(), "name": dest.name, "dir": False, "size": dest.stat().st_size})
+    return added
+
+
+def clipboard_file_paths() -> list[str]:
+    """读取本机系统剪贴板里复制的文件/文件夹路径（macOS 访达 / Windows 资源管理器）。"""
+    import subprocess
+    import sys
+
+    try:
+        if sys.platform == "darwin":
+            script = (
+                'ObjC.import("AppKit");'
+                'var pb = $.NSPasteboard.generalPasteboard;'
+                'var urls = pb.readObjectsForClassesOptions($([$.NSURL]), $({NSPasteboardURLReadingFileURLsOnlyKey: true}));'
+                'var out = [];'
+                'if (urls) { for (var i = 0; i < urls.count; i++) out.push(ObjC.unwrap(urls.objectAtIndex(i).path)); }'
+                'JSON.stringify(out);'
+            )
+            r = subprocess.run(["osascript", "-l", "JavaScript", "-e", script], capture_output=True, text=True, timeout=3)
+            if r.returncode == 0 and r.stdout.strip():
+                data = json.loads(r.stdout.strip())
+                if isinstance(data, list):
+                    return [str(x) for x in data if x]
+        elif sys.platform == "win32":
+            ps = "Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName } | ConvertTo-Json -Compress"
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=3)
+            if r.returncode == 0 and r.stdout.strip():
+                data = json.loads(r.stdout.strip())
+                if isinstance(data, str):
+                    return [data]
+                if isinstance(data, list):
+                    return [str(x) for x in data if x]
+    except Exception:
+        return []
+    return []
+
+
+def _validate_entry_name(name: str) -> str:
+    s = (name or "").strip()
+    if not s or s in (".", ".."):
+        raise ValueError("名称不能为空")
+    if "/" in s or "\\" in s or any(ord(ch) < 32 for ch in s):
+        raise ValueError("名称不能包含斜杠或控制字符")
+    return s
+
+
+def create_folder(raw_path: str, name: str, *, parent: str = "") -> dict:
+    """在项目内新建文件夹。"""
+    root = resolve_project(raw_path)
+    base = safe_dir(root, parent)
+    clean = _validate_entry_name(name)
+    dest = (base / clean).resolve()
+    if root not in dest.parents:
+        raise ValueError("路径超出了当前项目范围")
+    if dest.exists():
+        raise ValueError(f"「{clean}」已存在")
+    dest.mkdir(parents=False, exist_ok=False)
+    return {"rel": dest.relative_to(root).as_posix(), "name": dest.name, "dir": True}
+
+
+def rename_entry(raw_path: str, rel: str, new_name: str) -> dict:
+    """同目录重命名文件或文件夹。"""
+    root = resolve_project(raw_path)
+    src = safe_file(root, rel)
+    if src == root or not src.exists():
+        raise ValueError("文件或文件夹不存在")
+    clean = _validate_entry_name(new_name)
+    dest = (src.parent / clean).resolve()
+    if root not in dest.parents:
+        raise ValueError("路径超出了当前项目范围")
+    if dest == src:
+        return {"old_rel": src.relative_to(root).as_posix(), "rel": dest.relative_to(root).as_posix(), "name": dest.name, "dir": dest.is_dir()}
+    if dest.exists():
+        raise ValueError(f"「{clean}」已存在")
+    old_rel = src.relative_to(root).as_posix()
+    src.rename(dest)
+    return {"old_rel": old_rel, "rel": dest.relative_to(root).as_posix(), "name": dest.name, "dir": dest.is_dir()}
+
+
+def trash_entry(raw_path: str, rel: str) -> dict:
+    """安全删除：移到系统废纸篓（macOS ~/.Trash），不直接物理清空。"""
+    import shutil
+    import sys
+
+    root = resolve_project(raw_path)
+    target = safe_file(root, rel)
+    if target == root:
+        raise ValueError("不能删除项目根目录")
+    if not target.exists():
+        raise ValueError("文件或文件夹不存在")
+    old_rel = target.relative_to(root).as_posix()
+    if sys.platform == "darwin":
+        trash = Path.home() / ".Trash"
+        trash.mkdir(parents=True, exist_ok=True)
+        dest = _unique_dest(trash / target.name)
+        shutil.move(str(target), str(dest))
+    else:
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+    return {"rel": old_rel, "trashed": True}

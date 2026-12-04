@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -642,6 +642,25 @@ async def _slash(text: str, files: list[dict], att: list, *, project_path: str =
             project_path=project_path, kind="chat",
         )
         return {"kind": "init", **res}
+    if cmd in ("/compact", "/压缩"):
+        if not project_path:
+            raise HTTPException(400, "请先切到「项目」打开一个文件夹再执行 /compact")
+        from . import resident
+        events.message(None, "user", text, project_path=project_path)
+        try:
+            res = await resident.compact(project_path, focus=rest)
+        except ValueError as e:
+            events.message(None, "assistant", str(e), project_path=project_path, kind="chat")
+            return {"kind": "compact", "ok": False, "reason": str(e)}
+        if not res.get("ok"):
+            events.message(None, "assistant", str(res.get("reason") or "无需压缩"), project_path=project_path, kind="chat")
+            return {"kind": "compact", **res}
+        events.message(
+            None, "assistant",
+            f"已压缩 {res['worker_name']} 的上下文（{res['turns']} 轮 → 新会话接力），下一句轻装接着做。",
+            project_path=project_path, kind="chat",
+        )
+        return {"kind": "compact", **res}
     if cmd == "/清屏":
         from . import chatlog, resident
         if project_path:
@@ -724,17 +743,36 @@ async def state(project_path: str = ""):
     jobs = db.main_tasks(project_path=pp)[:40]
     skip_ev = ("created", "planned", "dispatched", "summarized", "memorized", "queued", "constraint_added")
     skip_ph = ",".join("?" * len(skip_ev))
+    # 子任务一条 SQL 取齐（以前每件事查一次，40 件事就是 40 次）
+    kids_by: dict[str, list[dict]] = {}
+    if jobs:
+        jph = ",".join("?" * len(jobs))
+        for k in db.q(f"SELECT * FROM tasks WHERE parent_id IN ({jph}) ORDER BY created_at, label",
+                      tuple(j["id"] for j in jobs)):
+            kids_by.setdefault(k["parent_id"], []).append(k)
+    want_ev: list[tuple[dict, int]] = []
     for idx_j, j in enumerate(jobs):
-        j["children"] = db.children(j["id"])
+        j["children"] = kids_by.get(j["id"], [])
         j["team"] = team.listing(j["id"], 3) if len(j["children"]) > 1 else []
         # 目录工作台详细模式下支持对话流内联查看在跑与近期已完成任务的多队员步骤树
         if j["status"] not in db.TERMINAL or (pp and idx_j < 15):
             lim = 10 if pp else 4
-            for k in j["children"]:
-                k["recent_events"] = list(reversed(db.q(
-                    f"SELECT * FROM task_events WHERE task_id=? AND type NOT IN ({skip_ph}) ORDER BY id DESC LIMIT ?",
-                    (k["id"], *skip_ev, lim),
-                )))
+            want_ev += [(k, lim) for k in j["children"]]
+    if want_ev:
+        # 每个子任务最近几条事件：窗口函数一次取完
+        lim = max(n for _, n in want_ev)
+        kph = ",".join("?" * len(want_ev))
+        rows = db.q(
+            f"SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY id DESC) AS rn "
+            f"FROM task_events WHERE task_id IN ({kph}) AND type NOT IN ({skip_ph})) WHERE rn<=? ORDER BY id",
+            (*(k["id"] for k, _ in want_ev), *skip_ev, lim),
+        )
+        by_task: dict[str, list[dict]] = {}
+        for r in rows:
+            r.pop("rn", None)
+            by_task.setdefault(r["task_id"], []).append(r)
+        for k, n in want_ev:
+            k["recent_events"] = by_task.get(k["id"], [])[-n:]
     ids = [j["id"] for j in jobs]
     ph = ",".join("?" * len(ids)) or "''"
     msgs = list(reversed(db.q(
@@ -775,20 +813,21 @@ async def state(project_path: str = ""):
         "avatar": _active_avatar_url(),
         "goals": goals.listing("active"),
         "connectors": sum(1 for c in t_mcp.load().values() if c.get("enabled", True)),
-        "projects": project.list_projects(12),
+        "projects": await asyncio.to_thread(project.list_projects, 12),
+        "resident_ctx": (lambda: __import__("server.resident", fromlist=["context_status"]).context_status(pp))() if pp else None,
     }
 
 
 # ---------- 目录工作台 ----------
 @app.get("/api/projects")
 async def list_projects():
-    return project.list_projects(20)
+    return await asyncio.to_thread(project.list_projects, 20)
 
 
 @app.post("/api/projects/open")
 async def open_project(body: dict):
     try:
-        res = project.open_project(str(body.get("path") or ""))
+        res = await asyncio.to_thread(project.open_project, str(body.get("path") or ""))
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     pp = res["project"]["path"]
@@ -809,7 +848,7 @@ async def init_project_context(body: dict):
             extra_hint=str(body.get("hint") or ""),
             force=True,
         )
-        opened = project.open_project(res["path"])
+        opened = await asyncio.to_thread(project.open_project, res["path"])
         return {**res, "project": opened["project"]}
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
@@ -956,7 +995,7 @@ async def project_tree(path: str, sub: str = ""):
     """sub：只要这个子文件夹的一层（前端展开 partial 文件夹时用）"""
     try:
         root = project.resolve_project(path)
-        tree = project.scan_tree(root, sub=sub) if sub else project.scan_tree(root)
+        tree = await asyncio.to_thread(project.scan_tree, root, sub=sub) if sub else await asyncio.to_thread(project.scan_tree, root)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     if sub:
@@ -997,6 +1036,26 @@ async def set_resident(body: dict):
         return out
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/projects/compact")
+async def project_compact(body: dict):
+    """手动触发驻场上下文压缩接力，释放外部队员旧会话并保留摘要。"""
+    from . import resident
+    try:
+        pp = str(project.resolve_project(str(body.get("path") or "")))
+        wid = str(body.get("worker_id") or "")
+        focus = str(body.get("focus") or "")
+        res = await resident.compact(pp, wid=wid, focus=focus)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if res.get("ok"):
+        events.message(
+            None, "assistant",
+            f"已压缩 {res['worker_name']} 的上下文（{res['turns']} 轮 → 新会话接力），下一句轻装接着做。",
+            project_path=pp, kind="chat",
+        )
+    return res
 
 
 @app.get("/api/projects/changes")
@@ -1050,7 +1109,7 @@ async def project_office_preview(path: str, rel: str):
     if not f.is_file():
         _404("文件")
     try:
-        out = docview.render(f)
+        out = await asyncio.to_thread(docview.render, f)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(422, f"打不开：{type(e).__name__}") from e
     if out is None:
@@ -1131,9 +1190,328 @@ async def project_reveal(body: dict):
     return {"ok": True, "path": str(target)}
 
 
+@app.post("/api/projects/import")
+async def project_import_files(
+    path: str = Form(...),
+    target_dir: str = Form(""),
+    rels: list[str] = Form(default=[]),
+    files: list[UploadFile] = File(...),
+):
+    """拖入或粘贴上传文件/文件夹进项目目录，重名自动编号。"""
+    added: list[dict] = []
+    try:
+        root = project.resolve_project(path)
+        for idx, up in enumerate(files):
+            rel_name = (rels[idx] if idx < len(rels) and rels[idx] else None) or up.filename or "未命名文件"
+            _, dest = project.prepare_upload_dest(str(root), rel_name, target_dir=target_dir)
+            size = 0
+            with dest.open("wb") as out:
+                while True:
+                    chunk = await up.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    size += len(chunk)
+            await up.close()
+            added.append({"rel": dest.relative_to(root).as_posix(), "name": dest.name, "dir": False, "size": size})
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(500, f"写入文件失败：{e}") from e
+    if added:
+        events.publish("fs_changed", {"path": str(root)})
+    return {"items": added}
+
+
+@app.post("/api/projects/paste")
+async def project_paste_files(body: dict):
+    """把本机剪贴板（或显式传入 sources）里的文件/文件夹复制到项目目录。"""
+    raw_path = str(body.get("path") or "")
+    target_dir = str(body.get("target_dir") or "")
+    sources = body.get("sources")
+    if sources is None:
+        sources = await asyncio.to_thread(project.clipboard_file_paths)
+    if not isinstance(sources, list) or not sources:
+        return {"items": [], "empty": True}
+    try:
+        root = project.resolve_project(raw_path)
+        added = await asyncio.to_thread(project.copy_paths_into, str(root), [str(x) for x in sources], target_dir=target_dir)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(500, f"复制文件失败：{e}") from e
+    if added:
+        events.publish("fs_changed", {"path": str(root)})
+    return {"items": added, "empty": len(added) == 0}
+
+
+@app.post("/api/projects/mkdir")
+async def project_mkdir(body: dict):
+    try:
+        root = project.resolve_project(str(body.get("path") or ""))
+        res = project.create_folder(str(root), str(body.get("name") or ""), parent=str(body.get("parent") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(500, f"新建文件夹失败：{e}") from e
+    events.publish("fs_changed", {"path": str(root)})
+    return res
+
+
+@app.post("/api/projects/rename")
+async def project_rename(body: dict):
+    try:
+        root = project.resolve_project(str(body.get("path") or ""))
+        res = project.rename_entry(str(root), str(body.get("rel") or ""), str(body.get("name") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(500, f"重命名失败：{e}") from e
+    events.publish("fs_changed", {"path": str(root)})
+    return res
+
+
+@app.post("/api/projects/delete")
+async def project_delete(body: dict):
+    try:
+        root = project.resolve_project(str(body.get("path") or ""))
+        res = project.trash_entry(str(root), str(body.get("rel") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(500, f"移到废纸篓失败：{e}") from e
+    events.publish("fs_changed", {"path": str(root)})
+    return res
+
+
+@app.get("/api/projects/annotations")
+async def project_list_annotations(path: str, rel: str = ""):
+    from . import annotations
+    try:
+        return {"items": annotations.list_items(path, rel)}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/projects/annotations")
+async def project_add_annotation(body: dict):
+    from . import annotations
+    try:
+        item = annotations.add_item(
+            str(body.get("path") or ""),
+            str(body.get("rel") or ""),
+            quote=str(body.get("quote") or ""),
+            comment=str(body.get("comment") or ""),
+            anchor=str(body.get("anchor") or ""),
+            before=str(body.get("before") or ""),
+            after=str(body.get("after") or ""),
+        )
+        return {"item": item}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.patch("/api/projects/annotations/{aid}")
+async def project_update_annotation(aid: str, body: dict):
+    from . import annotations
+    try:
+        item = annotations.update_item(
+            str(body.get("path") or ""),
+            str(body.get("rel") or ""),
+            aid,
+            comment=body.get("comment") if "comment" in body else None,
+            status=body.get("status") if "status" in body else None,
+        )
+        return {"item": item}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.delete("/api/projects/annotations/{aid}")
+async def project_delete_annotation(aid: str, path: str, rel: str):
+    from . import annotations
+    try:
+        ok = annotations.delete_item(path, rel, aid)
+        return {"ok": ok}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/projects/annotations/handoff")
+async def project_handoff_annotations(body: dict):
+    """把当前文件所有待处理批注打包成结构化修改指令，并标为 sent（已交办）。"""
+    from . import annotations
+    raw_path = str(body.get("path") or "")
+    rel = str(body.get("rel") or "")
+    ids = body.get("ids") if isinstance(body.get("ids"), list) else None
+    try:
+        changed = annotations.mark_sent(raw_path, rel, ids)
+        if not changed:
+            raise ValueError("没有待处理的批注")
+        prompt = annotations.build_handoff_prompt(rel, changed)
+        return {"count": len(changed), "prompt": prompt, "items": changed}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/projects/annotations/clear")
+async def project_clear_annotations(body: dict):
+    from . import annotations
+    try:
+        n = annotations.clear_items(
+            str(body.get("path") or ""),
+            str(body.get("rel") or ""),
+            mode=str(body.get("mode") or "resolved"),
+        )
+        return {"count": n}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+def _office_target(body_or_path, rel: str | None = None, *, pdf: bool = False) -> tuple[Path, Path]:
+    """pdf=True 的接口（看原件、看大纲）也收 PDF；改字、批注写回这些只认 Office"""
+    raw = body_or_path if rel is not None else str(body_or_path.get("path") or "")
+    r = rel if rel is not None else str(body_or_path.get("rel") or "")
+    try:
+        root = project.resolve_project(raw)
+        f = project.safe_file(root, r)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if not f.is_file():
+        _404("文件")
+    from . import officetext
+    if f.suffix.lower() not in officetext.OFFICE_EXT and not (pdf and f.suffix.lower() == ".pdf"):
+        raise HTTPException(400, "只支持 Word / PPT / Excel" + (" / PDF" if pdf else ""))
+    return root, f
+
+
+@app.get("/api/projects/office/raw")
+async def project_office_raw(path: str, rel: str):
+    """原件字节，给前端的 docx-preview / pptx-renderer 渲染；带 mtime 让前端判断要不要重渲"""
+    from fastapi.responses import Response
+    _root, f = _office_target(path, rel, pdf=True)
+    data = await asyncio.to_thread(f.read_bytes)
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store", "X-Mtime": str(int(f.stat().st_mtime * 1000))})
+
+
+@app.post("/api/projects/office/edit")
+async def project_office_edit(body: dict):
+    """人在预览里双击改字：按原文定位，只换这几个字，样式不动；文件被别人改过就不写"""
+    from . import officetext
+    root, f = _office_target(body)
+    expected = body.get("expected_mtime")
+    cur = int(f.stat().st_mtime * 1000)
+    if expected is not None and abs(cur - int(expected)) > 50:
+        return {"conflict": True, "mtime": cur, "results": [], "changed": 0}
+    edits = [e for e in (body.get("edits") or []) if isinstance(e, dict)]
+    if not edits:
+        raise HTTPException(400, "没有要改的内容")
+    busy = project.mark_write_start(f, "owner", None)
+    if busy:
+        raise HTTPException(409, busy.split("，")[0] + "，等他写完再改")
+    try:
+        res = await asyncio.to_thread(officetext.edit_file, f, edits)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"保存失败：{type(e).__name__}") from e
+    finally:
+        project.mark_write_end(f, "owner")
+    events.publish("fs_changed", {"path": str(root), "file": str(f)})
+    return {**res, "conflict": False, "mtime": int(f.stat().st_mtime * 1000)}
+
+
+@app.get("/api/projects/office/comments")
+async def project_office_comments(path: str, rel: str):
+    """Word 里用 Word / WPS 写的原生批注"""
+    from . import officetext
+    _root, f = _office_target(path, rel)
+    if f.suffix.lower() != ".docx":
+        return {"items": []}
+    try:
+        return {"items": await asyncio.to_thread(officetext.word_comments, f)}
+    except Exception:  # noqa: BLE001  读不出来不挡预览
+        return {"items": []}
+
+
+@app.get("/api/projects/office/grid")
+async def project_office_grid(path: str, rel: str):
+    """Excel 表格视图：显示计算后的值，没缓存的公式标出来"""
+    from . import officetext
+    _root, f = _office_target(path, rel)
+    if f.suffix.lower() not in (".xlsx", ".xlsm"):
+        raise HTTPException(400, "只有 Excel 有表格视图")
+    try:
+        return {"sheets": await asyncio.to_thread(officetext.xlsx_grid, f), "mtime": int(f.stat().st_mtime * 1000)}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(422, f"打不开：{type(e).__name__}") from e
+
+
+@app.post("/api/projects/office/comments/import")
+async def project_office_import_comments(body: dict):
+    """把 Word / WPS 里别人写的批注收进批注栏，一起交给队员改"""
+    from . import annotations, officetext
+    root, f = _office_target(body)
+    if f.suffix.lower() != ".docx":
+        return {"count": 0}
+    try:
+        items = await asyncio.to_thread(officetext.word_comments, f)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(422, f"读不出批注：{type(e).__name__}") from e
+    return {"count": annotations.import_word(str(root), str(body.get("rel") or ""), items)}
+
+
+@app.post("/api/projects/office/comments/export")
+async def project_office_export_comments(body: dict):
+    """把 Yip 里的批注写成 Word 原生批注，发给别人用 Word / WPS 打开能看到"""
+    from . import annotations, officetext, soul
+    root, f = _office_target(body)
+    if f.suffix.lower() != ".docx":
+        raise HTTPException(400, "只有 Word 能写原生批注")
+    items = [x for x in annotations.list_items(str(root), str(body.get("rel") or "")) if x.get("status") != "resolved"]
+    ids = body.get("ids")
+    if isinstance(ids, list) and ids:
+        items = [x for x in items if x.get("id") in ids]
+    items = [x for x in items if not x.get("word_id")]
+    if not items:
+        raise HTTPException(400, "没有要写进 Word 的批注")
+    author = str(soul.card().get("call_me") or "").strip() or "Yip"
+    busy = project.mark_write_start(f, "owner", None)
+    if busy:
+        raise HTTPException(409, busy.split("，")[0] + "，等他写完再导出")
+    try:
+        res = await asyncio.to_thread(officetext.add_word_comments, f, [
+            {"quote": x.get("quote") or "", "comment": x.get("comment") or "", "where": x.get("anchor") or "",
+             "before": x.get("before") or "", "after": x.get("after") or ""} for x in items], author)
+    finally:
+        project.mark_write_end(f, "owner")
+    for x, r in zip(items, res):
+        if r.get("ok"):
+            annotations.set_word_id(str(root), str(body.get("rel") or ""), x["id"], r["word_id"])
+    events.publish("fs_changed", {"path": str(root), "file": str(f)})
+    ok = sum(1 for r in res if r.get("ok"))
+    return {"count": ok, "failed": [{"comment": x.get("comment", "")[:40], "error": r.get("error")}
+                                    for x, r in zip(items, res) if not r.get("ok")]}
+
+
+@app.get("/api/projects/office/outline")
+async def project_office_outline(path: str, rel: str):
+    """每段文字和位置：前端拿它把划选的字对回原文，给批注配位置"""
+    from . import officetext
+    _root, f = _office_target(path, rel, pdf=True)
+    fn = officetext.pdf_outline if f.suffix.lower() == ".pdf" else officetext.outline
+    try:
+        return {"items": await asyncio.to_thread(fn, f, 5000),
+                "mtime": int(f.stat().st_mtime * 1000)}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(422, f"打不开：{type(e).__name__}") from e
+
+
 @app.websocket("/api/projects/terminal")
-async def project_terminal_ws(ws: WebSocket, path: str = ""):
-    """目录工作台集成终端：基于本机 PTY 驱动真实登录 shell，cwd 直接锁在当前项目目录。"""
+async def project_terminal_ws(ws: WebSocket, path: str = "", sub: str = "", cols: int = 100, rows: int = 24):
+    """目录工作台集成终端：基于本机 PTY 驱动真实登录 shell，cwd 锁在当前项目目录或指定子目录。"""
+    import codecs
     import fcntl
     import pty
     import signal
@@ -1143,14 +1521,28 @@ async def project_terminal_ws(ws: WebSocket, path: str = ""):
 
     try:
         root = project.resolve_project(path)
+        cwd = project.safe_dir(root, sub) if sub else root
     except ValueError as e:
         await ws.close(code=4400, reason=str(e))
         return
 
     await ws.accept()
     master_fd, slave_fd = pty.openpty()
+    init_cols = max(20, min(int(cols or 100), 300))
+    init_rows = max(5, min(int(rows or 24), 120))
+    with contextlib.suppress(OSError):
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", init_rows, init_cols, 0, 0))
+
     shell_bin = os.environ.get("SHELL") or "/bin/zsh"
-    env = {**os.environ, "PATH": t_shell.login_path(), "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+    lang = os.environ.get("LANG") or "en_US.UTF-8"
+    env = {
+        **os.environ,
+        "PATH": t_shell.login_path(),
+        "TERM": "xterm-256color",
+        "COLORTERM": "truecolor",
+        "LANG": lang,
+        "LC_CTYPE": os.environ.get("LC_CTYPE") or lang,
+    }
 
     def _preexec():
         os.setsid()
@@ -1158,7 +1550,7 @@ async def project_terminal_ws(ws: WebSocket, path: str = ""):
 
     proc = subprocess.Popen(
         [shell_bin, "-l"],
-        cwd=str(root),
+        cwd=str(cwd),
         env=env,
         stdin=slave_fd,
         stdout=slave_fd,
@@ -1171,14 +1563,20 @@ async def project_terminal_ws(ws: WebSocket, path: str = ""):
 
     loop = asyncio.get_running_loop()
     out_q: asyncio.Queue[str | None] = asyncio.Queue()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     def _on_read():
         try:
             data = os.read(master_fd, 4096)
             if not data:
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    out_q.put_nowait(tail)
                 out_q.put_nowait(None)
             else:
-                out_q.put_nowait(data.decode("utf-8", errors="replace"))
+                text = decoder.decode(data, final=False)
+                if text:
+                    out_q.put_nowait(text)
         except OSError:
             out_q.put_nowait(None)
 
@@ -1509,7 +1907,7 @@ async def artifact_preview(aid: int):
     from . import docview
     a = _artifact(aid)
     try:
-        out = docview.render(Path(a["path"]))
+        out = await asyncio.to_thread(docview.render, Path(a["path"]))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(422, f"打不开：{type(e).__name__}") from e
     if out is None:
@@ -2764,7 +3162,7 @@ async def copy_chat_media(name: str):
     root = (db.DATA_DIR / "chat_media").resolve()
     if not str(p).startswith(str(root)) or not p.is_file():
         raise HTTPException(404, "找不到文件")
-    _copy_files_to_clipboard([p])
+    await asyncio.to_thread(_copy_files_to_clipboard, [p])
     return {"ok": True, "name": p.name}
 
 
@@ -2782,22 +3180,71 @@ async def api_heard_list(q: str = ""):
     }
 
 
+@app.get("/api/heard/devices")
+async def api_heard_devices():
+    """列出本机可用的音频输入设备与系统声音采集能力。"""
+    from . import mic_audio, system_audio
+    devs = await asyncio.to_thread(mic_audio.list_input_devices)
+    sys_ok, sys_why = system_audio.supported()
+    return {
+        "devices": devs,
+        "default_name": devs[0]["name"] if devs else "",
+        "system_supported": sys_ok,
+        "system_reason": sys_why,
+    }
+
+
 @app.post("/api/heard/start")
 async def api_heard_start(body: dict | None = None):
-    from . import heard, system_audio
+    from . import heard, mic_audio, system_audio
     b = body or {}
     mode = str(b.get("mode") or "mic")
+    if mode not in ("mic", "system", "both"):
+        mode = "mic"
+    mic_device = str(b.get("mic_device") or "default")
+    use_mic_backend = bool(b.get("mic_backend")) and mode in ("mic", "both")
     sess = heard.start_session(
         str(b.get("title") or ""),
         mode=mode,
         local_only=bool(b.get("local_only")),
     )
+    if use_mic_backend:
+        ok_mic, why_mic = await mic_audio.start_capture(sess["id"], device_index=mic_device)
+        if not ok_mic:
+            heard.abort_empty_session(sess["id"])
+            raise HTTPException(400, why_mic)
     sys_note = ""
-    if mode == "both":
-        ok, why = await system_audio.start_capture(sess["id"], Path(sess["dir"]))
+    if mode in ("system", "both"):
+        ok, why = await system_audio.start_capture(sess["id"], Path(sess["dir"]), emit_level=True)
         if not ok:
+            if mode == "system":
+                heard.abort_empty_session(sess["id"])
+                raise HTTPException(400, why)
             sys_note = why
-    return {**sess, "system_audio_note": sys_note}
+    return {
+        **sess,
+        "system_audio_note": sys_note,
+        "mic_source": "none" if mode == "system" else ("backend" if use_mic_backend else "browser"),
+    }
+
+
+@app.post("/api/system/open-privacy")
+async def api_open_privacy(body: dict | None = None):
+    """打开 macOS 系统隐私设置页（麦克风 / 屏幕与系统音频录制）。"""
+    b = body or {}
+    kind = str(b.get("kind") or "microphone")
+    if sys.platform != "darwin":
+        return {"ok": False, "message": "请在系统的隐私设置里允许 Yip 使用麦克风"}
+    url = (
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        if kind == "screen"
+        else "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+    )
+    try:
+        subprocess.Popen(["open", url])
+        return {"ok": True}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"无法打开系统设置：{e}") from e
 
 
 @app.post("/api/heard/{sid}/chunk")
@@ -2821,12 +3268,79 @@ async def api_heard_mark(sid: str, body: dict | None = None):
     return {"ok": cue is not None, "cue": cue}
 
 
-@app.post("/api/heard/{sid}/finish")
-async def api_heard_finish(sid: str, body: dict | None = None):
-    from . import heard, system_audio
-    await system_audio.stop_capture()
+@app.post("/api/heard/{sid}/resume")
+async def api_heard_resume(sid: str, body: dict | None = None):
+    """在已有听写记录上继续录音，续接时间轴与音频切片。"""
+    from . import heard, mic_audio, system_audio
+    b = body or {}
+    mode = str(b.get("mode") or "mic")
+    if mode not in ("mic", "system", "both"):
+        mode = "mic"
+    mic_device = str(b.get("mic_device") or "default")
+    use_mic_backend = bool(b.get("mic_backend")) and mode in ("mic", "both")
+    try:
+        sess = heard.resume_session(sid, mode=mode, local_only=b.get("local_only"))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+    if use_mic_backend:
+        ok_mic, why_mic = await mic_audio.start_capture(sess["id"], device_index=mic_device)
+        if not ok_mic:
+            await heard.stop_session(sess["id"])
+            raise HTTPException(400, why_mic)
+    sys_note = ""
+    if mode in ("system", "both"):
+        ok, why = await system_audio.start_capture(sess["id"], Path(sess["dir"]), emit_level=True)
+        if not ok:
+            if mode == "system":
+                await heard.stop_session(sess["id"])
+                raise HTTPException(400, why)
+            sys_note = why
+    return {
+        **sess,
+        "system_audio_note": sys_note,
+        "mic_source": "none" if mode == "system" else ("backend" if use_mic_backend else "browser"),
+    }
+
+
+@app.post("/api/heard/{sid}/stop")
+async def api_heard_stop(sid: str):
+    """仅停止录音并在后台合并音频，不自动触发大模型整理纪要。"""
+    from . import heard, mic_audio, system_audio
+    await asyncio.gather(
+        mic_audio.stop_capture(wait_pending=0.6),
+        system_audio.stop_capture(),
+        return_exceptions=True,
+    )
+    try:
+        return await heard.stop_session(sid)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/heard/{sid}/summarize")
+async def api_heard_summarize(sid: str, body: dict | None = None):
+    """独立整理（或重新整理）该场记录的纪要、决定与待办。"""
+    from . import heard
     b = body or {}
     try:
+        return await heard.summarize_session_async(sid, local_only=b.get("local_only"))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/heard/{sid}/finish")
+async def api_heard_finish(sid: str, body: dict | None = None):
+    from . import heard, mic_audio, system_audio
+    await asyncio.gather(
+        mic_audio.stop_capture(wait_pending=0.6),
+        system_audio.stop_capture(),
+        return_exceptions=True,
+    )
+    b = body or {}
+    try:
+        if b.get("background"):
+            return await heard.finish_session_async(sid, local_only=b.get("local_only"))
         return await heard.finish_session(sid, local_only=b.get("local_only"))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, str(e)) from e
@@ -2859,7 +3373,7 @@ async def api_heard_audio(sid: str):
     p = heard.audio_path_of(sid)
     if not p:
         raise HTTPException(404, "没有保存录音文件")
-    return FileResponse(p)
+    return FileResponse(p, headers={"Cache-Control": "no-store"})  # 续录、修复后重新合并过：别放旧的
 
 
 @app.post("/api/heard/{sid}/reveal")
@@ -3044,7 +3558,7 @@ async def api_heard_copy_files(sid: str, body: dict | None = None):
         if ap and ap.is_file():
             paths.append(ap)
 
-    _copy_files_to_clipboard(paths)
+    await asyncio.to_thread(_copy_files_to_clipboard, paths)
     return {"ok": True, "count": len(paths), "files": [p.name for p in paths]}
 
 

@@ -22,10 +22,12 @@ import uuid
 from pathlib import Path
 
 from . import caps, db, events, llm, memory, settings, textsim
+from .caps import builtin as _caps_builtin
 
 # 当前内存中正在进行的实时听写会话 id（同一时间只开一场）
 _ACTIVE_ID: str = ""
 _CHUNKS_SEQ: dict[str, int] = {}
+_FINISHING_TASKS: dict[str, asyncio.Task] = {}
 
 
 def heard_root() -> Path:
@@ -149,7 +151,7 @@ def start_session(title: str = "", *, mode: str = "mic", local_only: bool = Fals
         "title": clean_title,
         "folder": sdir.name,
         "dir": str(sdir),
-        "mode": mode if mode in ("mic", "both") else "mic",
+        "mode": mode if mode in ("mic", "system", "both") else "mic",
         "local_only": bool(local_only),
         "status": "recording",
         "created_at": now_ms,
@@ -204,14 +206,14 @@ async def append_chunk(sid: str, raw: bytes, *, channel: str = "mic", ext: str =
     added: list[dict] = []
 
     for seg in segs:
-        tx = str(seg.get("text") or "").strip()
+        tx = _caps_builtin.clean_transcript_text(str(seg.get("text") or ""))
         if not tx:
             continue
         st = round(base_offset + float(seg.get("start") or 0.0), 1)
         ed = round(base_offset + float(seg.get("end") or dur), 1)
         if meta.get("mode") == "both" and channel == "mic" and _is_echo(tx, meta["cues"], st):
             continue
-        speaker = "我" if (meta.get("mode") == "both" and channel == "mic") else ("对方" if channel == "system" else "说话人 1")
+        speaker = "我" if (meta.get("mode") == "both" and channel == "mic") else ("对方" if (meta.get("mode") == "both" and channel == "system") else "说话人 1")
         cue = {"start": st, "end": ed, "speaker": speaker, "text": tx, "channel": channel, "marked": False}
         meta["cues"].append(cue)
         added.append(cue)
@@ -270,36 +272,95 @@ def recover_interrupted() -> list[dict]:
 
 
 # ---------- 2. 合并录音 + 整理纪要/待办/决定 ----------
+MERGE_RATE = 16000  # 合并后的采样率：和转写用的一致，人声足够，文件小
+
+
+def _chunk_files(sdir: Path) -> list[Path]:
+    """按序号排的切片；只收音频（.concat.txt 这类临时文件不算）"""
+    d = sdir / "chunks"
+    if not d.is_dir():
+        return []
+    return sorted((p for p in d.iterdir() if p.is_file() and re.match(r"^\d+_", p.name)
+                   and p.suffix.lower() in (".webm", ".wav", ".m4a", ".mp4", ".ogg", ".mp3", ".aac", ".caf")),
+                  key=lambda p: (int(p.name.split("_", 1)[0]), p.name))
+
+
+async def _decode_one(ff: str, src: Path, dst: Path) -> bool:
+    proc = await asyncio.create_subprocess_exec(
+        ff, "-v", "error", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", str(MERGE_RATE),
+        "-f", "s16le", str(dst), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        await asyncio.wait_for(proc.wait(), 30)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return False
+    return proc.returncode == 0 and dst.is_file()
+
+
+_MERGE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
 async def _merge_chunks(sdir: Path) -> str:
-    chunks_dir = sdir / "chunks"
-    files = sorted(p for p in chunks_dir.iterdir() if p.is_file()) if chunks_dir.is_dir() else []
+    """同一场同一时间只合并一次：停止后台在合、紧接着又点了整理纪要，后一个等前一个合完再合"""
+    lock = _MERGE_LOCKS.setdefault(str(sdir), asyncio.Lock())
+    async with lock:
+        return await _merge_chunks_now(sdir)
+
+
+async def _merge_chunks_now(sdir: Path) -> str:
+    """把切片拼成一个完整录音。
+    每一片先单独解码成同一种 PCM（16 kHz 单声道）再首尾相接，最后编一次 AAC。
+    以前直接把切片丢给 ffmpeg 的 concat：同一场里混着麦克风的 48 kHz AAC 和系统声音的 16 kHz WAV，
+    或者浏览器给的分片 MP4（文件名是 .webm），concat 会把后面的片按第一片的参数硬读，出来全是电流声，
+    时长也对不上（一个小时的会议拼成三个多小时）。转写是逐片做的，所以逐字稿一直是对的。
+    解码失败的片跳过，不拖垮整场。"""
+    files = _chunk_files(sdir)
     if not files:
         return ""
-    if len(files) == 1:
+    ff = _caps_builtin._find_bin("ffmpeg")
+    if not ff:
         dest = sdir / f"录音{files[0].suffix}"
         shutil.copyfile(files[0], dest)
         return dest.name
-    ff = shutil.which("ffmpeg")
-    if ff:
-        lst = sdir / ".concat.txt"
-        lst.write_text("\n".join(f"file '{p.resolve()}'" for p in files), "utf-8")
-        dest = sdir / "录音.m4a"
+    tmp = sdir / ".merge"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir()
+    pcm = tmp / "all.pcm"
+    dest = sdir / "录音.m4a"
+    part = sdir / ".录音.part.m4a"
+    try:
+        sem = asyncio.Semaphore(6)
+
+        async def one(i: int, f: Path) -> Path | None:
+            out = tmp / f"{i:05d}.pcm"
+            async with sem:
+                return out if await _decode_one(ff, f, out) else None
+
+        outs = await asyncio.gather(*(one(i, f) for i, f in enumerate(files)))
+        good = [o for o in outs if o]
+        if not good:
+            return ""
+        with pcm.open("wb") as w:
+            for o in good:
+                with o.open("rb") as r:
+                    shutil.copyfileobj(r, w, 1 << 20)
+                o.unlink(missing_ok=True)
         proc = await asyncio.create_subprocess_exec(
-            ff, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-            "-c:a", "aac", "-b:a", "64k", str(dest),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        await asyncio.wait_for(proc.communicate(), 120)
-        lst.unlink(missing_ok=True)
-        if proc.returncode == 0 and dest.is_file():
-            return dest.name
-    # 无 ffmpeg 兜底保留第一片
-    dest = sdir / f"录音{files[0].suffix}"
-    shutil.copyfile(files[0], dest)
-    return dest.name
+            ff, "-v", "error", "-y", "-f", "s16le", "-ar", str(MERGE_RATE), "-ac", "1", "-i", str(pcm),
+            "-c:a", "aac", "-b:a", "48k", "-movflags", "+faststart", str(part),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        secs = pcm.stat().st_size / (MERGE_RATE * 2)
+        _, err = await asyncio.wait_for(proc.communicate(), max(120.0, secs / 4))
+        if proc.returncode != 0 or not part.is_file():
+            return ""
+        part.replace(dest)  # 先写临时文件再换名：合到一半出错，旧录音还在
+        return dest.name
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        part.unlink(missing_ok=True)
 
 
-SUMMARY_PROMPT = """把下面的会议/录音逐字稿整理成结构化纪要。今天是 {today}，主题：{title}。
+SUMMARY_PROMPT = """把下面的会议/录音逐字稿整理成结构化纪要（请自动忽略口语语气词、重复或环境杂音）。今天是 {today}，主题：{title}。
 请只输出 JSON：
 {{
   "summary": "2 到 4 句说清核心结论与背景",
@@ -378,6 +439,143 @@ def _write_summary_md(sdir: Path, meta: dict, res: dict) -> None:
     (sdir / "纪要.md").write_text("\n".join(lines).strip() + "\n", "utf-8")
 
 
+def _audio_stale(sdir: Path, meta: dict) -> bool:
+    """录音文件比最新的切片旧：停了以后又继续录过，得重新合并"""
+    af = sdir / str(meta.get("audio_file") or "")
+    if not af.is_file():
+        return True
+    files = _chunk_files(sdir)
+    return bool(files) and max(p.stat().st_mtime for p in files) > af.stat().st_mtime
+
+
+def _next_chunk_seq(sdir: Path) -> int:
+    """扫描 chunks/ 已有最大序号，续录时接着往后排，不覆盖旧切片。"""
+    chunks_dir = sdir / "chunks"
+    if not chunks_dir.is_dir():
+        return 0
+    best = 0
+    for p in chunks_dir.iterdir():
+        m = re.match(r"^(\d+)_", p.name)
+        if m:
+            best = max(best, int(m.group(1)))
+    return best
+
+
+def resume_session(sid: str, *, mode: str = "mic", local_only: bool | None = None) -> dict:
+    """在同一场记录上继续录音：续接时间轴与切片序号，保留已有逐字稿与纪要。"""
+    global _ACTIVE_ID
+    sdir = _find_session_dir(sid)
+    if not sdir:
+        raise caps.CapError("找不到这场听写记录")
+    meta = _load_meta(sdir)
+    chunks_dir = sdir / "chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    # 若原记录是导入录音（有 audio_file 但 chunks 为空），先把原音频存为 0000 切片便于合并
+    existing_chunks = [p for p in chunks_dir.iterdir() if p.is_file()]
+    if not existing_chunks and meta.get("audio_file"):
+        src_audio = sdir / str(meta["audio_file"])
+        if src_audio.is_file():
+            shutil.copyfile(src_audio, chunks_dir / f"0000_import{src_audio.suffix or '.m4a'}")
+
+    if mode in ("mic", "system", "both"):
+        meta["mode"] = mode
+    if local_only is not None:
+        meta["local_only"] = bool(local_only)
+    meta["status"] = "recording"
+    _save_meta(sdir, meta)
+    _ACTIVE_ID = sid
+    _CHUNKS_SEQ[sid] = _next_chunk_seq(sdir)
+    events.publish("heard_state", {"active": True, "id": sid, "title": meta["title"], "started_at": int(time.time() * 1000), "mode": meta["mode"], "resumed": True})
+    return meta
+
+
+async def stop_session(sid: str) -> dict:
+    """仅停止录音并在后台合并音频，不自动跑大模型整理纪要（整理纪要由用户按需触发）。"""
+    global _ACTIVE_ID
+    sdir = _find_session_dir(sid)
+    if not sdir:
+        raise caps.CapError("找不到这场听写记录")
+    meta = _load_meta(sdir)
+    if _ACTIVE_ID == sid:
+        _ACTIVE_ID = ""
+    meta["status"] = "stopped"
+    _save_meta(sdir, meta)
+    _write_transcript_md(sdir, meta)
+    _index_session(meta)
+    events.publish("heard_state", {"active": False, "id": sid, "stopped": True})
+
+    async def _merge_bg() -> None:
+        try:
+            await asyncio.sleep(0.45)
+            cur = _load_meta(sdir)
+            merged = await _merge_chunks(sdir)
+            if merged:
+                cur["audio_file"] = merged
+                _save_meta(sdir, cur)
+            _write_transcript_md(sdir, cur)
+            _index_session(cur)
+            events.publish("heard_stopped", {"id": sid, "audio_file": cur.get("audio_file") or ""})
+        except Exception:  # noqa: BLE001
+            events.publish("heard_stopped", {"id": sid})
+
+    asyncio.create_task(_merge_bg())
+    return meta
+
+
+async def summarize_session_async(sid: str, *, local_only: bool | None = None) -> dict:
+    """独立的整理纪要动作：随时可触发或重新整理，后台异步跑模型，不阻塞界面。"""
+    sdir = _find_session_dir(sid)
+    if not sdir:
+        raise caps.CapError("找不到这场听写记录")
+    meta = _load_meta(sdir)
+    if meta.get("status") == "recording":
+        if _ACTIVE_ID == sid:
+            raise caps.CapError("请先停止录音，再整理纪要")
+        # 中断的场次（闪退、合盖）：没人在录，直接当已停止处理，不然这场永远整理不了
+        meta["status"] = "stopped"
+    meta["summarizing"] = True
+    _save_meta(sdir, meta)
+
+    key = f"sum:{sid}"
+    if key not in _FINISHING_TASKS or _FINISHING_TASKS[key].done():
+        async def _bg() -> None:
+            try:
+                cur = _load_meta(sdir)
+                # 以前只在还没合并过时合并：续录过的场次，后来录的部分永远进不了录音文件
+                if not cur.get("audio_file") or _audio_stale(sdir, cur):
+                    merged = await _merge_chunks(sdir)
+                    if merged:
+                        cur["audio_file"] = merged
+                use_local = cur.get("local_only", False) if local_only is None else bool(local_only)
+                res = await _summarize(cur, use_local)
+                cur["status"] = "done"
+                cur["summarizing"] = False
+                cur["summary"] = res["summary"]
+                cur["decisions"] = res["decisions"]
+                cur["todos"] = res["todos"]
+                cur["followups"] = res["followups"]
+                _save_meta(sdir, cur)
+                _write_transcript_md(sdir, cur)
+                _write_summary_md(sdir, cur, res)
+                _index_session(cur)
+                for dec in res["decisions"][:5]:
+                    memory.add("fact", f"（{cur['title']}）{dec}", source="heard")
+                events.publish("heard_summarized", {"id": sid, "status": "done", "title": cur.get("title", "")})
+            except Exception as e:  # noqa: BLE001
+                try:
+                    cur = _load_meta(sdir)
+                    cur["summarizing"] = False
+                    _save_meta(sdir, cur)
+                except Exception:  # noqa: BLE001
+                    pass
+                events.publish("heard_summarized", {"id": sid, "status": "error", "error": str(e)})
+            finally:
+                _FINISHING_TASKS.pop(key, None)
+
+        _FINISHING_TASKS[key] = asyncio.create_task(_bg())
+    return meta
+
+
 async def finish_session(sid: str, *, local_only: bool | None = None) -> dict:
     global _ACTIVE_ID
     sdir = _find_session_dir(sid)
@@ -388,12 +586,14 @@ async def finish_session(sid: str, *, local_only: bool | None = None) -> dict:
         _ACTIVE_ID = ""
         events.publish("heard_state", {"active": False, "id": sid})
 
-    if not meta.get("audio_file"):
-        meta["audio_file"] = await _merge_chunks(sdir)
+    merged = await _merge_chunks(sdir)
+    if merged:
+        meta["audio_file"] = merged
 
     use_local = meta.get("local_only", False) if local_only is None else bool(local_only)
     res = await _summarize(meta, use_local)
     meta["status"] = "done"
+    meta["summarizing"] = False
     meta["summary"] = res["summary"]
     meta["decisions"] = res["decisions"]
     meta["todos"] = res["todos"]
@@ -407,6 +607,46 @@ async def finish_session(sid: str, *, local_only: bool | None = None) -> dict:
     for dec in res["decisions"][:5]:
         memory.add("fact", f"（{meta['title']}）{dec}", source="heard")
 
+    return meta
+
+
+def abort_empty_session(sid: str) -> None:
+    """启动麦克风失败时立刻回滚空会话，不留空记录。"""
+    global _ACTIVE_ID
+    if _ACTIVE_ID == sid:
+        _ACTIVE_ID = ""
+        events.publish("heard_state", {"active": False, "id": sid})
+    sdir = _find_session_dir(sid)
+    if sdir:
+        shutil.rmtree(sdir, ignore_errors=True)
+
+
+async def finish_session_async(sid: str, *, local_only: bool | None = None) -> dict:
+    """立即结束录音态并返回，把合并录音与大模型整理纪要放到后台异步完成，避免停止卡顿。"""
+    global _ACTIVE_ID
+    sdir = _find_session_dir(sid)
+    if not sdir:
+        raise caps.CapError("找不到这场听写记录")
+    meta = _load_meta(sdir)
+    if _ACTIVE_ID == sid:
+        _ACTIVE_ID = ""
+    meta["status"] = "finishing"
+    _save_meta(sdir, meta)
+    events.publish("heard_state", {"active": False, "id": sid, "finishing": True})
+
+    if sid not in _FINISHING_TASKS or _FINISHING_TASKS[sid].done():
+        async def _bg() -> None:
+            try:
+                # 给最后一片录音上传/落盘留极短缓冲，避免截断最后一句话
+                await asyncio.sleep(0.45)
+                done = await finish_session(sid, local_only=local_only)
+                events.publish("heard_finished", {"id": sid, "status": "done", "title": done.get("title", "")})
+            except Exception as e:  # noqa: BLE001
+                events.publish("heard_finished", {"id": sid, "status": "error", "error": str(e)})
+            finally:
+                _FINISHING_TASKS.pop(sid, None)
+
+        _FINISHING_TASKS[sid] = asyncio.create_task(_bg())
     return meta
 
 
@@ -428,11 +668,20 @@ async def import_media(raw: bytes, filename: str, *, title: str = "", local_only
     r = await caps.run("hear", audio=audio_dest, lang="auto")
     segs = r.get("segments") or []
     meta["duration"] = float(r.get("duration") or 0.0)
-    meta["cues"] = [
-        {"start": round(float(s.get("start") or 0), 1), "end": round(float(s.get("end") or 0), 1),
-         "speaker": "说话人 1", "text": str(s.get("text") or "").strip(), "channel": "import", "marked": False}
-        for s in segs if str(s.get("text") or "").strip()
-    ]
+    cues = []
+    for s in segs:
+        tx = _caps_builtin.clean_transcript_text(str(s.get("text") or ""))
+        if not tx:
+            continue
+        cues.append({
+            "start": round(float(s.get("start") or 0), 1),
+            "end": round(float(s.get("end") or 0), 1),
+            "speaker": "说话人 1",
+            "text": tx,
+            "channel": "import",
+            "marked": False,
+        })
+    meta["cues"] = cues
     _save_meta(sdir, meta)
     return await finish_session(sid, local_only=local_only)
 
@@ -472,9 +721,8 @@ def delete_session(sid: str) -> bool:
     sdir = _find_session_dir(sid)
     if not sdir:
         return False
-    meta = _load_meta(sdir)
-    if meta.get("status") == "recording":
-        raise ValueError("正在听写中，请先散会后再删除")
+    if sid == _ACTIVE_ID:
+        raise ValueError("正在录音中，请先停止录音后再删除")
     con = db.connect()
     with db._lock:
         try:

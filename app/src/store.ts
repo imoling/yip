@@ -32,20 +32,24 @@ export function useData(ready: boolean, onBrowser?: () => void) {
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [stream, setStream] = useState<ChatStream>({ text: "", status: "" });
-  const [fsTick, setFsTick] = useState(0);
+  const [fsTick, setFsTick] = useState(0);      // 有东西变了（任务、事件、文件）：刷对话状态
+  const [fileTick, setFileTick] = useState(0);  // 只在文件真变了时跳：刷文件树、预览
 
-  const reload = useCallback(async () => {
+  // full：连队员和设置一起拉（启动、手动刷新、设置或队员变了）；平时只拉 state
+  const reload = useCallback(async (full = true) => {
     const [st, ws, se] = await Promise.all([
       api<AppState>("/api/state"),
-      api<Worker[]>("/api/workers"),
-      api<Settings>("/api/settings"),
+      full ? api<Worker[]>("/api/workers") : Promise.resolve(null),
+      full ? api<Settings>("/api/settings") : Promise.resolve(null),
     ]);
     setState(st);
-    setWorkers(ws);
-    setSettings((prev) => {  // Yip 在对话里改了模式：输入框跟着变
-      if (prev && prev.yip.approval !== se.yip.approval) window.dispatchEvent(new Event("yip:settings"));
-      return se;
-    });
+    if (ws) setWorkers(ws);
+    if (se) {
+      setSettings((prev) => {  // Yip 在对话里改了模式：输入框跟着变
+        if (prev && prev.yip.approval !== se.yip.approval) window.dispatchEvent(new Event("yip:settings"));
+        return se;
+      });
+    }
     setStream((prev) => (prev.done ? { text: "", status: "" } : prev));
   }, []);
 
@@ -53,6 +57,8 @@ export function useData(ready: boolean, onBrowser?: () => void) {
     if (!ready) return;
     reload().catch(() => {});
     let timer: number | undefined;
+    let wantFull = false;
+    let lastFull = Date.now();
     const es = new EventSource(streamUrl());
     es.onmessage = (ev) => {
       try {
@@ -66,10 +72,16 @@ export function useData(ready: boolean, onBrowser?: () => void) {
           window.dispatchEvent(new CustomEvent("yip:activity", {
             detail: on ? { kind: "listen", text: "正在听会…" } : { kind: "" },
           }));
+          window.dispatchEvent(new CustomEvent("yip:heard", { detail: msg }));
+          return;
+        }
+        if (typeof msg?.type === "string" && msg.type.startsWith("heard_")) {
+          window.dispatchEvent(new CustomEvent("yip:heard", { detail: msg }));
           return;
         }
         if (msg?.type === "fs_changed" || msg?.type === "project_updated") {
           setFsTick((n) => n + 1);
+          setFileTick((n) => n + 1);
           return;
         }
         if (msg?.type === "task_stream") {
@@ -112,9 +124,15 @@ export function useData(ready: boolean, onBrowser?: () => void) {
           setFsTick((n) => n + 1);
         }
         if (onBrowser && msg?.type === "browser") onBrowser();
+        if (msg?.type === "settings" || msg?.type === "memory") wantFull = true;
       } catch { /* ignore */ }
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => reload().catch(() => {}), 120);
+      timer = window.setTimeout(() => {
+        const full = wantFull || Date.now() - lastFull > 30000;  // 队员状态之类的兜底：最多 30 秒全量一次
+        wantFull = false;
+        if (full) lastFull = Date.now();
+        reload(full).catch(() => {});
+      }, 120);
     };
     return () => {
       es.close();
@@ -122,7 +140,7 @@ export function useData(ready: boolean, onBrowser?: () => void) {
     };
   }, [ready, reload, onBrowser]);
 
-  return { state, workers, settings, stream, fsTick, reload };
+  return { state, workers, settings, stream, fsTick, fileTick, reload };
 }
 
 export type Data = ReturnType<typeof useData>;

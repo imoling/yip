@@ -121,3 +121,25 @@ async def test_settings_public_voices_and_human_refs(isolated_wx):
         assert len(p_refs) == 3 and all(f"human-{pr}-" in Path(p).name for p in p_refs)
     m_refs = selfie.ref_image_paths("mascot")
     assert len(m_refs) == 3 and all("mascot-" in Path(p).name for p in m_refs)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_clears_binding(isolated_wx, monkeypatch):
+    """解除绑定：令牌、同步游标、账号都清掉，状态回到未绑定；再次解绑也不报错"""
+    cap_secrets.set_service("wechat", {"bot_token": "tok-123", "account_id": "bot@im", "owner_id": "me@im"})
+    settings.save({"wechat": {"enabled": True, "account_id": "bot@im", "owner_id": "me@im", "push_deliveries": False}})
+    wechat._sync_path().write_text('{"sync_buf": "x"}', "utf-8")
+    bridge = wechat.WeChatBridge()
+    monkeypatch.setattr(bridge, "_poll_loop", lambda: __import__("asyncio").sleep(3600))
+    bridge.restart_client()
+    assert bridge.status()["paired"] is True
+
+    st = await bridge.disconnect_account()
+    assert st["paired"] is False and st["connected"] is False and st["enabled"] is False
+    assert st["account_id"] == "" and st["owner_id"] == ""
+    assert cap_secrets.get_service("wechat") == {}
+    assert not wechat._sync_path().exists()
+    assert bridge._poll_task is None
+    assert settings.load()["wechat"]["push_deliveries"] is False  # 推送偏好留着
+
+    assert (await bridge.disconnect_account())["paired"] is False

@@ -287,17 +287,26 @@ class WeChatBridge:
             pass
 
     async def disconnect_account(self) -> dict:
-        if self._poll_task and not self._poll_task.done():
-            self._poll_task.cancel()
-        if self._qr_task and not self._qr_task.done():
-            self._qr_task.cancel()
+        """解除绑定：停掉收发，删掉令牌和同步游标，设置里只留推送偏好。"""
+        for t in (self._poll_task, self._qr_task):
+            if t and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+        self._poll_task = self._qr_task = None
         self._connected = False
         self._error = ""
         self._qr = {"status": "idle", "qr_url": "", "qrcode": "", "error": ""}
-        cap_secrets.delete_service("wechat")
-        settings.save({"wechat": {"enabled": False, "account_id": "", "owner_id": ""}})
+        self._last_peer = ""
+        self._typing_tickets.clear()
+        cap_secrets.remove_service("wechat")
+        settings.save({"wechat": {"enabled": False, "account_id": "", "owner_id": "", "base_url": ""}})
         _sync_path().unlink(missing_ok=True)
-        return self.status()
+        st = self.status()
+        events.publish("settings", {"wechat": st})
+        return st
 
     # ---------- 扫码绑定 ----------
     async def start_qr_login(self) -> dict:

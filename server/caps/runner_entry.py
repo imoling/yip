@@ -19,7 +19,7 @@ from . import netguard
 
 def run_adapter(argv: list[str]) -> int:
     if len(argv) < 2:
-        print("用法：runner_entry <adapter_dir> <cap> [参数...]", file=sys.stderr)
+        print("用法：runner_entry <adapter_dir> <cap> [参数…]", file=sys.stderr)
         return 2
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):

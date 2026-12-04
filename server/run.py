@@ -105,7 +105,39 @@ def _watch_parent() -> None:
     threading.Thread(target=watch, name="sa-parent-watch", daemon=True).start()
 
 
+def _ensure_user_path() -> None:
+    """GUI 启动（如 macOS .app）时 PATH 只有 /usr/bin:/bin，补齐常见工具目录让 node/ffmpeg/ollama 可被找到。"""
+    if sys.platform == "win32":
+        return
+    home = Path.home()
+    extra: list[Path] = [
+        Path("/opt/homebrew/bin"),
+        Path("/opt/homebrew/sbin"),
+        Path("/usr/local/bin"),
+        Path("/usr/local/sbin"),
+        home / ".local" / "bin",
+        home / ".volta" / "bin",
+        home / ".bun" / "bin",
+        home / ".cargo" / "bin",
+        home / ".fnm" / "current" / "bin",
+        home / ".asdf" / "shims",
+        home / ".mise" / "shims",
+    ]
+    # nvm 安装的 node：取版本号最新的那个 bin
+    nvm_dir = home / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        vers = sorted((p for p in nvm_dir.iterdir() if (p / "bin").is_dir()), reverse=True)
+        if vers:
+            extra.insert(0, vers[0] / "bin")
+    cur = os.environ.get("PATH", "").split(os.pathsep) if os.environ.get("PATH") else []
+    seen = set(cur)
+    added = [str(p) for p in extra if p.is_dir() and str(p) not in seen]
+    if added:
+        os.environ["PATH"] = os.pathsep.join([*cur, *added])
+
+
 def serve(argv: list[str]) -> None:
+    _ensure_user_path()
     p = argparse.ArgumentParser(prog="iml-yip-server")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--host", default="127.0.0.1")

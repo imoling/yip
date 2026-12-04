@@ -29,3 +29,23 @@ simple-icons — https://simpleicons.org（CC0）
 Apache ECharts 5.5.1 — https://echarts.apache.org
   Copyright 2017-2024 The Apache Software Foundation, Apache License 2.0
   - skills/chart-report/assets/echarts.min.js   「图表报告」技能离线出图用，原样随附
+
+以下库原样打进桌面版前端（app/dist），用于在右栏和审阅模式里照原件显示文档，未作修改：
+
+docx-preview 0.4.1 — https://github.com/VolodymyrBaydalka/docxjs
+  Copyright Volodymyr Baydalka, Apache License 2.0
+  - Word（.docx）预览
+
+@aiden0z/pptx-renderer 1.4.0 — https://github.com/aiden0z/pptx-renderer
+  Apache License 2.0
+  - PPT（.pptx）预览；它随附的 mtx-decompressor 1.4.2 为 MPL-2.0（https://github.com/ChristopherVR/mtx-decompressor），
+    ECMA-376 预设形状数据的版权归 Ecma International，见该包的 THIRD_PARTY_NOTICES.md
+  - 它依赖的 Apache ECharts 6.1.0（Apache License 2.0）用于画 PPT 里的图表
+
+PDF.js（pdfjs-dist 6.5.438）— https://github.com/mozilla/pdf.js
+  Copyright Mozilla Foundation, Apache License 2.0
+  - PDF 预览与文字层
+
+JSZip 3.10.2 — https://github.com/Stuk/jszip
+  Copyright Stuart Knightley 等，按 MIT 许可使用（双许可 MIT 或 GPL-3.0）
+  - 上面几个预览库读 Office 文件用

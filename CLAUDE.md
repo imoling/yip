@@ -39,6 +39,9 @@
 | 默认上岗 | `ExternalSpec.default_on`、`external.get_entry` | 主人没动过开关、本机检测到命令就默认上岗（私有扩展里的队员用）；测试里一律当没装（`conftest.no_local_agents`） |
 | 本次都允许 | `allow_task` / `tasks.grants` | 这件事里同一个工具不再问 |
 | 产物 | `artifacts` | 队员写进工作文件夹的文件和汇总文档 |
+| 批注 | `server/annotations.py`（`.yip/annotations.json`）、`AnnotationDrawer.tsx` | 划选原文记一条修改意见，攒齐「交给队员改」；记原文摘录 + 位置 + 前后几个字，原文重复时靠前后文认是哪一处；Word 里用 Word / WPS 写的批注能「收进」，Yip 的批注能「写进 Word 批注」（`word_id` 记着，不重复写） |
+| 审阅 | `ReviewMode.tsx`、`annHighlight.ts`、`PdfView.tsx` | Word / PPT / Excel / PDF / Markdown 顶栏点「审阅」铺满主窗口：左边原样大页面，右边批注卡片跟原文对齐、跟着滚；划词后选区旁弹「批注」（回车开写），点高亮原文跳到批注；J / K 上下条、E 核销、Esc 退出。高亮用 CSS Highlight，不往文档 DOM 里插标签。PDF 用 pdf.js 画页面加文字层，只读：批注交给队员时让他另写一份 |
+| Office 双写 | `server/officetext.py`、`OfficeView.tsx`、队员工具 `office_outline` / `office_edit` | 右栏照原件排版：Word 用 docx-preview、PPT 用 pptx-renderer（都按需加载），Excel 显示计算后的值、没缓存的公式标出来；双击一段就地改字，按原文定位、只换变了的那几个字，样式不动；存盘只换改过的 XML 部件，其余逐字节不变（94 MB 的 PPT 改一个字约 0.4 秒）；Excel 不经 openpyxl 存，直接改单元格 XML 并让打开时重算；排版精修交给「用本机应用打开」，那边存了这边自动刷新。不用 ONLYOFFICE |
 | 改动 | `server/codechange.py`、消息 `kind=changes`、右栏「改动」页签 | 代码工程不交附件，交这件事改了哪些文件（开工前给 git 工作区拍树快照，收尾比对）、跑过的测试、还差什么；日志、补丁、编译产物、缓存不列；队员的临时文件放 `.yip/tmp/`（自带忽略，收尾清掉） |
 | 驻场 | `server/resident.py`、主任务 `kind=resident`、输入框选择器 | 项目工作台里选一个队员一直干：话直接交给他、接着上一轮，不经过 Yip 分流拆活和插话判断；干活时说的话排队「下一轮带上」；换人带交接单；`/新事`、清屏结束；代码工程默认开发工程师，其他类型默认「Yip 派活」 |
 | 外部队员只套外壳 | `worker.verify_node`、`graph.whole_to_external`、`worker_acp._POOL` | Codex、Antigravity 这类自己会拆步骤和自查：Yip 不写验收、不评审返工，接力里有它就整件交给它；驻场时 ACP 会话常开，Codex 走 `codex app-server`（`worker_codex.py`，线程 id 记在 ext_session，进程没了 thread/resume），Claude Code 走 Agent SDK（`worker_claude.py`，resume 接着上一轮）；主人填过 `codex exec` / `claude -p` 老命令照老路走 |

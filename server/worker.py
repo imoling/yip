@@ -240,7 +240,7 @@ def prompt_parts(card, s: WorkerState, skills) -> tuple[str, str]:
         "- 公开信息先 web_search 再 web_fetch 看原文；只写查到的事实，不编数字，查不到写【待补充】\n"
         "- 报告、对比和文字类文档默认只写 Markdown（.md），不要额外生成 Word；只有主人或所用技能明确要求 PPT / Word / Excel / PDF 时，"
         "才用 make_pptx / make_docx / make_xlsx / make_pdf 直接生成对应格式（给了 Word 等真文件就不用再另写一份同内容的 .md）；"
-        "不要自己写脚本；读这类文件用 read_file\n"
+        "不要自己写脚本；读这类文件用 read_file；改现有的 Word / PPT / Excel（按批注改、改几个字）先 office_outline 看位置，再 office_edit 按原文改，不要重新生成整份文件\n"
         "- web_fetch 读不出来、要点按钮翻页、要登录才能看的网站，用 browser_open 打开，按编号 browser_click / browser_type；"
         "查京东、淘宝、小红书等平台商品或评价时，先用 web_search 搜公开商品页（如 site:item.jd.com）；如果仍被登录墙拦住，立刻调用 browser_login 弹出登录窗口请主人扫码，登完接着查，不要直接放弃让主人自己去 App 搜；不要自己猜账号密码；要网页截图用 browser_open 打开再 browser_screenshot，不要自己写脚本开浏览器\n"
         "- 要操作 Mac 上的应用（备忘录、日历、Finder…）：computer_open 打开，computer_look 看界面，按编号 computer_click / computer_type；"

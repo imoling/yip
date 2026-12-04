@@ -200,13 +200,11 @@ async def web_fetch(ctx: Ctx, url: str) -> str:
         raise
     except Exception as e:  # noqa: BLE001
         why = type(e).__name__
-    # 优先走本机浏览器（1~2 秒），比海外 Keenable 快得多
+    # 优先走本机浏览器（1~2 秒），比海外 Keenable 快得多；浏览器也打不开（断网、被拦）就接着换 Keenable
     try:
         got = await _browser_fetch(ctx, url)
         if got:
             return got
-    except ToolError:
-        raise
     except Exception:  # noqa: BLE001
         pass
     try:
