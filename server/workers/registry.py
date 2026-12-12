@@ -125,13 +125,19 @@ def install(pkg_root: Path, source: str, enabled: bool) -> tuple[validate.Report
     return rep, get(card.id)
 
 
-PREF_KEYS = ("avatar", "skills", "connectors", "team")
+PREF_KEYS = ("avatar", "skills", "connectors", "team", "model")
 
 
 def prefs(wid: str) -> dict:
     """skills / connectors 为 None 表示全给，列表表示只给勾选的。"""
     st = _state().get(wid, {})
-    return {"avatar": st.get("avatar") or "", "skills": st.get("skills"), "connectors": st.get("connectors")}
+    return {"avatar": st.get("avatar") or "", "skills": st.get("skills"), "connectors": st.get("connectors"),
+            "model": st.get("model") or ""}
+
+
+def model_of(wid: str) -> str:
+    """这个队员单独配的模型（provider:model）；空串是跟着设置走。"""
+    return str(_state().get(wid, {}).get("model") or "")
 
 
 def set_prefs(wid: str, **kw) -> bool:

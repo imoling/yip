@@ -262,9 +262,42 @@ async def machine(paths: list[Path], reply: str) -> list[str]:
             probs += await check_py(p)
         elif suf in (".docx", ".xlsx", ".pptx", ".pdf"):
             probs += await check_office(p)
+        elif suf in (".mp4", ".mov", ".webm"):
+            probs += await check_video(p)
         elif suf in TEXT and DSML.search(p.read_text("utf-8", errors="replace")[:20000]):
             probs.append(f"{p.name} 里混着工具调用标记，内容没写对")
     return probs
+
+
+async def check_video(p: Path) -> list[str]:
+    """视频：有没有画面、能不能读出时长；出片流程里还对一下分镜总时长，差一成以上算问题。"""
+    import shutil as _sh
+    probe = _sh.which("ffprobe") or ("/opt/homebrew/bin/ffprobe" if Path("/opt/homebrew/bin/ffprobe").exists() else None)
+    if not probe:
+        return []
+    try:
+        pr = await asyncio.create_subprocess_exec(probe, "-v", "error", "-show_entries", "stream=codec_type:format=duration",
+                                                  "-of", "json", str(p), stdout=asyncio.subprocess.PIPE,
+                                                  stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(pr.communicate(), 20)
+        info = json.loads(out or b"{}")
+    except (asyncio.TimeoutError, json.JSONDecodeError, OSError):
+        return [f"{p.name} 读不出来，视频可能是坏的"]
+    kinds = [x.get("codec_type") for x in info.get("streams") or []]
+    dur = float((info.get("format") or {}).get("duration") or 0)
+    if "video" not in kinds or dur <= 0:
+        return [f"{p.name} 没有画面或时长是 0"]
+    for up in [p.parent, *p.parents][:3]:
+        sb = up / "storyboard.json"
+        if (up / ".yip" / "pipeline.json").is_file() and sb.is_file():
+            try:
+                want = sum(float(s.get("dur") or 0) for s in json.loads(sb.read_text("utf-8")).get("scenes") or [])
+            except (OSError, ValueError, AttributeError):
+                break
+            if want and abs(dur - want) > want * 0.1:
+                return [f"{p.name} 长 {dur:.1f} 秒，分镜加起来是 {want:.1f} 秒"]
+            break
+    return []
 
 
 def _excerpts(paths: list[Path], budget: int = 40000, seen: dict[str, str] | None = None) -> str:

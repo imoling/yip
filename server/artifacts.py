@@ -4,10 +4,28 @@
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import os
 import re
 from pathlib import Path
 
 from . import db, events
+
+
+def view_token(aid: int) -> str:
+    """按产物派生的只读预览签名令牌：避免把全局 SA_API_TOKEN 明文暴露给产物 URL/Referer。"""
+    tok = os.environ.get("SA_API_TOKEN", "")
+    if not tok:
+        return "-"
+    return hmac.new(tok.encode("utf-8"), f"view:{int(aid)}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def with_view_token(rows: list[dict]) -> list[dict]:
+    for r in rows:
+        if "id" in r:
+            r["view_token"] = view_token(r["id"])
+    return rows
 
 KIND = {".md": "doc", ".txt": "doc", ".docx": "doc", ".pdf": "doc", ".html": "doc", ".srt": "doc",
         ".csv": "sheet", ".tsv": "sheet", ".xlsx": "sheet", ".xls": "sheet", ".json": "sheet",
@@ -75,10 +93,21 @@ def _code_junk(ctx, path: Path) -> bool:
     return bool(pp) and project.project_kind(pp) == "code"
 
 
-def listing(main_id: str | None = None) -> list[dict]:
+def listing(main_id: str | None = None, *, main_ids: list[str] | None = None, include_orphan: bool = False) -> list[dict]:
     if main_id:
-        return db.q("SELECT * FROM artifacts WHERE main_id=? ORDER BY created_at DESC", (main_id,))
-    return db.q("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 500")
+        rows = db.q("SELECT * FROM artifacts WHERE main_id=? ORDER BY created_at DESC", (main_id,))
+        return with_view_token(rows)
+    if main_ids is not None:
+        if main_ids:
+            ph = ",".join("?" * len(main_ids))
+            cond = f"(main_id IN ({ph}) OR main_id IS NULL OR main_id='')" if include_orphan else f"main_id IN ({ph})"
+            rows = db.q(f"SELECT * FROM artifacts WHERE {cond} ORDER BY created_at DESC LIMIT 500", tuple(main_ids))
+        elif include_orphan:
+            rows = db.q("SELECT * FROM artifacts WHERE main_id IS NULL OR main_id='' ORDER BY created_at DESC LIMIT 500")
+        else:
+            rows = []
+        return with_view_token(rows)
+    return with_view_token(db.q("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT 500"))
 
 
 def is_note(name: str) -> bool:

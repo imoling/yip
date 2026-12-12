@@ -11,8 +11,9 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+from pathlib import Path
 
-from . import EXEC, READ, Ctx, Tool, ToolError, clip, obj
+from . import EXEC, READ, WRITE, Ctx, Tool, ToolError, clip, obj
 
 MAX_ITEMS = 150
 ROLE = {"AXButton": "按钮", "AXTextField": "输入框", "AXTextArea": "输入框", "AXSearchField": "搜索框", "AXCheckBox": "勾选框",
@@ -215,6 +216,140 @@ async def computer_key(ctx: Ctx, keys: str) -> str:
     return await asyncio.to_thread(_look, ctx.task_id, "")
 
 
+# ---------- 截应用窗口：白皮书、方案、教程配图用 ----------
+LOADING = ("加载中", "Loading", "loading", "正在加载", "请稍候")
+
+
+def _app_pid(name: str) -> int | None:
+    from AppKit import NSWorkspace
+    for a in NSWorkspace.sharedWorkspace().runningApplications():
+        if (a.localizedName() or "") == name:
+            return int(a.processIdentifier())
+    return None
+
+
+def _main_window(pid: int, title: str = "") -> dict | None:
+    """这个应用显示在屏幕上的普通窗口里挑一个：写了 title 就找标题里带它的，不然取最大的那个。"""
+    import Quartz
+    wins = Quartz.CGWindowListCopyWindowInfo(
+        Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements, Quartz.kCGNullWindowID)
+    mine = [w for w in wins if int(w.get("kCGWindowOwnerPID") or -1) == pid and int(w.get("kCGWindowLayer") or 0) == 0
+            and float(w["kCGWindowBounds"]["Height"]) > 120]
+    if title:
+        hit = [w for w in mine if title in str(w.get("kCGWindowName") or "")]
+        mine = hit or mine
+    if not mine:
+        return None
+    return max(mine, key=lambda w: float(w["kCGWindowBounds"]["Width"]) * float(w["kCGWindowBounds"]["Height"]))
+
+
+def can_capture() -> bool:
+    try:
+        import Quartz
+        return bool(Quartz.CGPreflightScreenCaptureAccess())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def computer_screenshot(ctx: Ctx, app: str, filename: str, window: str = "", wait: float = 1.5,
+                              check_privacy: bool = True) -> str:
+    """只截某个应用的一个窗口（不截整屏）：先切到前台，等页面加载完，用 macOS 自带的 screencapture 按窗口截。
+    存进项目的 shots/，存完让看图模型扫一遍有没有真实姓名、手机号、账号这类隐私，有就报出来。"""
+    _need()
+    if not can_capture():
+        raise ToolError("还没有「屏幕录制」权限：请主人在 系统设置 → 隐私与安全性 → 屏幕录制 里允许 Yip，允许后再试")
+    name = APP_EN.get(app.strip(), app.strip())
+    pid = _app_pid(name) or _app_pid(app.strip())
+    if pid is None:
+        r = await asyncio.to_thread(subprocess.run, ["open", "-a", name], capture_output=True, text=True, timeout=20)
+        if r.returncode:
+            raise ToolError(f"打不开「{app}」：{(r.stderr or '').strip()[:120] or '没装这个应用'}")
+        await asyncio.sleep(2.5)
+        pid = _app_pid(name) or _app_pid(app.strip())
+        if pid is None:
+            raise ToolError(f"「{app}」没开起来")
+    else:  # 窗口在后台或别的桌面时：界面读不全，截出来也是空的，先切到前台
+        await asyncio.to_thread(subprocess.run, ["open", "-a", name], capture_output=True, timeout=20)
+        await asyncio.sleep(0.8)
+    # 页面还在加载：多等几次，最多 8 秒
+    for _ in range(8):
+        text = await asyncio.to_thread(_look, ctx.task_id, "")
+        if not any(w in text for w in LOADING):
+            break
+        await asyncio.sleep(1)
+    await asyncio.sleep(max(0.0, min(float(wait or 0), 6.0)))
+    win = await asyncio.to_thread(_main_window, pid, window.strip())
+    if not win:
+        raise ToolError(f"「{app}」的窗口不在屏幕上：可能最小化了或在别的桌面，请主人把它切出来再试")
+    from .files import inside
+    fn = Path(filename or "").name or f"{app}-{int(asyncio.get_running_loop().time())}.png"
+    if not fn.lower().endswith(".png"):
+        fn = Path(fn).stem + ".png"
+    out = inside(ctx, f"shots/{fn}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    r = await asyncio.to_thread(subprocess.run, ["screencapture", "-x", "-o", "-l", str(win["kCGWindowNumber"]), str(out)],
+                                capture_output=True, text=True, timeout=20)
+    if r.returncode or not out.is_file() or out.stat().st_size < 2000:
+        out.unlink(missing_ok=True)
+        raise ToolError("截图没截成：窗口可能被挡住或权限没给全，请主人看一眼")
+    from .. import artifacts
+    artifacts.record(ctx, out)
+    b = win["kCGWindowBounds"]
+    rel = out.relative_to(ctx.workspace).as_posix()
+    msg = f"已截：{rel}（「{app}」窗口「{win.get('kCGWindowName') or ''}」，{int(b['Width'])}×{int(b['Height'])}）"
+    if check_privacy:
+        msg += "\n" + await _privacy(out)
+    return msg
+
+
+PRIVACY_Q = ("这是一张软件界面截图，要放进对外的产品文档。只回答：图里有没有个人隐私或敏感信息"
+             "（真实姓名、用户名或账号、手机号、邮箱、身份证号、地址、订单号、聊天内容、带个人健康或财务信息的标题）。"
+             "没有就只回「没有」。有就逐条列：是什么、在图里的大概位置（用 x y w h 表示，按画面宽高的比例，0 到 1）。")
+
+
+async def _privacy(img: Path) -> str:
+    from .. import uploads
+    try:
+        got = (await uploads.describe([{"path": str(img), "mime": "image/png"}], PRIVACY_Q)).strip()
+    except Exception:  # noqa: BLE001
+        got = ""
+    if not got:
+        return "隐私检查：看图模型没看成，交付前请主人自己扫一眼这张图"
+    if got.startswith("没有") and len(got) < 30:
+        return "隐私检查：没看到个人信息"
+    return ("隐私检查：可能有个人信息，要先打码（computer_redact）或换测试账号重截，不能原样放进文档：\n" + got[:800])
+
+
+async def computer_redact(ctx: Ctx, path: str, boxes: list) -> str:
+    """把截图里的几块区域打上马赛克（原图直接改；boxes 按画面宽高的比例写 [x, y, w, h]，0 到 1）。"""
+    from PIL import Image
+    from .files import inside
+    p = inside(ctx, path)
+    if not p.is_file():
+        raise ToolError(f"找不到图片：{path}")
+    im = Image.open(p).convert("RGB")
+    W, H = im.size
+    n = 0
+    for b in boxes or []:
+        try:
+            x, y, w, h = (float(v) for v in b)
+        except (TypeError, ValueError):
+            continue
+        x0, y0 = max(0, int(x * W)), max(0, int(y * H))
+        x1, y1 = min(W, int((x + w) * W)), min(H, int((y + h) * H))
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        reg = im.crop((x0, y0, x1, y1))
+        k = max(8, min(reg.size) // 6)
+        reg = reg.resize((max(1, reg.size[0] // k), max(1, reg.size[1] // k)), Image.BILINEAR).resize(reg.size, Image.NEAREST)
+        im.paste(reg, (x0, y0))
+        n += 1
+    if not n:
+        raise ToolError("boxes 里没有能用的区域：写成 [[x, y, w, h]]，按画面比例 0 到 1")
+    im.save(p)
+    return f"已打码 {n} 处：{path}"
+
+
 TOOLS = [
     Tool("computer_look", "看电脑上前台应用（或指定应用）的界面：按钮、输入框、文字，带编号", obj({"app": {"type": "string"}}, []),
          computer_look, READ, lambda a: f"看 {a.get('app') or '前台应用'} 的界面", "看电脑"),
@@ -228,4 +363,15 @@ TOOLS = [
          computer_type, EXEC, lambda a: f"在电脑上打字：{str(a.get('text', ''))[:40]}", "打字"),
     Tool("computer_key", "按快捷键或特殊键，比如 cmd+n、return、esc、cmd+s", obj({"keys": {"type": "string"}}),
          computer_key, EXEC, lambda a: f"按 {a.get('keys')}", "按键"),
+    Tool("computer_screenshot", "只截某个 Mac 应用的一个窗口（不截整屏），存进项目的 shots/：会先切到前台、等页面加载完；"
+         "截完自动检查有没有姓名、账号、手机号这类隐私。要截哪个页面，先用 computer_click 点过去再截",
+         obj({"app": {"type": "string", "description": "应用名，如 WinWork、备忘录"},
+              "filename": {"type": "string", "description": "存成什么名字，按章节和图号起，如 图3-1_知识库首页.png"},
+              "window": {"type": "string", "description": "应用有好几个窗口时，写窗口标题里的字"},
+              "wait": {"type": "number", "description": "截之前再多等几秒，默认 1.5"}}, ["app", "filename"]),
+         computer_screenshot, EXEC, lambda a: f"截「{a.get('app')}」的窗口：{a.get('filename', '')}", "截应用窗口"),
+    Tool("computer_redact", "给截图里的隐私打马赛克（直接改这张图）；boxes 按画面比例写 [[x, y, w, h], …]，0 到 1",
+         obj({"path": {"type": "string", "description": "图片路径，如 shots/图3-1_知识库首页.png"},
+              "boxes": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}}, ["path", "boxes"]),
+         computer_redact, WRITE, lambda a: f"给 {a.get('path', '')} 打码", "打码"),
 ]

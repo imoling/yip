@@ -69,9 +69,9 @@ export async function revealFile(id: number, open = false): Promise<void> {
   await api(`/api/artifacts/${id}/reveal`, { body: { open } });
 }
 
-/** 右栏里跑网页产物：令牌放路径里，网页引用的相对路径也带得上 */
-export function viewUrl(id: number, name: string): string {
-  return `${BASE}/view/${encodeURIComponent(TOKEN || "-")}/${id}/${encodeURIComponent(name)}`;
+/** 右栏里跑网页产物：使用按产物派生的只读签名令牌放路径里，避免泄露全局 __SA_TOKEN__ */
+export function viewUrl(id: number, name: string, viewToken?: string): string {
+  return `${BASE}/view/${encodeURIComponent(viewToken || "-")}/${id}/${encodeURIComponent(name)}`;
 }
 
 export function rawUrl(path: string): string {

@@ -159,3 +159,17 @@ async def test_say_chat_without_model(fresh_db):
             assert await wait(lambda: any(m["role"] == "assistant" for m in db.q("SELECT * FROM messages")), 5)
             m = db.q("SELECT * FROM messages WHERE role='assistant'")[0]
             assert m["task_id"] is None and "说一件要办的事" in m["content"]
+
+
+def test_close_dangling_tool_calls():
+    """取消在半路留下的工具调用补上「没执行」，不然后面接的话会被模型服务拒收。"""
+    from server.worker import close_dangling
+    msgs = [{"role": "user", "content": "做"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "function": {"name": "glob"}},
+                                                               {"id": "b", "function": {"name": "read_file"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "x"},
+            {"role": "user", "content": "接着做"}]
+    out = close_dangling(msgs)
+    assert [m["role"] for m in out] == ["user", "assistant", "tool", "tool", "user"]
+    assert out[3]["tool_call_id"] == "b" and "没执行" in out[3]["content"]
+    assert close_dangling(out) == out

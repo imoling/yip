@@ -11,6 +11,7 @@ import { avatarOf } from "./Avatar";
 import yipIcon from "../assets/icon.webp";
 import { Icon } from "./Icon";
 import { useExtModels } from "./ExtModels";
+import { modelLabel, useChatModels } from "./ChatModels";
 
 export interface ComposerHandle {
   focus: () => void;
@@ -35,6 +36,8 @@ interface Props {
   resident?: { value: string; talking: Record<string, number>; onChange: (wid: string) => void;
     model?: string; onModel?: (m: string) => void;
     ctx?: ResidentCtx | null; compacting?: boolean; onCompact?: () => void };
+  /** 「改一下」：这一句只交给这个人，发出去就消失；点 × 照常交给选择器选的人 */
+  aim?: { wid: string; label: string; onClear: () => void };
   /** 选中的驻场队员正在干活：发送键变成停下 */
   running?: boolean;
   onStop?: () => void;
@@ -328,6 +331,9 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
   const cur = MODES.find(([m]) => m === mode) || MODES[0];
   const extWorker = p.resident ? p.workers.find((x) => x.id === p.resident!.value && x.source === "external") : undefined;
   const extM = useExtModels(extWorker ? extWorker.id : null);
+  // 内置队员驻场时也能临时换模型：列表用「设置 · 模型」里配好的
+  const inWorker = p.resident && !extWorker ? p.workers.find((x) => x.id === p.resident!.value) : undefined;
+  const chatM = useChatModels();
   const parsedCmd = parseCmd(text);
   const ctx = p.resident?.ctx;
   const showCtx = !!ctx && (ctx.turns > 0 || ctx.tokens > 0);
@@ -485,7 +491,29 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
             </div>
           );
         })()}
-        {menu === "model" && p.resident?.onModel && (() => {
+        {menu === "model" && p.resident?.onModel && inWorker && (() => {
+          const rs = p.resident!;
+          const pick = (m: string) => { setMenu(""); rs.onModel!(m); ta.current?.focus(); };
+          return (
+            <div className="pmenu modem modelm" role="menu" aria-label="用哪个模型">
+              <div className="h">用哪个模型 · 下一轮生效</div>
+              <button role="menuitemradio" aria-checked={!rs.model} onClick={() => pick("")}>
+                <span className="ck">{!rs.model ? <Icon name="check" /> : null}</span>
+                <span className="t">默认<small>{inWorker.model ? modelLabel(inWorker.model, chatM.models) : "跟着设置"}</small></span>
+              </button>
+              {chatM.loading && <div className="h">正在读…</div>}
+              <div className="whom-more">
+                {chatM.models.map((m) => (
+                  <button key={m.id} role="menuitemradio" aria-checked={rs.model === m.id} onClick={() => pick(m.id)}>
+                    <span className="ck">{rs.model === m.id ? <Icon name="check" /> : null}</span>
+                    <span className="t">{m.name}<small>{m.provider}{m.tag ? ` · ${m.tag}` : ""}</small></span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
+        {menu === "model" && p.resident?.onModel && extWorker && (() => {
           const rs = p.resident!;
           const pick = (m: string) => { setMenu(""); rs.onModel!(m); ta.current?.focus(); };
           return (
@@ -516,6 +544,13 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
               </button>
             ))}
           </div>
+        )}
+        {p.aim && (
+          <span className="aim-pill">
+            <img src={avatarOf(p.aim.wid, p.workers)} alt="" />
+            <span>{p.aim.label}</span>
+            <button type="button" aria-label="不定向" onClick={p.aim.onClear}><Icon name="x" size={10} /></button>
+          </span>
         )}
         {atts.length > 0 && (
           <div className="atts">
@@ -670,6 +705,16 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
               </button>
             );
           })()}
+          {inWorker && p.resident?.onModel && (
+            <button className={`whom-pick model ${menu === "model" ? "on" : ""}`} aria-expanded={menu === "model"}
+              title="这个队员用哪个模型" onClick={() => setMenu(menu === "model" ? "" : "model")}>
+              <span className="whom-lbl">
+                {p.resident!.model ? modelLabel(p.resident!.model, chatM.models)
+                  : inWorker.model ? modelLabel(inWorker.model, chatM.models) : "默认模型"}
+              </span>
+              <Icon name="chev" />
+            </button>
+          )}
           {extWorker && p.resident?.onModel && (
             <button className={`whom-pick model ${menu === "model" ? "on" : ""}`} aria-expanded={menu === "model"}
               title="这个队员用哪个模型" onClick={() => setMenu(menu === "model" ? "" : "model")}>

@@ -149,6 +149,8 @@ async def _build_toolset(card, s: WorkerState) -> tuple[list[Tool], list]:
     tools += t_office.TOOLS
     from .tools import media as t_media
     tools += t_media.tools_for(card.id)
+    from .tools import video as t_video
+    tools += t_video.tools_for_task(s["task_id"])
     if t_browser.available():
         tools += t_browser.TOOLS
     if t_computer.available():
@@ -281,6 +283,24 @@ def need_pro(s: dict) -> str:
     return ""
 
 
+def own_model(s: dict) -> dict | None:
+    """这个队员这一轮用哪个模型：驻场时临时选的 > 队员页单独配的 > 跟着设置（None）。"""
+    from .workers import registry
+    ref = ""
+    me = db.task(s["task_id"]) or {}
+    if me.get("resident"):
+        from . import resident
+        main = db.task(me.get("parent_id") or "") or {}
+        pp = str(main.get("project_path") or "")
+        if pp:
+            try:
+                ref = resident.model_choice(str(Path(pp).expanduser().resolve()))
+            except OSError:
+                ref = ""
+    ref = ref or registry.model_of(s["worker_id"])
+    return settings.resolve_ref(ref) if ref else None
+
+
 def escalate(s: dict) -> tuple[bool, dict]:
     """返回（这一轮用不用日常模型，要写回状态的东西）；第一次升级时在动态里说一声。"""
     why = need_pro(s)
@@ -339,6 +359,27 @@ async def squash_history(s: WorkerState) -> list[dict] | None:
     return [msgs[0], {"role": "user", "content": f"【前情：前面的过程已压缩】\n{brief.strip()}"}] + msgs[k:]
 
 
+def close_dangling(messages: list[dict]) -> list[dict]:
+    """被取消、被打断的那一轮可能留下没有结果的工具调用；后面再接一句话，模型服务会直接拒收（常报 5xx）。
+    发出去之前给每个缺结果的调用补一条「没执行」。"""
+    out: list[dict] = []
+    i, n = 0, len(messages)
+    while i < n:
+        m = messages[i]
+        out.append(m)
+        i += 1
+        ids = [c.get("id") for c in m.get("tool_calls") or []] if m.get("role") == "assistant" else []
+        if not ids:
+            continue
+        got = set()
+        while i < n and messages[i].get("role") == "tool":
+            got.add(messages[i].get("tool_call_id"))
+            out.append(messages[i])
+            i += 1
+        out += [{"role": "tool", "tool_call_id": x, "content": "（这一步被打断了，没执行）"} for x in ids if x not in got]
+    return out
+
+
 def compact_messages(messages: list[dict], *, keep_recent_web: int = 2) -> list[dict]:
     """发给模型前的滑动瘦身：只保留最近 N 次网页/浏览器工具的完整返回，更早的大段网页内容自动折叠为摘要，避免越跑越慢、Token 爆炸。"""
     call_name: dict[str, str] = {}
@@ -371,9 +412,11 @@ async def agent(s: WorkerState) -> dict:
     card = registry.get(s["worker_id"]) or registry.general()
     tools, skills = await toolset(card, s)
     stable, live = prompt_parts(card, s, skills)
-    last = s["step"] >= int(settings.yip()["max_rounds"])
-    tail = LIVE_HEAD + live + ("\n\n工具轮数用完了，不要再调工具，按现有信息直接交付。" if last else "")
-    msgs = [{"role": "system", "content": stable}] + compact_messages(s["messages"]) + [{"role": "user", "content": tail}]
+    left = int(settings.yip()["max_rounds"]) - s["step"]
+    last = left <= 0
+    tail = LIVE_HEAD + live + ("\n\n工具轮数用完了，不要再调工具，按现有信息直接交付。" if last else
+                               "\n\n只剩 2 轮工具调用：别再查了，该写进文件的现在写，然后交付。" if left == 2 else "")
+    msgs = [{"role": "system", "content": stable}] + compact_messages(close_dangling(s["messages"])) + [{"role": "user", "content": tail}]
     db.update("tasks", s["task_id"], note="正在想下一步")
     events.task_changed(s["task_id"])
     daily, up = escalate(s)
@@ -385,9 +428,18 @@ async def agent(s: WorkerState) -> dict:
         if now - at[0] >= 0.25:
             at[0] = now
             events.publish("task_stream", {"task_id": tid, "text": "".join(said)[-400:]})
+    mine = own_model(s) if daily else None  # 队员单独配的模型只管日常；升级到难活模型照旧走设置
+    schemas = [] if last else [t.schema() for t in tools]
     try:  # 写长文件要好几分钟：只要一直在出字就不算超时，90 秒没动静才算
-        reply = await llm.chat_tools(msgs, [] if last else [t.schema() for t in tools], timeout=90, total=900,
-                                     fast=daily, on_delta=on_delta)
+        try:
+            reply = await llm.chat_tools(msgs, schemas, timeout=90, total=900, fast=daily, on_delta=on_delta,
+                                         override=mine)
+        except llm.LLMError as e:
+            if not mine or said:
+                raise
+            # 单独配的服务连不上：这一轮先用设置里的日常模型，不让活停下；进度里记一笔
+            events.event(tid, "model_fallback", f"{mine['provider']}:{mine['model']} 用不了（{llm.human_reason(str(e))}），这一轮换回日常模型")
+            reply = await llm.chat_tools(msgs, schemas, timeout=90, total=900, fast=daily, on_delta=on_delta)
     finally:
         if said:
             events.publish("task_stream", {"task_id": tid, "done": True})

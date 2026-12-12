@@ -19,13 +19,14 @@ hiddenimports = []
 datas = [
     (os.path.join(ROOT, "workers"), "workers"),
     (os.path.join(ROOT, "skills"), "skills"),
+    (os.path.join(ROOT, "styles"), "styles"),
 ]
 if os.path.isdir(os.path.join(ROOT, "assets", "brand")):
     datas.append((os.path.join(ROOT, "assets", "brand"), os.path.join("assets", "brand")))
 binaries = []
 
-# langgraph 是命名空间包，checkpoint / sqlite 存档器分在几个发行包里，按子模块全收
-for pkg in ("server", "langgraph", "langchain_core", "langchain", "langchain_openai", "deepagents", "aiosqlite", "ormsgpack"):
+# langgraph 是命名空间包，checkpoint / sqlite 存档器分在几个发行包里，按子模块全收；lark_oapi 用于飞书远程审批
+for pkg in ("server", "langgraph", "langchain_core", "langchain", "langchain_openai", "deepagents", "aiosqlite", "ormsgpack", "lark_oapi"):
     hiddenimports += collect_submodules(pkg)
 
 # uvicorn 的协议、生命周期实现是按字符串动态加载的；certifi 的根证书要随包带上

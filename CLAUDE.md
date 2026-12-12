@@ -25,11 +25,12 @@
 | 斜杠命令 | `main._slash` | `/新事` `/自动化` `/记住` `/停下` `/计划` `/清屏` |
 | 清屏 / 聊天记录 | `server/chatlog.py`、`History.tsx` | 清屏只清界面不删记录：这一段压成前情，Yip 照样记得，细节用 search_history 自己翻；聊天记录照微信，按关键词、文件、图片、链接、日期找 |
 | 日常模型 / 难活模型 | 设置 `fast_model` / `model`（`worker.need_pro`） | 队员、聊天、拆活先用日常模型；拆活标了「难」、验收没过返工、连着出错卡住时换难活模型；验收评审用难活模型，图片先给它看，看不了换能看图的 |
+| 队员的模型 | 偏好里的 `model`（`registry.model_of`）、`worker.own_model`、`/api/chat-models`、`ChatModels.tsx` | 队员页「模型和权限」给内置队员单独选一个对话模型（`provider:model`，来自「设置 · 模型」拉过的列表）；只管日常，难活、返工、卡住照旧换难活模型，验收评审不跟着它；驻场时输入框右下能临时换，下一轮生效，优先于队员页；服务连不上这一轮换回日常模型，进度里记 `model_fallback`；Deep Agents / Agent SDK 方式同样生效（SDK 要这家有 Anthropic 入口） |
 | 本机应用托管的服务 | `server/apps.py`、预置 `switchboard`（`server/switchboard.py`） | 地址和密钥由本机另一个应用管：每次现读、设置里不存，没开时后台拉起；Switchboard 是本机 `127.0.0.1:18081` 的 OpenAI 兼容门面，自动读门面密钥，`router-high` / `router-low` 让它分档；预置标了 `egg` 的平时不露面，连点 Switchboard 卡片 10 下才出来；`server/private/` 是本机私有扩展，不进 git，启动时有就加载 |
-| 平时搜索 | 设置 `search.provider`（`tools/web.py`） | 默认 Keenable（免 key，每个 IP 每小时 1000 次），搜不动换 DuckDuckGo；读网页取不到也换 Keenable 抓取 |
+| 平时搜索 | 设置 `search.provider`（`tools/web.py`） | 默认 Keenable（免 key，每个 IP 每小时 1000 次），先直连、连不上再走环境代理；搜不动换 DuckDuckGo；读网页取不到也换 Keenable 抓取；都失败时界面只说一句，每家的原因进日志 |
 | 深度搜索 | Tavily 连接器（预置 `tavily`） | 要挖得深时用；平时的搜失败了也自动换它；连接器在「连接器」页或对话里都能接 |
 | 浏览器 | `tools/browser.py` | 队员用的 Yip 专用浏览器（本机 Chrome + 自己的登录资料 data/browser/），右栏「浏览器」看画面；要登录弹窗请主人登 |
-| 操作电脑 | `tools/computer.py` | 用「辅助功能」看应用界面、按编号点和打字；任何模式都问，可以选「这件事里的电脑操作都允许」；命令行里的 osascript 在自动模式下也要问 |
+| 操作电脑 | `tools/computer.py` | 用「辅助功能」看应用界面、按编号点和打字；`computer_screenshot` 只截某个应用的一个窗口（先切到前台、等加载完，存进 `shots/`，要「屏幕录制」权限），截完让看图模型查隐私，`computer_redact` 按比例坐标打马赛克；任何模式都问，可以选「这件事里的电脑操作都允许」；命令行里的 osascript 在自动模式下也要问 |
 | 外部队员的安全规矩 | `external.runtime_env`、`worker_acp.ask_owner` | 环境变量走白名单，别家密钥不给，本机登录模式连本家密钥也不给；越界的命令和改动逐条进「等你确认」；只替主人选「允许这一次」，不选会写进外部 Agent 配置的「总是允许」；Antigravity 不带 `--agent`（自定义 agent 按 4 倍扣配额） |
 | 打码 | `server/setup.py` | 主人在对话里贴的 key 一进来就换成「【密钥 tvly-…a3F9】」，库、模型、记忆里只有占位符；Yip 用聊天里的工具自己写进设置 |
 | 干活的方式 | 设置 `engine`（`worker_deep.py`、`worker_sdk.py`） | 标准 `classic` / Deep Agents（试验）`deep` / Agent SDK（试验）`sdk`：队员用 Claude Code 的工具干活，模型照旧用设置里的，要这家服务有 Anthropic 兼容入口（`providers.Preset.anthropic_url`，本机应用管的服务走它的 `anthropic_env`，比如 Switchboard）；用不了时按标准方式干并在进度里记一笔；用量按 `worker_claude.tokens_of` 记（缓存读到的按十分之一），到上限时在下一次调工具前（PreToolUse 钩子）停下，照样进「等你确认」 |
@@ -42,6 +43,13 @@
 | 批注 | `server/annotations.py`（`.yip/annotations.json`）、`AnnotationDrawer.tsx` | 划选原文记一条修改意见，攒齐「交给队员改」；记原文摘录 + 位置 + 前后几个字，原文重复时靠前后文认是哪一处；Word 里用 Word / WPS 写的批注能「收进」，Yip 的批注能「写进 Word 批注」（`word_id` 记着，不重复写） |
 | 审阅 | `ReviewMode.tsx`、`annHighlight.ts`、`PdfView.tsx` | Word / PPT / Excel / PDF / Markdown 顶栏点「审阅」铺满主窗口：左边原样大页面，右边批注卡片跟原文对齐、跟着滚；划词后选区旁弹「批注」（回车开写），点高亮原文跳到批注；J / K 上下条、E 核销、Esc 退出。高亮用 CSS Highlight，不往文档 DOM 里插标签。PDF 用 pdf.js 画页面加文字层，只读：批注交给队员时让他另写一份 |
 | Office 双写 | `server/officetext.py`、`OfficeView.tsx`、队员工具 `office_outline` / `office_edit` | 右栏照原件排版：Word 用 docx-preview、PPT 用 pptx-renderer（都按需加载），Excel 显示计算后的值、没缓存的公式标出来；双击一段就地改字，按原文定位、只换变了的那几个字，样式不动；存盘只换改过的 XML 部件，其余逐字节不变（94 MB 的 PPT 改一个字约 0.4 秒）；Excel 不经 openpyxl 存，直接改单元格 XML 并让打开时重算；排版精修交给「用本机应用打开」，那边存了这边自动刷新。不用 ONLYOFFICE |
+| 出片流程 | `server/pipeline.py`、`.yip/pipeline.json`、右栏「流程」页签（`PipelinePane.tsx`） | 一句话做短视频的十二步：立项 → 查资料 → 拆题 → 旁白稿 → 选风格 → 分镜 → 找素材 → 配音 → 镜头 → 小样 → 审片 → 成片；步骤状态按文件推，json 只记谁做、定了没、在跑什么；上游改过下游只标「上游改过」，不自动重做；每步的做法从技能的同名一节塞进派活，换谁做都照着来；点卡片上的人能换；新建项目说到「抖音」「出片」「科普」「…的真相」这类词就默认搭上；音视频项目的文件夹里没有录好的素材、也没有别的活（代码、文档、表格）时，打开或改成音视频就自动搭上，选题取文件夹名；有素材的照旧用剪辑工作台，切换菜单里留着「按出片流程搭」 |
+| 片型 | `pipeline.GENRES` / `guess_genre`、brief 里的「片型」 | 出片流程分科普 `explain` / 发布 `launch` / 演示 `demo`，新建项目时猜、出片那一行能改；发布片讲 痛点 → 产品亮相 → 三个卖点（每个用真实界面演示）→ 怎么开始用，演示片讲 先给结果 → 一步一步操作 → 结果；两种都靠真实产品界面：`capture_ui`（Yip 浏览器截图或录一段，主人登录过的都能用）、主人给的录屏先 `scan_recording` 体检（画面不动、没声音、点击和跳页的位置）再 `trim_recording` 剪成每镜一段；分镜的 `focus` 写要推近的区域，渲染时 `<video data-start>` 跟着镜头时间走 |
+| 小样 / 成片 | `server/render.py`、工具 `render_video` | 镜头页面（scenes/*.html）用无头 Chrome 逐帧截图交给 ffmpeg；小样 720p 24 帧给人看和审片，成片 1080p；按镜头缓存，只重渲改过的；每版另存（drafts/v{n}_720p.mp4），不覆盖；页面提供 `window.render(t)` 按时间画；分镜写 `"subtitles": false` 时字幕由页面按风格自己画，不然按 subtitles.srt 叠在画面上；镜头引用的 assets/ 换了只重渲用到它的镜头 |
+| 审片员 | `workers/审片员`（`video-reviewer`）、工具 `review_kit` | 每次新开对话，只看小样、brief、资料来源、style.md 和素材来源.md，按九个维度（多了「像不像 PPT」「守风格」）判过不过，写审片单和 `.yip/review_v{n}.json`；不过的「交给队员改」按文件分给原来做的人，改完自动重渲再审，最多 2 轮；播放器进度条上标出问题位置 |
+| 风格库 / 选风格 | `server/styles.py`、内置 `styles/<id>/`（STYLE.md + frame.webp）、主人加的 `data/styles/` | 每种风格一份规则文档：本质、配色、字体、字幕、材质、运镜与转场、素材处理、生图提示、禁忌、竖屏排版；内置 10 种（含 Blender 3D 产品渲染、产品界面推镜），文字自己写，不搬 opuscar。选风格交给剪辑师：挑 2 到 3 个各写一页样帧 `style_frames/<id>.html` 和 `候选.json`（第一个是推荐），Yip 截成图在流程页并排，点一张就复制成项目的 `style.md`；派活时把库复制到 `.yip/风格库/`，因为队员只能读项目里的文件 |
+| 找素材 / 素材账本 | 工具 `find_media` / `save_media`（`tools/video.py`）、`.yip/assets.json` | 真实素材先搜 Wikimedia Commons，只存公有领域、CC0、CC BY、CC BY-SA；国界地图只用标准地图，主人提供；真人不生成。生成图和视频照 style.md 的生图提示，角色定妆图放 `assets/角色/` 当参考图，生成数量有上限（`gen_cap`，默认 12 张图、3 段视频）。每存一个就记进账本，`素材来源.md` 里的表按账本自动写；主人拖进格子的图记成「主人提供」 |
+| 产品白皮书 | 技能 `product-whitepaper`、`make_docx` 的 `image` 块 | 说到「白皮书」「产品手册」「使用手册」认成方案项目，方案架构师和报告撰写员带这个技能；先出 `大纲.md` 等主人定，再对着真实产品逐个功能截图（网页用 Yip 浏览器，Mac 应用用操作电脑截窗口），文件名按图号起，过隐私检查才能进文档；截图时只点导航不改数据；截不到的写【待补截图】并列进文末清单，不拿示意图冒充 |
 | 改动 | `server/codechange.py`、消息 `kind=changes`、右栏「改动」页签 | 代码工程不交附件，交这件事改了哪些文件（开工前给 git 工作区拍树快照，收尾比对）、跑过的测试、还差什么；日志、补丁、编译产物、缓存不列；队员的临时文件放 `.yip/tmp/`（自带忽略，收尾清掉） |
 | 驻场 | `server/resident.py`、主任务 `kind=resident`、输入框选择器 | 项目工作台里选一个队员一直干：话直接交给他、接着上一轮，不经过 Yip 分流拆活和插话判断；干活时说的话排队「下一轮带上」；换人带交接单；`/新事`、清屏结束；代码工程默认开发工程师，其他类型默认「Yip 派活」 |
 | 外部队员只套外壳 | `worker.verify_node`、`graph.whole_to_external`、`worker_acp._POOL` | Codex、Antigravity 这类自己会拆步骤和自查：Yip 不写验收、不评审返工，接力里有它就整件交给它；驻场时 ACP 会话常开，Codex 走 `codex app-server`（`worker_codex.py`，线程 id 记在 ext_session，进程没了 thread/resume），Claude Code 走 Agent SDK（`worker_claude.py`，resume 接着上一轮）；主人填过 `codex exec` / `claude -p` 老命令照老路走 |
@@ -53,7 +61,7 @@
 | 附件 | `uploads`（`server/uploads.py`） | 对话里加的图片和文件，存在工作文件夹/附件/ |
 | 记忆 | `memories`（`server/memory.py`） | Yip 跨对话记得的事：偏好、关于你、经验、结论、进展；「记住…」直接记 |
 | 性格 / 人设卡 | `server/soul.py`、设置 `yip.soul` | Yip 的灵魂：内置说话和干活规矩（话跟着主人走、不用破折号省略号、干正事人在场、知道几点、纠正一次记成规矩）+ 每个主人自己的人设卡（名字、称呼、性格 干练 / 温和 / 嘴欠心软、关系、表情、自我介绍、白天主动找你）；对话里说一句就能改；只管 Yip 说的话，队员文档照常正式 |
-| 项目 | `project`（`server/project.py`、侧栏「项目」、`Studio.tsx`） | 一个文件夹 + 它的对话、上下文、驻场队员；界面上只说「项目」，不说「目录」；「打开文件夹…」「在访达中显示」说的是文件夹本身。新建项目（⌘N，`project.create_project`）只要写「要做什么」，名字和类型替你猜，默认建在 工作文件夹/项目/，可从 Git 克隆，新代码工程先 git init；打开没配过的文件夹直接按自动识别配好，顶上横幅能改。右栏只留两个主页签（记录 / 改动 / 原型 之一 + 文件），终端和上下文是右边的图标。项目和目标同一套交互（v15）：侧栏进去先到列表页（顶上「继续」卡），卡片 `Tiles.tsx` 共用，工作台左上角「← 全部项目 / 全部目标」，新建弹窗共用 `QuickSheet`；Yip 为目标建的文件夹不进项目列表 |
+| 项目 | `project`（`server/project.py`、侧栏「项目」、`Studio.tsx`） | 一个文件夹 + 它的对话、上下文、驻场队员；界面上只说「项目」，不说「目录」；「打开文件夹…」「在访达中显示」说的是文件夹本身。新建项目（⌘N，`project.create_project`）只要写「要做什么」，名字和类型替你猜，默认建在 工作文件夹/项目/，可从 Git 克隆，新代码工程先 git init；打开没配过的文件夹直接按自动识别配好，顶上横幅能改。右栏只留两个主页签（记录 / 改动 / 原型 之一 + 文件），终端和上下文是右边的图标。项目和目标同一套交互（v15）：侧栏进去先到列表页（顶上「继续」卡），卡片 `Tiles.tsx` 共用，工作台左上角「← 全部项目 / 全部目标」，新建弹窗共用 `QuickSheet`；Yip 为目标建的文件夹不进项目列表。删除项目在左上角切换菜单的最后一项（`project.delete_project`）：停下在干的活，清掉这个项目的事、对话、动态和产物记录；Yip 建在 工作文件夹/项目/ 下的，可以连文件夹移进废纸篓（默认勾上），别的文件夹一个字不动；挂着目标的先去「目标」里结束 |
 | 工作文件夹 | `settings.workspace()` | 队员只在这里读写，默认 `~/Documents/Yip` |
 | 能力卡片 | `WorkerCard` | 会什么（capabilities）、要什么（需要的输入）、交付标准 |
 | 派给 / 改派 | `assign` / `reassign` | 子任务交给哪个队员；改派按推翻的代价规则处理 |

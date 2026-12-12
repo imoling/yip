@@ -1,5 +1,5 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
-// 队员页：按小队分组的卡片墙。新建（一句话 / 手动 / 导入）、详情（资料、头像和权限、试一下）、编辑、复制。
+// 队员页：按小队分组的卡片墙。新建（一句话 / 手动 / 导入）、详情（资料、模型和权限、试一下）、编辑、复制。
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { Artifact, Connector, ExternalAgent, GlobalSkill, Report, TaskEvent, Worker, WorkerForm } from "../types";
@@ -10,6 +10,7 @@ import { Markdown } from "./Markdown";
 import { FileRow } from "./Rail";
 import { Sheet } from "./Sheet";
 import { forgetExtModels, useExtModels } from "./ExtModels";
+import { ChatModelPicker } from "./ChatModels";
 import { Draft as SkillDraft, NewSkill } from "./Skills";
 
 const SRC: Record<string, string> = { builtin: "内置", custom: "自建", imported: "导入", external: "外部" };
@@ -568,12 +569,18 @@ function MemberSheet({ w, workers, tab: initTab, onClose, onSaved, onEdit }: {
   const [avatar, setAvatar] = useState(w.avatar || (AVATARS[w.id] ? w.id : ""));
   const [gs, setGs] = useState<string[]>(w.global_skills || []);
   const [cs, setCs] = useState<string[] | null>(w.connectors);
+  const [md, setMd] = useState(w.model || "");
   const [note, setNote] = useState("");
   useEffect(() => { api<Detail>(`/api/workers/${w.id}`).then(setD); }, [w.id]);
   async function save() {
-    await api(`/api/workers/${w.id}/prefs`, { method: "PUT", body: { avatar, global_skills: gs, connectors: cs } });
-    await onSaved();
-    setNote("已保存");
+    try {
+      await api(`/api/workers/${w.id}/prefs`, { method: "PUT",
+        body: { avatar, global_skills: gs, connectors: cs, ...(w.source === "external" ? {} : { model: md }) } });
+      await onSaved();
+      setNote("已保存");
+    } catch (e) {
+      setNote(`保存失败：${(e as Error).message}`);
+    }
   }
   async function copy() {
     const r = await api<{ report: Report; worker: Worker | null }>(`/api/workers/${w.id}/copy`, { method: "POST" });
@@ -587,7 +594,7 @@ function MemberSheet({ w, workers, tab: initTab, onClose, onSaved, onEdit }: {
     <Sheet title={w.name} wide tall onClose={onClose}
       head={<div className="tabs">
         <button className={tab === "info" ? "on" : ""} onClick={() => setTab("info")}>资料</button>
-        <button className={tab === "prefs" ? "on" : ""} onClick={() => setTab("prefs")}>头像和权限</button>
+        <button className={tab === "prefs" ? "on" : ""} onClick={() => setTab("prefs")}>模型和权限</button>
         <button className={tab === "try" ? "on" : ""} onClick={() => setTab("try")}>试一下</button>
       </div>}
       foot={tab === "try" ? undefined : <>
@@ -624,6 +631,7 @@ function MemberSheet({ w, workers, tab: initTab, onClose, onSaved, onEdit }: {
       {tab === "prefs" && (
         <>
           <div className="field"><span>头像</span><AvatarPicker value={avatar} onChange={setAvatar} /></div>
+          {w.source !== "external" && <div className="field"><span>用哪个模型</span><ChatModelPicker value={md} onChange={setMd} /></div>}
           <div className="field"><span>技能</span><SkillPicker value={gs} onChange={setGs} /></div>
           <div className="field"><span>能用的连接器</span><ConnPicker value={cs} onChange={setCs} /></div>
         </>

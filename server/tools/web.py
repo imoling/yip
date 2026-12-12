@@ -4,12 +4,13 @@
 再搜不动或者要挖得深，用 Tavily 连接器（接了才有）。读网页先直接取，取不到或者是前端渲染的空壳，换 Keenable 的抓取。
 Keenable 免 key 的请求会记下查询词、IP 和应用名（X-Keenable-Title: iml-yip），不带主人的任何信息。
 
-走系统代理（trust_env），国内外站点都能取。
+普通网页沿用环境代理；Keenable 优先直连，连接失败再尝试环境代理。
 """
 from __future__ import annotations
 
 import asyncio
 import html
+import logging
 import re
 
 import httpx
@@ -41,20 +42,33 @@ async def _ddgs(q: str, n: int) -> list[dict]:
 
 KEENABLE = "https://api.keenable.ai/v1"
 KEENABLE_APP = {"X-Keenable-Title": "iml-yip"}
+LOG = logging.getLogger("yip.web")
+
+
+async def _keenable_request(method: str, path: str, timeout: float, **kw) -> httpx.Response:
+    """Keenable 先直连，连接层失败再试环境代理；HTTP 4xx / 5xx 是服务给的结果，不换路径重复请求。"""
+    last: httpx.TransportError | None = None
+    for trust_env in (False, True):
+        try:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=trust_env) as c:
+                r = await c.request(method, f"{KEENABLE}{path}", headers=KEENABLE_APP, **kw)
+            r.raise_for_status()
+            return r
+        except httpx.TransportError as e:
+            last = e
+            LOG.info("Keenable %s 失败：%s: %s", "代理" if trust_env else "直连", type(e).__name__, str(e)[:160])
+    assert last is not None
+    raise last
 
 
 async def _keenable(q: str, n: int) -> list[dict]:
-    async with httpx.AsyncClient(timeout=25) as c:
-        r = await c.post(f"{KEENABLE}/search/public", headers=KEENABLE_APP, json={"query": q, "max_results": n})
-        r.raise_for_status()
+    r = await _keenable_request("POST", "/search/public", 25, json={"query": q, "max_results": n})
     return [{"title": x.get("title", ""), "url": x.get("url", ""),
              "snippet": (x.get("snippet") or x.get("description") or "")[:800]} for x in r.json().get("results", [])]
 
 
 async def keenable_fetch(url: str) -> str:
-    async with httpx.AsyncClient(timeout=8) as c:
-        r = await c.get(f"{KEENABLE}/fetch/public", headers=KEENABLE_APP, params={"url": url, "keenable_title": "iml-yip"})
-        r.raise_for_status()
+    r = await _keenable_request("GET", "/fetch/public", 8, params={"url": url, "keenable_title": "iml-yip"})
     d = r.json()
     return f"# {d.get('title') or ''}\n\n{d.get('content') or ''}".strip()
 
@@ -115,12 +129,16 @@ async def web_search(ctx: Ctx, query: str, max_results: int = 6, deep: bool = Fa
     has_strong = bool(strong[0] and strong[1])
     order = ([strong] if deep and has_strong else []) + [daily] + free + ([strong] if has_strong and not deep else [])
     last: Exception | None = None
+    failed: list[str] = []
     for prov, key in order:
         try:
             return _fmt(await search_with(prov, key, query, n))
         except Exception as e:  # noqa: BLE001
             last = e
-    raise ToolError(f"搜索失败：{type(last).__name__}，可以换关键词重试；常失败的话跟 Yip 说换个搜索服务") from last
+            failed.append(f"{PROVIDERS.get(prov, prov)}：{type(e).__name__}: {str(e)[:160]}")
+    if failed:
+        LOG.warning("搜索失败：%s", "；".join(failed))
+    raise ToolError("搜索失败：几个搜索服务都没连上，稍后再试；常失败的话换个搜索服务") from last
 
 
 def html_to_text(raw: str) -> str:

@@ -18,7 +18,7 @@ from . import EXEC, EXTERNAL, READ, WRITE
 ALWAYS_FREE = {"load_skill", "team_post", "send_back", "browser_login"}   # 读技能说明、传话、请主人登录（自己会问）：不再另问
 ALWAYS_ASK = {"mail_send", "ask_user"}  # 发邮件、向主人出选项卡片：每次都问，不给「都允许」
 # 操作电脑：任何模式都问（全部放行也问），但主人可以选「这件事里的电脑操作都允许」，同一件事后面不再问
-COMPUTER = {"computer_open", "computer_click", "computer_type", "computer_key"}
+COMPUTER = {"computer_open", "computer_click", "computer_type", "computer_key", "computer_screenshot"}
 COMPUTER_GRANT = "computer_*"
 POLICIES = ("auto", "plan", "ask_writes", "ask_all", "allow_all")
 

@@ -6,6 +6,7 @@ import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import { marked } from "marked";
 import TurndownService from "turndown";
+import { cjkMarkdown } from "../cjkMarkdown";
 
 marked.setOptions({ gfm: true, breaks: false });
 
@@ -17,7 +18,7 @@ const td = new TurndownService({
 });
 
 function mdToHtml(md: string): string {
-  const out = marked.parse(md || "", { async: false });
+  const out = marked.parse(cjkMarkdown(md || ""), { async: false });
   return typeof out === "string" ? out : "";
 }
 

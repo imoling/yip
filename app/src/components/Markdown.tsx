@@ -5,6 +5,7 @@
 import { memo, useMemo, useRef } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { cjkMarkdown } from "../cjkMarkdown";
 
 /** 一个文件引用（路径、相对路径、文件名）能不能打开：能就返回打开它的函数 */
 export type FileRef = (ref: string) => (() => void) | null;
@@ -52,7 +53,7 @@ function MarkdownInner({ text, fileRef }: { text: string; fileRef?: FileRef }) {
   return (
     <div className="md">
       <ReactMarkdown remarkPlugins={PLUGINS} components={components}>
-        {text}
+        {cjkMarkdown(text)}
       </ReactMarkdown>
     </div>
   );

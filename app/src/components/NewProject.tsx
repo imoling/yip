@@ -24,6 +24,9 @@ export function NewProject({ profiles: given, workers, onClose, onCreated }: {
   const [gitOpen, setGitOpen] = useState(false);
   const [git, setGit] = useState("");
   const [busy, setBusy] = useState(false);
+  // 出片：猜出是要从选题做一条片时多一行画幅和时长；点「不用」就是普通剪辑项目
+  const [clip, setClip] = useState<{ on: boolean; aspect: string; duration: number; genre: string }>({ on: false, aspect: "9:16", duration: 60, genre: "explain" });
+  const clipTouched = useRef(false);
   const [err, setErr] = useState("");
   const touched = useRef({ name: false, kind: false });
   const [profiles, setProfiles] = useState<ProfileCatalogItem[]>(given);
@@ -34,12 +37,13 @@ export function NewProject({ profiles: given, workers, onClose, onCreated }: {
   useEffect(() => {  // 停笔 0.6 秒按这句话猜名字和类型；主人改过的不再覆盖
     const src = git.trim() || text.trim();
     const t = window.setTimeout(() => {
-      api<{ name: string; kind: string; parent: string }>("/api/projects/guess", { body: { text: src } })
+      api<{ name: string; kind: string; parent: string; pipeline?: boolean; genre?: string }>("/api/projects/guess", { body: { text: src } })
         .then((g) => {
           setParent((p) => p || g.parent);
           if (!src) return;
           if (!touched.current.name) setName(g.name);
           if (!touched.current.kind) { setKind(g.kind); setGuessed(g.kind); }
+          if (!clipTouched.current) setClip((c) => ({ ...c, on: !!g.pipeline, genre: g.genre || c.genre }));
         })
         .catch(() => {});
     }, src ? 600 : 0);
@@ -51,7 +55,8 @@ export function NewProject({ profiles: given, workers, onClose, onCreated }: {
     setErr("");
     try {
       const r = await api<{ project: { path: string } }>("/api/projects/create", {
-        body: { text, name, kind, parent, git: gitOpen ? git.trim() : "" },
+        body: { text, name, kind, parent, git: gitOpen ? git.trim() : "",
+          ...(clip.on && kind === "media" && !(gitOpen && git.trim()) ? { pipeline: { aspect: clip.aspect, duration: clip.duration, genre: clip.genre } } : {}) },
       });
       onCreated(r.project.path, text.trim(), go && !!text.trim());
     } catch (e) {
@@ -87,6 +92,26 @@ export function NewProject({ profiles: given, workers, onClose, onCreated }: {
               );
             })}
           </div>
+          {clip.on && kind === "media" && (
+            <div className="np-clip">
+              <span>按出片流程搭好</span>
+              <div className="np-clip-row">
+                {[["explain", "科普"], ["launch", "发布"], ["demo", "演示"]].map(([v, l]) => (
+                  <button key={v} className={`chip ${clip.genre === v ? "on" : ""}`} onClick={() => { clipTouched.current = true; setClip({ ...clip, genre: v }); }}>{l}</button>
+                ))}
+                <i className="np-sep" />
+                {[["9:16", "竖屏 9:16"], ["16:9", "横屏 16:9"]].map(([v, l]) => (
+                  <button key={v} className={`chip ${clip.aspect === v ? "on" : ""}`} onClick={() => setClip({ ...clip, aspect: v })}>{l}</button>
+                ))}
+                <i className="np-sep" />
+                {[[30, "30 秒"], [60, "1 分钟"], [180, "3 分钟"]].map(([v, l]) => (
+                  <button key={v} className={`chip ${clip.duration === v ? "on" : ""}`} onClick={() => setClip({ ...clip, duration: v as number })}>{l}</button>
+                ))}
+                <span className="sp" />
+                <button className="st-btn-lite" onClick={() => { clipTouched.current = true; setClip({ ...clip, on: false }); }}>不用</button>
+              </div>
+            </div>
+          )}
         </div>
       )}
       onClose={onClose} onEnter={() => ready && text.trim() && create(true)}

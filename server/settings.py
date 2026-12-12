@@ -14,9 +14,16 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
+import sys
+import threading
+import time
 from pathlib import Path
 
 from . import db, providers
+
+_LOCK = threading.RLock()
+_CACHE: tuple[str, int, int, dict] | None = None
 
 MASK = "••••••"
 FLAT = ("base_url", "api_key", "model", "fast_model")
@@ -81,13 +88,32 @@ def _migrate(raw: dict) -> dict:
 
 
 def load() -> dict:
+    global _CACHE
     p = _path()
-    data = _env_default()
-    if p.exists():
-        try:
-            data = _migrate(json.loads(p.read_text("utf-8")))
-        except json.JSONDecodeError:
-            pass
+    data: dict | None = None
+    with _LOCK:
+        if p.exists():
+            try:
+                st = p.stat()
+                key = (str(p), st.st_mtime_ns, st.st_size)
+                if _CACHE and _CACHE[:3] == key:
+                    data = copy.deepcopy(_CACHE[3])
+                else:
+                    raw = _migrate(json.loads(p.read_text("utf-8")))
+                    _CACHE = (*key, copy.deepcopy(raw))
+                    data = raw
+            except json.JSONDecodeError as e:
+                backup = p.with_name(f"{p.name}.corrupt.{int(time.time())}")
+                try:
+                    shutil.copy2(p, backup)
+                except OSError:
+                    pass
+                print(f"[yip] settings.json 解析失败（已尝试备份至 {backup.name}）：{e}", file=sys.stderr)
+                _CACHE = None
+            except OSError:
+                _CACHE = None
+    if data is None:
+        data = _env_default()
     data.setdefault("providers", {})
     data.setdefault("model", "")
     data.setdefault("fast_model", "")
@@ -104,9 +130,29 @@ def load() -> dict:
 
 
 def _write(data: dict) -> None:
-    db.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    _path().write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
-    os.chmod(_path(), 0o600)
+    global _CACHE
+    with _LOCK:
+        db.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        target = _path()
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+            if os.name != "nt":
+                os.chmod(target, 0o600)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        finally:
+            _CACHE = None
 
 
 def split_ref(ref: str, data: dict | None = None) -> tuple[str, str]:
@@ -159,6 +205,25 @@ def anthropic_of(pid: str, data: dict | None = None) -> dict | None:
     rec = (data["providers"].get(pid) or {}).get("anthropic")
     base, _ = _creds(pid, data["providers"].get(pid, {}))
     return rec if isinstance(rec, dict) and rec.get("base") == base else None
+
+
+def resolve_ref(ref: str, data: dict | None = None) -> dict | None:
+    """「provider:model」→ 平铺配置（给队员单独配的模型用）；服务没配、地址空着返回 None。"""
+    data = data or load()
+    if not ref:
+        return None
+    head = ref.partition(":")[0]
+    if head not in data["providers"] and head not in providers.BY_ID:  # 明说的服务名不认识：不猜成别家
+        return None
+    pid, model = split_ref(ref, data)
+    if not pid or not model:
+        return None
+    if pid not in data["providers"] and not managed(pid):
+        return None
+    base, key = _creds(pid, data["providers"].get(pid, {}))
+    if not base:
+        return None
+    return {"provider": pid, "base_url": base, "api_key": key, "model": model}
 
 
 def resolve_vision(data: dict | None = None) -> dict | None:

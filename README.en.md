@@ -7,13 +7,13 @@
   <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/icon.png" width="128" alt="Yip">
 </p>
 
-<h1 align="center">Yip</h1>
+<h1 align="center">Yip 26</h1>
 
-<p align="center"><b>A local-first Personal Agent: your AI assistant and its team of friends.<br>Chats, takes selfies, transcribes meetings, and connects to WeChat — cut in any time; it asks before acting and reports when done.</b></p>
+<p align="center"><b>Yip 26 (v26.0.0) Official Release · A local-first Personal Agent<br>Your AI assistant and its team of friends: chats, takes selfies, transcribes meetings, and connects to WeChat — cut in any time; it asks before acting and reports when done.</b></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-license.svg" alt="Apache-2.0"></a>
-  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version.svg" alt="0.9.0">
+  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version-v26.svg" alt="26.0.0">
   <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-platform.svg" alt="macOS">
 </p>
 
@@ -23,7 +23,13 @@
 
 > The app's interface is in Chinese. Yip replies in the language you write in.
 
-![Yip v0.8.0 main view: persona selfie chat, PC/Phone channel switch, parallel workers, and mid-flight Augment/Append receipts](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/hero-v08.jpg)
+![Yip 26 Keynote-style Promo Film: Mascot Jasmine, Emotional AI Companion, Tailored Workspaces & Goal Growth](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/intro-v26.gif)
+
+<p align="center"><em>Yip 26 Keynote-style showcase: live mascot states · emotional companion (photos, voice &amp; video) · tailored code/video/Office workspaces · goal growth tracking · <a href="media/yip-26-intro.mp4">Watch HD MP4 with narration &amp; BGM</a></em></p>
+
+> **What's new in Yip 26 (`v26.0.0`)**: Graduating from `0.x` to annual release versioning — bringing a **12-step one-line short video pipeline** (10 visual styles + dedicated Video Reviewer), **in-place Office editing & Review Mode**, **Project Studio with Git diffs**, **per-worker model selection**, plus a full production hardening pass (scoped read-only artifact preview tokens, SQLite composite indexes, HTTP connection pooling, 41% smaller initial JS bundle, and one-click local storage cleanup).
+
+![Yip 26 main view: persona selfie chat, PC/Phone channel switch, parallel workers, and mid-flight Augment/Append receipts](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/hero-v08.jpg)
 
 <p align="center"><em>Chats naturally, sends selfies, and syncs with WeChat while splitting jobs across workers in parallel — mid-flight interruptions are automatically classified as Augment or Append without losing progress.</em></p>
 
@@ -35,7 +41,7 @@ You have one main conversation with Yip. Chat, ask questions, or ask for a selfi
 | **Cut in any time** | Change your mind mid-flight: Yip classifies each interruption as **Augment / Append / Overturn**, overridable in one click |
 | **WeChat remote chat** | Official bot QR login (no public IP required); isolated **PC \| Phone** chat channels with auto-pushed approvals & deliverables |
 | **Heard (`⌘5`)** | Offline meeting transcription (SenseVoice + system audio), click-to-seek transcript, structured minutes & clipboard file copy |
-| **18 built-in + 10 external workers** | Research, software engineering, office docs, content writing, video editing & solution architecture, plus local CLI/ACP agents |
+| **19 built-in + 10 external workers** | Research, software engineering, office docs, content writing, video editing & solution architecture, plus local CLI/ACP agents |
 | **Workspace, goals & full-screen settings** | Directory-scoped project studio, long-term goals & schedules, 5-module full-screen settings & capability matrix |
 
 ---
@@ -94,12 +100,12 @@ Promoted to a top-level sidebar view (**`⌘5`**):
 
 <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/team.jpg" width="240" align="right" alt="Jasmine and the workers">
 
-### 18 built-in workers
+### 19 built-in workers
 
 - **Research & Analysis**: Intel Researcher, Data Analyst, Report Writer
 - **Software Engineering**: Requirements Analyst, Developer, Tester, Code Reviewer
 - **Office & Operations**: General Assistant, Mail Assistant, Meeting Secretary, Document Clerk, Reporting Assistant, PPT Designer, File Keeper
-- **Content, Media & Solutions**: Content Writer, Copyeditor, Video Editor, Solution Architect
+- **Content, Media & Solutions**: Content Writer, Copyeditor, Video Editor, Video Reviewer, Solution Architect
 
 The everyday model handles routine tasks; complex software, deep research, and multi-file deliverables switch automatically to the hard-job model with automated checks and model review. You can also author or import custom worker packages and test them in isolation.
 
@@ -109,9 +115,9 @@ Connect locally installed agents as **external workers** (Antigravity, Claude Co
 
 <br clear="right">
 
-### 18 built-in skills (`SKILL.md`)
+### 22 built-in skills (`SKILL.md`)
 
-18 built-in standard `SKILL.md` skills covering research reports, consulting analysis, chart reports, data tables, diagrams, official notices, meeting minutes, outline-based PPTs, articles & video scripts, publication-grade copyediting, solution blueprints, video rough-cuts, and web games. Install Claude Code / Hermes skill folders, GitHub URLs, or zip archives directly.
+22 built-in standard `SKILL.md` skills covering research reports, consulting analysis, chart reports, data tables, diagrams, official notices, meeting minutes, outline-based PPTs, articles & video scripts, publication-grade copyediting, solution blueprints, product white papers with real UI screenshots, video rough-cuts, one-line short videos with a 10-style visual library (explainers, product launches and demos) and review, and web games. Install Claude Code / Hermes skill folders, GitHub URLs, or zip archives directly.
 
 ![Skill library](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/skills.jpg)
 
@@ -124,16 +130,20 @@ Settings is a 5-module full-screen workspace (**Yip Persona / Models & Capabilit
 - **Side-by-side capability matrix**: assign Daily, Hard, Hear, Speak, See, Draw, Film, and Search slots on the left while configuring grouped providers (**LLMs & Multimodal**, **Voice & Local**, **Web Search**) on the right.
 - **Built-in presets**: DeepSeek, Doubao, iFlytek Spark, Qwen, Zhipu GLM, Kimi, MiniMax, OpenAI, OpenRouter, Switchboard, Ollama (local), iFlytek TTS, Keenable / Tavily / Bocha search, and custom endpoints.
 
-![Settings · Models & Capabilities](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/models-v08.jpg)
+![Settings · Models & Capabilities](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/models-v26.jpg)
+
+![Settings · Appearance & About: visual themes and Yip 26 local storage cleanup](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/about-v26.jpg)
 
 ---
 
 ## Progress, project studio, goals & records
 
 - **Right rail (Progress & Artifacts)**: track every active job and worker live; preview documents, live HTML pages, Office files, images, audio, and video inline.
-- **Project Studio (`⌘2`)**: work inside any local folder with resident external workers, per-turn code diffs, and temporary model overrides.
+- **Project Studio (`⌘2`)**: work inside any local folder with file tree, resident external workers, per-turn code diffs, in-place dual-write & review, one-line short video pipeline, and temporary model overrides.
 - **Goals & Schedules (`⌘3`)**: track multi-day goals and recurring automations; Yip stays running in the menu bar when the window closes.
 - **Records & cleanup (`⌘4`)**: browse, search, and filter completed jobs; records, Heard sessions, chat history entries, and individual chat messages all support safe deletion.
+
+![Yip 26 Project Studio: file tree, squad orchestration, dual-write editor and review](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/studio-v26.jpg)
 
 ![Progress panel: one card per job, one row per worker](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/progress.jpg)
 
@@ -145,7 +155,7 @@ Settings is a 5-module full-screen workspace (**Yip Persona / Models & Capabilit
 
 ### Install
 
-Download the macOS installer (`Yip_0.9.0_aarch64.dmg`) or Windows preview from [GitHub Releases](https://github.com/imoling/yip/releases). Mirror in China: [Gitee](https://gitee.com/imoling/yip).
+Download the macOS installer (`Yip_26.0.0_aarch64.dmg`) or Windows preview from [GitHub Releases](https://github.com/imoling/yip/releases). Mirror in China: [Gitee](https://gitee.com/imoling/yip).
 
 ### Run from source (macOS)
 

@@ -69,8 +69,7 @@ async def append(dec: dict, target: dict, payload: str) -> dict:
               constraints=list(main["constraints"] or []), status="waiting", steps=4, note=note,
               depends_on=wait_for, worker_id=m["worker_id"], assign_reason=m["reason"], thread_id=f"task:{sid}",
               created_at=db.now(), updated_at=db.now())
-    qid = db.insert("task_queue", task_id=wait_for, payload={"subtask_id": sid, "text": payload, "decision_id": dec["id"]},
-                    seq=db.next_seq())
+    qid = db.enqueue(wait_for, {"subtask_id": sid, "text": payload, "decision_id": dec["id"]})
     card = registry.get(m["worker_id"])
     events.event(sid, "queued", f"排队：{payload}", decision_id=dec["id"])
     events.task_changed(sid)

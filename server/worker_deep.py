@@ -288,10 +288,10 @@ def system_prompt(card, s: dict, skills) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-def _model(fast: bool = True):
-    """日常模型打底；这块难、返工时用难活模型（worker.need_pro）。"""
+def _model(fast: bool = True, mine: dict | None = None):
+    """日常模型打底（队员单独配了就用它的）；这块难、返工时用难活模型（worker.need_pro）。"""
     from langchain_openai import ChatOpenAI
-    c = settings.resolve(fast)
+    c = mine or settings.resolve(fast)
     return ChatOpenAI(model=c["model"], base_url=c["base_url"], api_key=c["api_key"], timeout=180, max_retries=1,
                       temperature=0.2)
 
@@ -309,14 +309,17 @@ async def build_agent(s: dict, counters: dict):
     grants = list((db.task(_main_of(s["task_id"])["id"]) or {}).get("grants") or [])
     gated = {n: True for n, r in [*BUILTIN_RISK.items(), *[(t.name, t.risk) for t in tools]]
              if t_risk.decide(n, r, policy, grants) == "ask"}
-    from .worker import escalate
+    from .worker import escalate, own_model
     daily, up = escalate(s)
     counters.update(up)
-    mod = settings.managed(settings.resolve(daily)["provider"])
+    mine = own_model(s) if daily else None
+    mod = settings.managed((mine or settings.resolve(daily))["provider"])
     if mod:  # 本机应用管的服务没开时先拉起，ChatOpenAI 建好后地址和密钥就定了
-        await mod.ensure()
+        base, key = await mod.ensure()
+        if mine:
+            mine = {**mine, "base_url": base, "api_key": key}
     agent = create_deep_agent(
-        model=_model(daily), tools=[_wrap(t, ctx) for t in tools], system_prompt=system_prompt(card, s, skills),
+        model=_model(daily, mine), tools=[_wrap(t, ctx) for t in tools], system_prompt=system_prompt(card, s, skills),
         backend=_backend(ctx), interrupt_on=gated or None, checkpointer=SAVER,
         middleware=[TodoListMiddleware(),  # deepagents 0.7 默认不带待办清单，补上
                     _middleware(s, by, counters), ModelCallLimitMiddleware(run_limit=MODEL_CALLS, exit_behavior="end")])

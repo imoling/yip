@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import time
@@ -10,6 +11,39 @@ import uuid
 import httpx
 
 from . import settings
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_POOL_CLIENT: httpx.AsyncClient | None = None
+_POOL_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+@contextlib.asynccontextmanager
+async def _http_client(timeout: float):
+    """复用长连接池（减少 TCP/TLS 握手）；测试 monkeypatch httpx.AsyncClient 时自动回退为按次创建。"""
+    global _POOL_CLIENT, _POOL_LOOP
+    if httpx.AsyncClient is not _REAL_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
+            yield c
+        return
+    loop = asyncio.get_running_loop()
+    if _POOL_CLIENT is None or _POOL_CLIENT.is_closed or _POOL_LOOP is not loop:
+        if _POOL_CLIENT is not None and not _POOL_CLIENT.is_closed and _POOL_LOOP is loop:
+            await _POOL_CLIENT.aclose()
+        _POOL_CLIENT = _REAL_ASYNC_CLIENT(
+            trust_env=False,
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0),
+        )
+        _POOL_LOOP = loop
+    yield _POOL_CLIENT
+
+
+async def aclose() -> None:
+    """服务退出时关闭共享 HTTP 连接池。"""
+    global _POOL_CLIENT, _POOL_LOOP
+    c, _POOL_CLIENT, _POOL_LOOP = _POOL_CLIENT, None, None
+    if c is not None and not c.is_closed:
+        with contextlib.suppress(Exception):
+            await c.aclose()
 
 
 class LLMError(Exception):
@@ -78,11 +112,12 @@ async def _post(s: dict, body: dict, timeout: float, retry_without: str | None =
 
 async def _post_once(s: dict, body: dict, timeout: float, retry_without: str | None = None) -> dict:
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
-            r = await c.post(s["url"], json=body, headers=s["headers"])
+        async with _http_client(timeout) as c:
+            kw = {"timeout": timeout} if c is _POOL_CLIENT else {}
+            r = await c.post(s["url"], json=body, headers=s["headers"], **kw)
             if r.status_code == 400 and retry_without and retry_without in body:
                 body.pop(retry_without)
-                r = await c.post(s["url"], json=body, headers=s["headers"])
+                r = await c.post(s["url"], json=body, headers=s["headers"], **kw)
         if r.status_code >= 400:
             raise LLMError(f"HTTP {r.status_code}: {r.text[:200]}")
         data = r.json()
@@ -149,7 +184,8 @@ def _transient(err: str) -> bool:
 
 
 async def chat_tools(messages: list[dict], tools: list[dict], *, timeout: float = 90.0,
-                     temperature: float = 0.2, fast: bool = False, on_delta=None, total: float = 0) -> dict:
+                     temperature: float = 0.2, fast: bool = False, on_delta=None, total: float = 0,
+                     override: dict | None = None) -> dict:
     """带工具定义调一次（OpenAI function calling）。返回 assistant 消息原样：content + tool_calls。
 
     给了 on_delta 就走流式：文字边出边回调，timeout 变成「多久没收到字」，total 是整次上限；
@@ -163,7 +199,7 @@ async def chat_tools(messages: list[dict], tools: list[dict], *, timeout: float 
                 on_delta(x)
             try:
                 out = await chat_tools_stream(messages, tools, on_delta=cb, timeout=timeout, temperature=temperature,
-                                              fast=fast, total=total or timeout * 5)
+                                              fast=fast, total=total or timeout * 5, override=override)
                 break
             except LLMError as e:
                 if got["n"] or attempt >= 2 or not _transient(str(e)):
@@ -177,7 +213,7 @@ async def chat_tools(messages: list[dict], tools: list[dict], *, timeout: float 
             from . import guard
             out["_usage"] = guard.estimate_tokens(messages, out)
         return out
-    s = _target(fast, None)
+    s = _target(fast, override)
     body = {"model": s["model"], "messages": messages, "temperature": temperature}
     if tools:
         body["tools"] = tools
@@ -226,9 +262,10 @@ async def chat_tools_stream(
     temperature: float = 0.5,
     fast: bool = True,
     total: float = 0,
+    override: dict | None = None,
 ) -> dict:
     """流式带工具调用：边收文本边回调 on_delta(chunk)，有 tool_calls 时自动拼装完整返回；上游不支持流式时自动回退 chat_tools。"""
-    s = _target(fast, None)
+    s = _target(fast, override)
     body: dict = {"model": s["model"], "messages": messages, "temperature": temperature, "stream": True}
     if tools:
         body["tools"] = tools
@@ -241,8 +278,9 @@ async def chat_tools_stream(
 
     async def _stream_once() -> None:
         nonlocal got_sse
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
-            async with c.stream("POST", s["url"], json=body, headers=s["headers"]) as r:
+        async with _http_client(timeout) as c:
+            kw = {"timeout": timeout} if c is _POOL_CLIENT else {}
+            async with c.stream("POST", s["url"], json=body, headers=s["headers"], **kw) as r:
                 if r.status_code >= 400:
                     txt = (await r.aread()).decode("utf-8", "replace")[:200]
                     raise LLMError(f"HTTP {r.status_code}: {txt}")
@@ -308,7 +346,7 @@ async def chat_tools_stream(
         _mark(True)
     except Exception:  # noqa: BLE001 — 流式失败则无感回退标准非流式
         if not got_sse:
-            return await chat_tools(messages, tools, timeout=timeout, temperature=temperature, fast=fast)
+            return await chat_tools(messages, tools, timeout=timeout, temperature=temperature, fast=fast, override=override)
         raise
 
     out: dict = {"role": "assistant", "content": "".join(content_parts)}
@@ -340,8 +378,9 @@ async def list_models(target: dict, timeout: float = 10.0) -> list[str]:
     url = url[: -len("/chat/completions")] if url.endswith("/chat/completions") else url
     headers = {"Authorization": f"Bearer {s['api_key']}"} if s["api_key"] else {}
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
-            r = await c.get(url + "/models", headers=headers)
+        async with _http_client(timeout) as c:
+            kw = {"timeout": timeout} if c is _POOL_CLIENT else {}
+            r = await c.get(url + "/models", headers=headers, **kw)
     except Exception as e:  # noqa: BLE001
         raise LLMError(f"{type(e).__name__}: {e}") from e
     if r.status_code >= 400:

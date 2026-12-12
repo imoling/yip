@@ -19,7 +19,8 @@
     "research-report",
     "consulting-analysis",
     "research-notes",
-    "diagram"
+    "diagram",
+    "product-whitepaper"
   ],
   "general-assistant": [
     "research-report",
@@ -54,10 +55,12 @@
     "document-asset-organization"
   ],
   "video-editor": [
-    "video-cut"
+    "video-cut",
+    "code-video"
   ],
   "content-writer": [
-    "article-script"
+    "article-script",
+    "short-video-script"
   ],
   "copyeditor": [
     "copyedit-check"
@@ -65,7 +68,8 @@
   "solution-architect": [
     "solution-blueprint",
     "consulting-analysis",
-    "diagram"
+    "diagram",
+    "product-whitepaper"
   ],
   "_media": [
     "ppt-designer",
@@ -74,5 +78,8 @@
     "general-assistant",
     "solution-architect",
     "report-writer"
+  ],
+  "video-reviewer": [
+    "video-review"
   ]
 }

@@ -310,7 +310,7 @@ function Delivery({ m, ctx }: { m: Message; ctx: Ctx }) {
           {web && (
             // 网页直接给一张能看的缩略图，点一下在右栏打开玩
             <button className="webpv" onClick={() => ctx.onOpenFile(web)} title={web.path}>
-              <span className="shot"><iframe src={viewUrl(web.id, web.name)} title={web.name} tabIndex={-1} sandbox="allow-scripts allow-same-origin" /></span>
+              <span className="shot"><iframe src={viewUrl(web.id, web.name, web.view_token)} title={web.name} tabIndex={-1} sandbox="allow-scripts allow-same-origin" /></span>
               <span className="bar"><b>{web.path.split("/").slice(-2, -1)[0] || web.name}</b><small>{web.name} · 点一下在右边打开</small></span>
             </button>
           )}
@@ -318,7 +318,7 @@ function Delivery({ m, ctx }: { m: Message; ctx: Ctx }) {
             <div className="dpics">
               {pics.map((f) => (
                 <button key={f.id} onClick={() => ctx.onOpenFile(f)} title={f.name}>
-                  <img src={viewUrl(f.id, f.name)} alt={f.name} />
+                  <img src={viewUrl(f.id, f.name, f.view_token)} alt={f.name} />
                 </button>
               ))}
             </div>

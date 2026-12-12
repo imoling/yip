@@ -78,11 +78,21 @@ def _last_turn_at(main: dict | None) -> int:
     return max([t.get("done_at") or t["at"] for t in ts], default=main["created_at"])
 
 
-async def say(text: str, *, pp: str, wid: str, shown: str = "", attachments: list | None = None) -> dict:
-    """主人在驻场模式下说一句话。"""
+async def say(text: str, *, pp: str, wid: str, shown: str = "", attachments: list | None = None,
+              isolated: bool = False) -> dict:
+    """主人在驻场模式下说一句话。isolated：开新会话、不带交接单（审片员这样，不看创作过程）。"""
     card = registry.get(wid)
     if not card:
         raise ValueError(f"找不到队员：{wid}")
+    if isolated:
+        from . import worker_acp
+        for old in active(pp, wid):
+            k = kid_of(old)
+            if k and k["status"] not in db.TERMINAL:
+                await stop(old["id"])
+            if k:
+                await worker_acp.close_session(k["id"])
+            db.update("tasks", old["id"], ended=1)
     cur = (active(pp, wid) or [None])[0]
     kid = kid_of(cur) if cur else None
     if cur and kid and kid["status"] not in db.TERMINAL:
@@ -90,7 +100,7 @@ async def say(text: str, *, pp: str, wid: str, shown: str = "", attachments: lis
         seq = (db.q1("SELECT MAX(seq) AS s FROM task_queue WHERE task_id=?", (kid["id"],)) or {}).get("s") or 0
         db.insert("task_queue", task_id=kid["id"], payload={"text": text, "msg": m["id"]}, seq=seq + 1, consumed=0)
         return {"kind": "queued", "job": cur["id"]}
-    brief, n = _since(pp, wid, _last_turn_at(cur))
+    brief, n = ("", 0) if isolated else _since(pp, wid, _last_turn_at(cur))
     if n:
         events.message(cur["id"] if cur else None, "assistant", f"换成{card.name}，带上前面 {n} 轮的要求和改动",
                        project_path=pp, kind="handoff")
@@ -137,7 +147,7 @@ async def _turn(main: dict, kid: dict, text: str, brief: str = "") -> None:
         db.update("tasks", kid["id"], goal=words)
         await r.start(kid["id"])
     else:
-        await r.reopen(kid["id"], words, note="接着做")
+        await r.reopen(kid["id"], words, note="接着做", goal=words)
 
 
 async def turn_done(kid: dict) -> None:
@@ -172,9 +182,11 @@ async def turn_done(kid: dict) -> None:
     events.task_changed(main["id"])
     if kid["status"] == "cancelled":  # 停下了：排着的话也不再带上
         db.ex("UPDATE task_queue SET consumed=1 WHERE task_id=?", (kid["id"],))
+        await _pipeline_next(kid, main)
         return
     rows = db.q("SELECT * FROM task_queue WHERE task_id=? AND consumed=0 ORDER BY seq", (kid["id"],))
     if not rows:
+        await _pipeline_next(kid, main)
         return
     db.ex("UPDATE task_queue SET consumed=1 WHERE task_id=?", (kid["id"],))
     texts = [(r.get("payload") or {}).get("text") or "" for r in rows]
@@ -185,6 +197,15 @@ async def turn_done(kid: dict) -> None:
     joined = "\n".join(t for t in texts if t.strip())
     events.message(main["id"], "user", joined, project_path=pp)
     await _turn(db.task(main["id"]), db.task(kid["id"]), joined)
+
+
+async def _pipeline_next(kid: dict, main: dict) -> None:
+    """出片流程里的一步做完：接着往下走（下一步、返工的下一个人、出小样）。"""
+    from . import pipeline
+    try:
+        await pipeline.on_turn_done(kid, main)
+    except Exception as e:  # noqa: BLE001 — 流程推进出错不影响这一轮的回话
+        events.message(main["id"], "assistant", f"流程没接上：{e}", project_path=main.get("project_path") or "")
 
 
 async def stop(main_id: str) -> None:

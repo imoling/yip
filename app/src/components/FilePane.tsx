@@ -50,16 +50,16 @@ export function FilePane({ a, onClose }: { a: Artifact; onClose: () => void }) {
       </div>
       {video ? (
         <div className="fbody fmedia">
-          <VideoPlayer key={seq} src={viewUrl(a.id, a.name)} fileHint={a.path} onReveal={() => revealFile(a.id)} />
+          <VideoPlayer key={seq} src={viewUrl(a.id, a.name, a.view_token)} fileHint={a.path} onReveal={() => revealFile(a.id)} />
         </div>
       ) : audio ? (
         <div className="fbody fmedia audio">
-          <AudioPlayer key={seq} src={viewUrl(a.id, a.name)} showRate fileHint={a.path} onReveal={() => revealFile(a.id)} />
+          <AudioPlayer key={seq} src={viewUrl(a.id, a.name, a.view_token)} showRate fileHint={a.path} onReveal={() => revealFile(a.id)} />
         </div>
       ) : img ? (
-        <div className="fbody fimg"><img key={seq} src={`${viewUrl(a.id, a.name)}?t=${a.created_at}`} alt={a.name} /></div>
+        <div className="fbody fimg"><img key={seq} src={`${viewUrl(a.id, a.name, a.view_token)}?t=${a.created_at}`} alt={a.name} /></div>
       ) : web ? (
-        <iframe key={seq} className="fview" src={viewUrl(a.id, a.name)} title={a.name}
+        <iframe key={seq} className="fview" src={viewUrl(a.id, a.name, a.view_token)} title={a.name}
           sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-pointer-lock" />
       ) : office && text !== null && !err ? (
         <iframe key={seq} className="fview" srcDoc={text} title={a.name} sandbox="" />

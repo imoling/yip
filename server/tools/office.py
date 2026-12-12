@@ -124,7 +124,7 @@ async def make_pptx(ctx: Ctx, path: str, title: str, slides: list, subtitle: str
 
 
 # ---------- Word ----------
-def _docx(p: Path, title: str, blocks: list[dict]) -> int:
+def _docx(p: Path, title: str, blocks: list[dict], base: Path | None = None) -> int:
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml.ns import qn
@@ -164,6 +164,20 @@ def _docx(p: Path, title: str, blocks: list[dict]) -> int:
                         if i == 0:
                             for run in tb.cell(i, j).paragraphs[0].runs:
                                 run.bold = True
+        elif t == "image":  # 截图、架构图：图下面居中写图号和图名
+            from docx.shared import Cm
+            src = Path(str(b.get("path") or ""))
+            src = src if src.is_absolute() else (base or p.parent) / src
+            if not src.is_file():
+                raise ValueError(f"找不到图片：{b.get('path')}")
+            pic = d.add_paragraph()
+            pic.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            pic.add_run().add_picture(str(src), width=Cm(float(b.get("width_cm") or 15)))
+            if b.get("text"):
+                cap = d.add_paragraph()
+                cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                r = cap.add_run(str(b["text"]))
+                r.font.size, r.font.color.rgb = Pt(9.5), RGBColor(0x66, 0x66, 0x66)
         elif t == "right":  # 落款、日期这类靠右
             para = d.add_paragraph(b.get("text") or "")
             para.alignment = WD_ALIGN_PARAGRAPH.RIGHT
@@ -177,8 +191,12 @@ async def make_docx(ctx: Ctx, path: str, title: str, blocks: list) -> str:
     if not blocks:
         raise ToolError("blocks 至少要有一段")
     p = _target(ctx, path, ".docx")
-    await asyncio.to_thread(_docx, p, title, [x for x in blocks if isinstance(x, dict)])
-    return _done(ctx, p, f"{len(blocks)} 段")
+    try:
+        await asyncio.to_thread(_docx, p, title, [x for x in blocks if isinstance(x, dict)], ctx.workspace)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
+    pics = sum(1 for x in blocks if isinstance(x, dict) and x.get("type") == "image")
+    return _done(ctx, p, f"{len(blocks)} 段" + (f"，{pics} 张图" if pics else ""))
 
 
 # ---------- Excel ----------
@@ -296,8 +314,11 @@ PPT_SLIDE = {"type": "object", "properties": {
     "text": {"type": "string", "description": "quote 页的一句话"},
     "notes": {"type": "string", "description": "这一页的讲稿，写进备注"}}, "required": ["title"]}
 DOC_BLOCK = {"type": "object", "properties": {
-    "type": {"type": "string", "enum": ["h1", "h2", "h3", "p", "bullets", "numbers", "table", "right"]},
-    "text": {"type": "string"}, "items": {"type": "array", "items": {"type": "string"}},
+    "type": {"type": "string", "enum": ["h1", "h2", "h3", "p", "bullets", "numbers", "table", "right", "image"]},
+    "text": {"type": "string", "description": "文字；image 时是图下面的图号和图名，如「图 3-1 知识库首页」"},
+    "path": {"type": "string", "description": "image 时的图片路径（相对工作文件夹），如 shots/图3-1_知识库.png"},
+    "width_cm": {"type": "number", "description": "image 时的宽度，默认 15 厘米"},
+    "items": {"type": "array", "items": {"type": "string"}},
     "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "表格，第一行是表头"}},
     "required": ["type"]}
 
@@ -371,7 +392,7 @@ TOOLS = [
               "slides": {"type": "array", "items": PPT_SLIDE}, "ending": {"type": "string", "description": "结束页的一句话，可不填"}},
              ["path", "title", "slides"]),
          make_pptx, WRITE, lambda a: f"生成 PPT {a.get('path', '')} · {len(a.get('slides') or [])} 页", "生成 PPT"),
-    Tool("make_docx", "生成 Word（.docx）：仅当主人或技能明确要求 Word/docx 时使用（普通报告和对比优先写 Markdown，不要额外生成 Word）；按顺序给标题、段落、要点、表格、靠右的落款，不要自己写脚本",
+    Tool("make_docx", "生成 Word（.docx）：仅当主人或技能明确要求 Word/docx 时使用（普通报告和对比优先写 Markdown，不要额外生成 Word）；按顺序给标题、段落、要点、表格、图片（截图带图号）、靠右的落款，不要自己写脚本",
          obj({"path": {"type": "string"}, "title": {"type": "string"}, "blocks": {"type": "array", "items": DOC_BLOCK}},
              ["path", "title", "blocks"]),
          make_docx, WRITE, lambda a: f"生成 Word {a.get('path', '')}", "生成 Word"),

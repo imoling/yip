@@ -107,6 +107,22 @@ fn server_command() -> Command {
 fn kill_server(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<ServerProcess>() {
         if let Some(mut child) = state.0.lock().unwrap().take() {
+            // Unix 下先发 SIGTERM 让 FastAPI lifespan 优雅关闭浏览器、MCP 与外部子进程，超时再强杀
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }

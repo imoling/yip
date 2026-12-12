@@ -152,6 +152,7 @@ export interface Artifact {
   size: number;
   preview: string;
   created_at: number;
+  view_token?: string;
 }
 
 export interface ProjectSuggestion {
@@ -196,6 +197,7 @@ export interface ProjectInfo extends ProjectSummary {
   resident_model?: string;
   goal?: { id: string; status: string; title: string } | null; // 这个项目挂着的目标
   goal_owned?: boolean; // Yip 为目标新建的文件夹：只从「目标」进，不算项目
+  pipeline?: PipelineStatus | null; // 出片流程（server/pipeline.py）；没搭的是 null
   context_inited?: boolean;
   evolved_count?: number;
   primary_file?: string;
@@ -203,6 +205,65 @@ export interface ProjectInfo extends ProjectSummary {
   recommended_squad: string[];
   suggestions: ProjectSuggestion[];
   context_rel: string;
+}
+
+export interface PipelineIssue { t: string; dim: string; text: string; file: string; quote?: string }
+export type PipelineState = "todo" | "running" | "wait" | "stale" | "bad" | "error" | "done";
+export interface PipelineStep {
+  id: string;
+  n: number;
+  title: string;
+  state: PipelineState;
+  owner: string;
+  owner_name: string;
+  files: string[];
+  gate: "human" | "auto" | "review";
+  error: string;
+  scenes?: number;
+  count?: number;
+  review?: { v: number; scores: Record<string, boolean>; issues: PipelineIssue[]; rel: string };
+  render?: { tier: string; done: number; total: number; scene: string; scenes: string[]; eta: number; error?: string };
+  /** 选风格：剪辑师挑的候选（第一个是推荐）和已经定下的 */
+  candidates?: PipelineStyle[];
+  chosen?: string;
+  chosen_name?: string;
+  /** 找素材：assets/ 里的图和视频 */
+  assets?: PipelineAsset[];
+}
+export interface PipelineStyle {
+  id: string;
+  name: string;
+  essence: string;
+  why?: string;
+  frame?: string;
+  suits?: string;
+  builtin?: boolean;
+  has_frame?: boolean;
+}
+export interface PipelineAsset {
+  rel: string;
+  video: boolean;
+  ai: boolean;
+  shot: string;
+  license: string;
+  check: boolean;
+  role: boolean;
+}
+export interface PipelineDraft {
+  v: number;
+  rel: string;
+  mtime: number;
+  review: { pass: boolean; fails: number; rel: string; issues: PipelineIssue[] } | null;
+}
+export interface PipelineStatus {
+  aspect: string;
+  duration: number;
+  topic: string;
+  genre?: string;
+  steps: PipelineStep[];
+  current: string;
+  drafts: PipelineDraft[];
+  rounds: number;
 }
 
 export interface TreeNode {
@@ -334,6 +395,8 @@ export interface Worker {
   team?: string;
   global_skills: string[];
   connectors: string[] | null;
+  /** 单独配的对话模型 provider:model；空串跟着设置 */
+  model?: string;
 }
 
 export interface ExternalAgent {

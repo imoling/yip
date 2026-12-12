@@ -2,6 +2,7 @@
 // 聊天记录（照微信）：清屏前后的话都在这里。按关键词搜，按文件、图片、链接、日期筛；文件点一下在右栏打开。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, rawUrl, viewUrl } from "../api";
+import { emit } from "../bus";
 import type { Artifact } from "../types";
 import { fileBadge, size, fileTone } from "../util";
 import { Icon } from "./Icon";
@@ -140,7 +141,7 @@ export function History({ name = "Yip", onClose, onOpenFile }: { name?: string; 
                       <div className="himgs">
                         {r.images.map((m) => (
                           <img key={`${m.id}${m.name}`} alt={m.name} title={m.name}
-                            src={m.path ? viewUrl(m.id, m.name) : rawUrl(`/api/uploads/${m.id}/raw`)} />
+                            src={m.path ? viewUrl(m.id, m.name, (m as { view_token?: string }).view_token) : rawUrl(`/api/uploads/${m.id}/raw`)} />
                         ))}
                       </div>
                     )}
@@ -156,7 +157,7 @@ export function History({ name = "Yip", onClose, onOpenFile }: { name?: string; 
                           if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                             e.preventDefault();
                             onClose();
-                            window.dispatchEvent(new CustomEvent("yip:open-url", { detail: l }));
+                            emit("yip:open-url", l);
                           }
                         }}>{l}</a>
                     ))}

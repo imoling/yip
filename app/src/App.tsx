@@ -1,29 +1,33 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 // 布局：左侧图标栏 + 主区（对话 / 记录 / 队员 / 技能 / 连接器）+ 对话页右栏（进度｜产物）。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { emit, on } from "./bus";
 import { useData } from "./store";
 import { inShell, notify } from "./tauri";
 import type { Artifact } from "./types";
-import { Goals } from "./components/Goals";
-import { HeardPage } from "./components/HeardPane";
-import { Records } from "./components/Records";
 import { Boot } from "./components/Boot";
 import { Chat } from "./components/Chat";
 import type { ComposerHandle } from "./components/Composer";
-import { BrowserPane } from "./components/BrowserPane";
-import { Connectors } from "./components/Connectors";
-import { FilePane } from "./components/FilePane";
-import { MemberPane } from "./components/MemberPane";
-import { History } from "./components/History";
-import { Members } from "./components/Members";
-import { Memory } from "./components/Memory";
 import { Rail } from "./components/Rail";
-import { SettingsPage, type LegacySettingsTab } from "./components/Settings";
+import type { LegacySettingsTab } from "./components/Settings";
 import { Side, type View } from "./components/Side";
-import { Skills } from "./components/Skills";
-import { Studio } from "./components/Studio";
-import { Welcome } from "./components/Welcome";
+
+// 非首屏重型视图与浮层按需懒加载，压低首屏主包体积与冷启动解析开销
+const Goals = lazy(() => import("./components/Goals").then((m) => ({ default: m.Goals })));
+const HeardPage = lazy(() => import("./components/HeardPane").then((m) => ({ default: m.HeardPage })));
+const Records = lazy(() => import("./components/Records").then((m) => ({ default: m.Records })));
+const BrowserPane = lazy(() => import("./components/BrowserPane").then((m) => ({ default: m.BrowserPane })));
+const Connectors = lazy(() => import("./components/Connectors").then((m) => ({ default: m.Connectors })));
+const FilePane = lazy(() => import("./components/FilePane").then((m) => ({ default: m.FilePane })));
+const MemberPane = lazy(() => import("./components/MemberPane").then((m) => ({ default: m.MemberPane })));
+const History = lazy(() => import("./components/History").then((m) => ({ default: m.History })));
+const Members = lazy(() => import("./components/Members").then((m) => ({ default: m.Members })));
+const Memory = lazy(() => import("./components/Memory").then((m) => ({ default: m.Memory })));
+const SettingsPage = lazy(() => import("./components/Settings").then((m) => ({ default: m.SettingsPage })));
+const Skills = lazy(() => import("./components/Skills").then((m) => ({ default: m.Skills })));
+const Studio = lazy(() => import("./components/Studio").then((m) => ({ default: m.Studio })));
+const Welcome = lazy(() => import("./components/Welcome").then((m) => ({ default: m.Welcome })));
 
 export function App() {
   const [ready, setReady] = useState(false);
@@ -57,7 +61,7 @@ export function App() {
     setJumpUrl(null);
     setBrowserOpen(true);
   }, []);
-  const { state, workers, settings, stream, fsTick, fileTick, reload } = useData(ready, onBrowserEvent);
+  const { state, workers, settings, stream, fsTick, fileTick, changedPath, offline, reload } = useData(ready, onBrowserEvent);
   // 第一次见面：没走过欢迎、又没配模型或没起名时弹；去设置里填密钥时先收起，关掉设置从「模型」那步接着
   const [welcome, setWelcome] = useState<null | number>(null);
   const sendRef = useRef<(t: string) => Promise<boolean>>(async () => false);  // 「交给 Yip」用，Hook 要在提前 return 之前
@@ -66,21 +70,16 @@ export function App() {
     if (!ready) return;
     api<{ show: boolean }>("/api/welcome").then((r) => { if (r.show) setWelcome(0); }).catch(() => {});
   }, [ready]);
-  useEffect(() => {  // 别处出了问题「交给 Yip」：切到对话，把情况当成主人的话发出去
-    const ask = (e: Event) => {
-      const text = String((e as CustomEvent).detail || "").trim();
-      if (!text) return;
-      setView("chat");
-      void sendRef.current(text);
-    };
-    window.addEventListener("yip:ask", ask);
-    return () => window.removeEventListener("yip:ask", ask);
-  }, []);
-  useEffect(() => {  // 设置 · 关于里「再走一遍欢迎」
-    const again = () => { setView("chat"); setWelcome(0); };
-    window.addEventListener("yip:welcome", again);
-    return () => window.removeEventListener("yip:welcome", again);
-  }, []);
+  useEffect(() => on("yip:ask", (raw) => {  // 别处出了问题「交给 Yip」：切到对话，把情况当成主人的话发出去
+    const text = String(raw || "").trim();
+    if (!text) return;
+    setView("chat");
+    void sendRef.current(text);
+  }), []);
+  useEffect(() => on("yip:welcome", () => {  // 设置 · 关于里「再走一遍欢迎」
+    setView("chat");
+    setWelcome(0);
+  }), []);
   // 图标主题：侧栏、设置页签、分组标题按它在线条和毛绒之间切（样式里按 data-icons 显示一套）
   useEffect(() => { document.documentElement.dataset.icons = settings?.yip?.icons || "simple"; }, [settings?.yip?.icons]);
   (window as unknown as { __yipAvatar?: string }).__yipAvatar = state.avatar || "";
@@ -115,11 +114,9 @@ export function App() {
   }, [waitingNow, state.name]);
 
   useEffect(() => {  // 目标卡、跳转卡：去某个目录的工作台，或回主对话
-    const dir = (e: Event) => { setStudioDir((e as CustomEvent<string>).detail); setView("studio"); };
-    const chat = () => setView("chat");
-    window.addEventListener("yip:open-dir", dir);
-    window.addEventListener("yip:open-chat", chat);
-    return () => { window.removeEventListener("yip:open-dir", dir); window.removeEventListener("yip:open-chat", chat); };
+    const offDir = on("yip:open-dir", (d) => { setStudioDir(d); setView("studio"); });
+    const offChat = on("yip:open-chat", () => setView("chat"));
+    return () => { offDir(); offChat(); };
   }, []);
 
   useEffect(() => {
@@ -133,7 +130,7 @@ export function App() {
         setView("chat");
       } else if (e.key === "2") {
         e.preventDefault();
-        window.dispatchEvent(new CustomEvent("yip:studio-home"));
+        emit("yip:studio-home");
         setView("studio");
       } else if (e.key === "3") {
         e.preventDefault();
@@ -160,8 +157,8 @@ export function App() {
 
   useEffect(() => {
     const STRICT_HOST = /^https?:\/\/(?:item\.jd\.com|item\.m\.jd\.com|npcitem\.jd\.hk|item\.taobao\.com|detail\.tmall\.com)\//i;
-    const onOpenUrl = (ev: Event) => {
-      const url = String((ev as CustomEvent<string>).detail || "").trim();
+    return on("yip:open-url", (raw) => {
+      const url = String(raw || "").trim();
       if (!url) return;
       (window as unknown as { __yipLastUrl?: string }).__yipLastUrl = url;
       setHistory(false);
@@ -176,9 +173,7 @@ export function App() {
       }
       setJumpUrl(null);
       api("/api/browser/open", { body: { url } }).catch((e) => setErr(`打不开网页：${(e as Error).message}`));
-    };
-    window.addEventListener("yip:open-url", onOpenUrl);
-    return () => window.removeEventListener("yip:open-url", onOpenUrl);
+    });
   }, []);
 
   if (!ready) return <Boot onReady={onReady} />;
@@ -263,14 +258,14 @@ export function App() {
     <div className={`win ${showWideRight ? "doc" : showRail ? "" : "wide"} ${resizing ? "resizing" : ""}`} style={{ gridTemplateColumns: winCols }}>
       <Side view={view === "studio" && goalPage ? "automations" : view} waiting={waiting} settings={settings}
         onView={(v) => {
-          if (v === "studio" && view === "studio") window.dispatchEvent(new CustomEvent("yip:studio-home"));
+          if (v === "studio" && view === "studio") emit("yip:studio-home");
           setView(v);
         }}
         onSettings={() => openSettings(settings?.configured ? "soul" : "model")} />
       {view === "chat" && (
         <Chat ref={composer} state={state} workers={workers} pending={pending} sending={sending}
           stream={stream}
-          error={err} railOpen={railOpen} onToggleRail={toggleRail}
+          error={err || (offline ? "后台连接已断开，正在重连…" : "")} railOpen={railOpen} onToggleRail={toggleRail}
           browserOpen={showBrowser} onToggleBrowser={() => { setFile(null); setBrowserOpen((v) => !v); }}
           wechatOnline={Boolean(settings?.wechat?.connected)}
           onRemoteSettings={() => openSettings("remote")}
@@ -286,6 +281,7 @@ export function App() {
           onFolder={() => openSettings("work")} onFolderChanged={refresh}
           onError={setErr} onChanged={refresh} />
       )}
+      <Suspense fallback={null}>
       {view === "studio" && (
         <Studio
           workers={workers}
@@ -294,6 +290,7 @@ export function App() {
           connectors={state.connectors}
           fsTick={fsTick}
           fileTick={fileTick}
+          changedPath={changedPath}
           initialPath={studioDir}
           onConsumeInitial={() => setStudioDir(null)}
           onConnectors={() => setView("connectors")}
@@ -325,6 +322,7 @@ export function App() {
           }}
         />
       )}
+      </Suspense>
       {hasRight && (
         <div
           className="win-resizer"
@@ -333,14 +331,17 @@ export function App() {
           onDoubleClick={resetResizeRight}
         />
       )}
+      <Suspense fallback={null}>
       {showFile && file && <FilePane a={file} onClose={() => setFile(null)} />}
       {showBrowser && <BrowserPane jumpUrl={jumpUrl} onClearJump={() => setJumpUrl(null)} onClose={() => { setJumpUrl(null); setBrowserOpen(false); }} onError={setErr} />}
       {showRail && !showWideRight && member && view === "chat" && (
         <MemberPane taskId={member} state={state} workers={workers} onClose={() => setMember(null)} onOpenFile={(a) => { setBrowserOpen(false); setFile(a); }} />
       )}
+      </Suspense>
       {showRail && !showWideRight && !(member && view === "chat") && (
         <Rail state={state} workers={workers} onRecords={() => setView("records")} onOpenFile={(a) => { setBrowserOpen(false); setFile(a); }} onError={setErr} onChanged={refresh} onMember={setMember} />
       )}
+      <Suspense fallback={null}>
       {history && <History name={state.name || "Yip"} onClose={() => setHistory(false)} onOpenFile={(a) => { setHistory(false); setView("chat"); setFile(a); }} />}
       {welcome !== null && view !== "settings" && (
         <Welcome
@@ -350,6 +351,7 @@ export function App() {
           onOpenRemote={() => { welcomeParked.current = true; setWelcome(null); openSettings("remote"); }}
         />
       )}
+      </Suspense>
     </div>
   );
 }

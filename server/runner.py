@@ -34,6 +34,33 @@ def _mode(worker_id: str | None = None) -> str:
     return "deep" if eng == "deep" and worker_deep.available() else "agent"
 
 
+class _DynamicGate:
+    """动态并发闸门：按最新 max_parallel 限制同时运行的队员数，改设置不重建实例，避免新旧信号量叠加突破上限。"""
+
+    def __init__(self, limit_fn):
+        self._limit_fn = limit_fn
+        self._active = 0
+        self._cond: asyncio.Condition | None = None
+
+    def _c(self) -> asyncio.Condition:
+        if self._cond is None:
+            self._cond = asyncio.Condition()
+        return self._cond
+
+    async def __aenter__(self):
+        cond = self._c()
+        async with cond:
+            await cond.wait_for(lambda: self._active < max(1, int(self._limit_fn())))
+            self._active += 1
+        return self
+
+    async def __aexit__(self, *exc):
+        cond = self._c()
+        async with cond:
+            self._active = max(0, self._active - 1)
+            cond.notify_all()
+
+
 class Runner:
     def __init__(self, worker_app, sup_app):
         self.worker_app = worker_app
@@ -41,15 +68,11 @@ class Runner:
         self.runs: dict[str, tuple[asyncio.Task, str]] = {}
         self.sups: dict[str, asyncio.Task] = {}
         self.locks: dict[str, asyncio.Lock] = {}
-        self._sem: asyncio.Semaphore | None = None
-        self._sem_n = 0
+        self._gate = _DynamicGate(lambda: settings.yip()["max_parallel"])
 
-    def sem(self) -> asyncio.Semaphore:
-        """最多同时几个队员在干活（设置 · 通用）；改了设置下一次开工时生效。"""
-        n = int(settings.yip()["max_parallel"])
-        if self._sem is None or n != self._sem_n:
-            self._sem, self._sem_n = asyncio.Semaphore(n), n
-        return self._sem
+    def sem(self) -> _DynamicGate:
+        """最多同时几个队员在干活（设置 · 通用）；改了设置动态生效且不超上限。"""
+        return self._gate
 
     # ---------- worker ----------
     async def start(self, task_id: str, *, preserve_progress: bool = False) -> str:
@@ -136,15 +159,21 @@ class Runner:
             if t["parent_id"]:
                 await self.check_parent(t["parent_id"])
 
-    async def reopen(self, task_id: str, text: str, *, return_to: str | None = None, note: str = "") -> str:
-        """让做完的队员接着改：保留它之前的对话，补一句话再跑（队友退回、改完复查都走这里）。"""
+    async def reopen(self, task_id: str, text: str, *, return_to: str | None = None, note: str = "",
+                     goal: str | None = None) -> str:
+        """让做完的队员接着改：保留它之前的对话，补一句话再跑（队友退回、改完复查都走这里）。
+        goal：这一轮换了活（驻场里主人新说的一句）时，系统提示里的「这次的活」跟着换，免得队员照着第一轮的要求做。"""
         t = db.task(task_id)
+        if goal:
+            db.update("tasks", task_id, goal=goal)
         # 先把状态改成在做：免得这一刻别处 check_parent 看到「全做完了」就去汇总
         db.update("tasks", task_id, status="running", note=note or "接着改", result=None,
                   **({"return_to": return_to} if return_to else {}))
         events.task_changed(task_id)
         st = await self.worker_app.aget_state(cfg(f"task:{task_id}"))
         v = dict(st.values or {})
+        if goal:
+            v["goal"] = goal
         if v.get("mode") in ("deep", "acp"):  # Deep Agent / 外部 ACP 队员：塞一句话接着跑
             await self.cancel(task_id)
             run_id = uuid.uuid4().hex[:8]
@@ -161,7 +190,9 @@ class Runner:
         run_id = uuid.uuid4().hex[:8]
         rounds = int(settings.yip()["max_rounds"])
         v.update(run_id=run_id, messages=v["messages"] + [{"role": "user", "content": text}], result=None,
-                 pending=[], reworks=0, verdict=None, step=max(0, min(v.get("step") or 0, rounds - 8)))
+                 pending=[], reworks=0, verdict=None,
+                 # 换了活（驻场新一轮）是一件新事，轮数从头算；返工、复查接着上一轮的数，最多留 8 轮
+                 step=0 if goal else max(0, min(v.get("step") or 0, rounds - 8)))
         db.update("tasks", task_id, run_id=run_id, progress=0.5, verdict=None)
         events.event(task_id, "reopened", note or "接着改")
         job = asyncio.create_task(self._run(task_id, run_id, v))
@@ -385,6 +416,13 @@ class Runner:
                 raise
             except Exception:  # noqa: BLE001 — 看门狗自己不能死
                 pass
+            try:
+                from . import worker_acp
+                await worker_acp.reap_idle()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
 
     def start_main(self, main_id: str) -> None:
         t = db.task(main_id)
@@ -412,6 +450,7 @@ class Runner:
         for d in stale:
             db.update("decisions", d["id"], status="cancelled")
             events.publish("decision", {"id": d["id"], "task_id": main_id, "status": "cancelled"})
+        self.locks.pop(main_id, None)
 
 
 RUNNER: Runner | None = None

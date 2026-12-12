@@ -85,7 +85,9 @@ def search(q: str = "", kind: str = "", date: str = "", before: int = 0, limit: 
         where.append("created_at>=? AND created_at<?")
         args += [int(day.timestamp() * 1000), int((day + dt.timedelta(days=1)).timestamp() * 1000)]
     rows = db.q(f"SELECT * FROM messages WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT 1500", tuple(args))
-    arts = {a["id"]: a for a in db.q("SELECT id, name, kind, path, size, task_id, main_id FROM artifacts")}
+    from . import artifacts as _artifacts
+    arts = {a["id"]: {**a, "view_token": _artifacts.view_token(a["id"])}
+            for a in db.q("SELECT id, name, kind, path, size, task_id, main_id FROM artifacts")}
     out = []
     for m in rows:
         meta = _meta(m)

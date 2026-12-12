@@ -11,6 +11,9 @@ CACHE = Path.home() / "Library" / "Caches" / "iml-sa" / "pytest"
 os.environ.setdefault("SA_DATA_DIR", str(CACHE))
 os.environ["SA_STEP_DELAY"] = "0.05,0.1"
 os.environ["SA_WORKSPACE"] = str(CACHE / "workspace")
+# 每轮测试从空的工作文件夹开始：攒久了文件太多，外部队员按快照找新文件会漏（_snapshot 只看前 4000 个）
+import shutil as _shutil  # noqa: E402
+_shutil.rmtree(CACHE / "workspace", ignore_errors=True)
 for k in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "LLM_FAST_MODEL"):
     os.environ.pop(k, None)
 

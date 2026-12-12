@@ -2,6 +2,7 @@
 // 和 Yip 的唯一一条对话：按时间分段，派活卡片、回执、文件卡片穿插其中。
 import { forwardRef, useEffect, useRef, useState, type RefObject } from "react";
 import { api, rawUrl } from "../api";
+import { on } from "../bus";
 import type { AppState, Artifact, Message, StarterPack, Worker } from "../types";
 import { dayLabel, echoed, isLive, openDirPage } from "../util";
 import { Composer, type ComposerHandle } from "./Composer";
@@ -69,21 +70,47 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
   const [seenPhoneId, setSeenPhoneId] = useState(0);
   const [ctxMenu, setCtxMenu] = useState<MsgMenuState | null>(null);
   const [activity, setActivity] = useState<{ kind: string; text?: string }>({ kind: "" });
+  const [olderMsgs, setOlderMsgs] = useState<Message[]>([]);
+  const [hasMoreOlder, setHasMoreOlder] = useState(true);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   useEffect(() => {
     api<StarterPack[]>("/api/starters").then(setPacks).catch(() => {});
   }, []);
-  useEffect(() => {
-    const onAct = (ev: Event) => {
-      const d = (ev as CustomEvent<{ kind?: string; text?: string }>).detail || {};
-      setActivity({ kind: d.kind || "", text: d.text || "" });
-    };
-    window.addEventListener("yip:activity", onAct);
-    return () => window.removeEventListener("yip:activity", onAct);
-  }, []);
+  useEffect(() => on("yip:activity", (d) => {
+    setActivity({ kind: d?.kind || "", text: d?.text || "" });
+  }), []);
   // 清屏只清界面：只显示最后一次清屏之后的话，之前的在「聊天记录」里
-  const all = p.state.messages as Message[];
+  const liveMsgs = p.state.messages as Message[];
+  const liveIdsSet = new Set(liveMsgs.map((m) => m.id));
+  const all = [...olderMsgs.filter((m) => !liveIdsSet.has(m.id)), ...liveMsgs];
   const cut = Math.max(p.clearedAt, all.reduce((n, m) => (m.meta?.kind === "clear" ? m.id : n), 0));
   const afterClear = cut ? all.filter((m) => m.id > cut) : all;
+  const oldestId = all.length > 0 ? all[0].id : 0;
+  const canLoadOlder = !cut && hasMoreOlder && liveMsgs.length >= 400 && oldestId > 0;
+  async function loadOlder() {
+    if (!canLoadOlder || loadingOlder) return;
+    setLoadingOlder(true);
+    const el = box.current;
+    const prevHeight = el ? el.scrollHeight : 0;
+    const prevTop = el ? el.scrollTop : 0;
+    try {
+      const r = await api<{ messages: Message[]; has_more: boolean }>(`/api/messages?before_id=${oldestId}&limit=100`);
+      if (r.messages?.length) {
+        setOlderMsgs((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          return [...r.messages.filter((m) => !seen.has(m.id)), ...prev];
+        });
+        window.requestAnimationFrame(() => {
+          if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+        });
+      }
+      setHasMoreOlder(Boolean(r.has_more));
+    } catch (e) {
+      p.onError(`加载更早消息失败：${(e as Error).message}`);
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
   const phoneMsgs = afterClear.filter((m) => (m.meta as { source?: string } | undefined)?.source === "wechat");
   const pcMsgs = afterClear.filter((m) => (m.meta as { source?: string } | undefined)?.source !== "wechat");
   const lastPhoneId = phoneMsgs.length ? phoneMsgs[phoneMsgs.length - 1].id : 0;
@@ -273,6 +300,13 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
           )
         ) : (
           <div className="col">
+            {canLoadOlder && (
+              <div style={{ display: "flex", justifyContent: "center", padding: "8px 0 4px" }}>
+                <button type="button" className="btn sm" disabled={loadingOlder} onClick={() => void loadOlder()}>
+                  {loadingOlder ? "正在加载…" : "加载更早的对话"}
+                </button>
+              </div>
+            )}
             {rows}
             {chPending && !echoed(msgs, chPending) && <div className="you pend"><span>{chPending}</span></div>}
             {chStream?.text ? (

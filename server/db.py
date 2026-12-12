@@ -121,6 +121,23 @@ def new_id(prefix: str = "t") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_tasks_parent_created ON tasks(parent_id, created_at, label);
+CREATE INDEX IF NOT EXISTS idx_tasks_project_created ON tasks(project_path, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_events_task_type_id ON task_events(task_id, type, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_project_id ON messages(project_path, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_task_id ON messages(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_main_created ON artifacts(main_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_artifacts_path ON artifacts(path);
+CREATE INDEX IF NOT EXISTS idx_approvals_status_main ON approvals(status, main_id, id);
+CREATE INDEX IF NOT EXISTS idx_approvals_task_run ON approvals(task_id, run_id, status);
+CREATE INDEX IF NOT EXISTS idx_decisions_task_status ON decisions(task_id, status, id);
+CREATE INDEX IF NOT EXISTS idx_task_queue_task_consumed ON task_queue(task_id, consumed, seq);
+CREATE INDEX IF NOT EXISTS idx_memories_task_id ON memories(task_id, id);
+"""
+
+
 def connect(path: Path | None = None) -> sqlite3.Connection:
     global _conn
     with _lock:
@@ -129,11 +146,15 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
             _conn = sqlite3.connect(str(path or DATA_DIR / "app.db"), check_same_thread=False)
             _conn.row_factory = sqlite3.Row
             _conn.execute("PRAGMA journal_mode=WAL")
+            _conn.execute("PRAGMA synchronous=NORMAL")
+            _conn.execute("PRAGMA busy_timeout=5000")
+            _conn.execute("PRAGMA temp_store=MEMORY")
             _conn.executescript(SCHEMA)
             for table, col, ddl in COLUMNS:
                 have = {r[1] for r in _conn.execute(f"PRAGMA table_info({table})")}
                 if col not in have:
                     _conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+            _conn.executescript(INDEXES)
             _conn.commit()
         return _conn
 
@@ -227,6 +248,15 @@ def next_label(parent_id: str) -> str:
 def next_seq() -> int:
     r = q1("SELECT COALESCE(MAX(seq), 0) + 1 AS s FROM task_queue")
     return r["s"]
+
+
+def enqueue(task_id: str, payload: dict) -> int:
+    """在单次锁与单条 SQL 内原子分配 seq 并写入排队项，避免并发入队产生重复序号。"""
+    return ex(
+        "INSERT INTO task_queue (task_id, payload, seq, consumed) "
+        "VALUES (?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_queue), 0)",
+        (task_id, _enc(payload)),
+    )
 
 
 def recent_events(tid: str, n: int = 3) -> list[str]:

@@ -36,19 +36,65 @@ def _done(ctx: Ctx, got: list[Path], how: str) -> str:
     return f"已生成：{'、'.join(rels)}（{how}）"
 
 
-async def generate_image(ctx: Ctx, prompt: str, size: str = "", ref_images: list[str] | None = None) -> str:
+def _gen_guard(ctx: Ctx, kind: str):
+    """出片项目里生成有上限；返回项目根，用完记进素材账本。"""
+    from . import video as t_video
+    root = t_video.pipeline_root(ctx)
+    if root and t_video.gen_left(root, kind) <= 0:
+        what = "图" if kind == "image" else "视频"
+        raise ToolError(f"这条片生成{what}已到上限；先用已有的，或者请主人在 .yip/pipeline.json 的 gen_cap 里调高")
+    return root
+
+
+def _gen_log(ctx: Ctx, root, got: list[Path], kind: str, prompt: str, how: str, refs: list[str]) -> None:
+    if not root:
+        return
+    from . import video as t_video
+    for p in got:
+        try:
+            rel = p.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            continue
+        t_video.log_asset(root, {"file": rel, "kind": kind, "ai": True, "prompt": prompt[:400], "how": how[:80],
+                                 "refs": refs})
+
+
+def _save_as(ctx: Ctx, got: list[Path], name: str) -> list[Path]:
+    """把生成的第一个文件改名放到 assets/<name>（可以带一层子文件夹，如 角色/向导.png）；扩展名跟着原文件。"""
+    name = (name or "").strip().strip("/")
+    if not name or not got:
+        return got
+    base = out_dir(ctx).resolve()
+    dest = (base / name).resolve()
+    if base not in dest.parents:
+        raise ToolError("save_as 只能是 assets/ 里的相对路径")
+    dest = dest.with_suffix(got[0].suffix or dest.suffix)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        dest.unlink()
+    got[0].replace(dest)
+    return [dest] + got[1:]
+
+
+async def generate_image(ctx: Ctx, prompt: str, size: str = "", ref_images: list[str] | None = None,
+                         save_as: str = "") -> str:
     from .. import caps
+    root = _gen_guard(ctx, "image")
     try:
         r = await caps.run("draw", prompt=prompt, out_dir=out_dir(ctx), size=size, refs=[_abs(ctx, x) for x in ref_images or []])
         got = [Path(p) for p in (r.get("paths") or ([r["path"]] if r.get("path") else []))]
         how = str(r.get("how") or "已生成")
     except (media.MediaError, caps.CapError) as e:
         raise ToolError(str(e)) from e
+    got = _save_as(ctx, got, save_as)
+    _gen_log(ctx, root, got, "image", prompt, how, list(ref_images or []))
     return _done(ctx, got, how)
 
 
-async def generate_video(ctx: Ctx, prompt: str, seconds: int = 5, first_frame: str = "") -> str:
+async def generate_video(ctx: Ctx, prompt: str, seconds: int = 5, first_frame: str = "", save_as: str = "") -> str:
     from .. import caps
+    root = _gen_guard(ctx, "video")
+
     def wait(sec: int) -> None:
         db.update("tasks", ctx.task_id, note=f"正在生成视频，已等 {sec} 秒")
         events.task_changed(ctx.task_id)
@@ -59,6 +105,8 @@ async def generate_video(ctx: Ctx, prompt: str, seconds: int = 5, first_frame: s
         how = str(r.get("how") or "已生成")
     except (media.MediaError, caps.CapError) as e:
         raise ToolError(str(e)) from e
+    got = _save_as(ctx, got, save_as)
+    _gen_log(ctx, root, got, "video", prompt, how, [first_frame] if first_frame else [])
     return _done(ctx, got, how)
 
 
@@ -75,8 +123,14 @@ async def transcribe_audio(ctx: Ctx, path: str, lang: str = "auto") -> str:
 
 async def synthesize_speech(ctx: Ctx, text: str, filename: str = "配音.mp3", voice: str = "") -> str:
     from .. import caps
-    safe = Path(filename or "配音.mp3").name
-    dest = out_dir(ctx) / safe
+    raw = (filename or "配音.mp3").strip()
+    if "/" in raw:  # 带文件夹的按项目里的路径存（出片流程的 audio/narration.mp3），不许跳出工作文件夹
+        dest = (ctx.workspace / raw).resolve()
+        if ctx.workspace.resolve() not in dest.parents:
+            raise ToolError("只能存到工作文件夹里")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        dest = out_dir(ctx) / Path(raw).name
     try:
         r = await caps.run("speak", text=text, out=dest, voice=voice)
     except caps.CapError as e:
@@ -90,7 +144,8 @@ IMAGE = Tool(
     "有参考图就把路径放进 ref_images。按张计费，一件事里别反复重画。",
     obj({"prompt": {"type": "string", "description": "画什么，越具体越好：主体、风格、构图、色调；有参考图时写清保留什么、改什么"},
          "size": {"type": "string", "description": "如 1024x1024、1536x1024，不填用默认"},
-         "ref_images": {"type": "array", "items": {"type": "string"}, "description": "参考图路径，相对工作文件夹"}},
+         "ref_images": {"type": "array", "items": {"type": "string"}, "description": "参考图路径，相对工作文件夹"},
+         "save_as": {"type": "string", "description": "存成 assets/ 下的什么名字，可带一层文件夹，如 角色/向导.png；不填自动起名"}},
         ["prompt"]),
     generate_image, EXTERNAL, lambda a: f"生成图片：{str(a.get('prompt') or '')[:40]}", "生图")
 VIDEO = Tool(
@@ -98,7 +153,8 @@ VIDEO = Tool(
     "生成一段短视频（默认 5 秒）存进 assets/；要几分钟，按秒计费。图生视频把首帧图片路径放进 first_frame。",
     obj({"prompt": {"type": "string", "description": "画面内容和怎么动"},
          "seconds": {"type": "integer", "description": "时长秒数，默认 5"},
-         "first_frame": {"type": "string", "description": "首帧图片路径，相对工作文件夹"}}, ["prompt"]),
+         "first_frame": {"type": "string", "description": "首帧图片路径，相对工作文件夹"},
+         "save_as": {"type": "string", "description": "存成 assets/ 下的什么名字，如 s09_海面.mp4；不填自动起名"}}, ["prompt"]),
     generate_video, EXTERNAL, lambda a: f"生成视频：{str(a.get('prompt') or '')[:40]}", "生视频")
 
 
@@ -112,7 +168,7 @@ SPEAK = Tool(
     "synthesize_speech",
     "把文字合成成配音音频文件（mp3）存进 assets/，用于配音、念稿、课件旁白。",
     obj({"text": {"type": "string", "description": "要朗读的文字"},
-         "filename": {"type": "string", "description": "输出文件名，默认 配音.mp3"},
+         "filename": {"type": "string", "description": "输出文件名，默认 配音.mp3 存进 assets/；带文件夹的（audio/narration.mp3）按项目里的路径存"},
          "voice": {"type": "string", "description": "可选音色名"}}, ["text"]),
     synthesize_speech, EXTERNAL, lambda a: f"合成语音：{str(a.get('text') or '')[:30]}", "配音")
 

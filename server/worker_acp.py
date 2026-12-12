@@ -11,10 +11,11 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
-import re
 import contextlib
 import json
+import re
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,14 +27,38 @@ from .workers import registry
 _SEMS: dict[str, asyncio.Semaphore] = {}
 _APPROVAL_WAITERS: dict[int, asyncio.Future[str]] = {}
 _POOL: dict[str, "ACPClient"] = {}  # 驻场模式：子任务 id → 一直开着的 ACP 会话，下一轮接着发
+_POOL_AT: dict[str, float] = {}     # 常驻会话最后活跃时间（monotonic），用于空闲回收
+_THOUGHT_TASKS: set[asyncio.Task] = set()
 
 
 async def close_session(task_id: str) -> None:
     """驻场对话结束：关掉外部队员的会话进程。"""
+    _POOL_AT.pop(task_id, None)
     c = _POOL.pop(task_id, None)
     if c:
         with contextlib.suppress(Exception):
             await c.close()
+
+
+async def reap_idle(max_idle_sec: float = 1800.0) -> int:
+    """回收长时间闲置的常驻 ACP 会话进程（释放内存；下一轮按 ext_session 自动无感续接）。"""
+    now = time.monotonic()
+    reaped = 0
+    for tid in list(_POOL):
+        last = _POOL_AT.get(tid, now)
+        if now - last >= max_idle_sec:
+            await close_session(tid)
+            reaped += 1
+    return reaped
+
+
+async def shutdown() -> None:
+    """服务退出时统一关闭所有常驻外部队员子进程，避免孤儿进程残留。"""
+    for tid in list(_POOL):
+        await close_session(tid)
+    for t in list(_THOUGHT_TASKS):
+        t.cancel()
+    _THOUGHT_TASKS.clear()
 
 
 # 界面上会把队员的思考和过程说明原样显示出来：要求它们也用中文
@@ -62,6 +87,19 @@ async def emit_thought(tid: str, text: str) -> None:
     text = text.strip()[:300]
     if text:
         events.event(tid, "thought", await to_zh(text))
+
+
+def schedule_thought(tid: str, text: str) -> None:
+    """在后台异步翻译并推送思考块，不阻塞外部 Agent stdout 事件读取循环。"""
+    clean = text.strip()[:300]
+    if not clean:
+        return
+    try:
+        task = asyncio.create_task(emit_thought(tid, clean))
+    except RuntimeError:
+        return
+    _THOUGHT_TASKS.add(task)
+    task.add_done_callback(_THOUGHT_TASKS.discard)
 
 
 _OVERFLOW_RE = re.compile(
@@ -582,7 +620,7 @@ async def _acp_node_once(s: dict) -> dict:
                 joined = "".join(thought_buf)
                 if len(joined) >= 120 or "\n" in txt:
                     thought_buf.clear()
-                    await emit_thought(tid, joined)
+                    schedule_thought(tid, joined)
         elif kind in ("tool_call", "tool_call_update"):
             title = str(upd.get("title") or upd.get("name") or "执行操作").strip()[:80]
             status = str(upd.get("status") or "")
@@ -636,7 +674,7 @@ async def _acp_node_once(s: dict) -> dict:
 
     async def thought(text: str) -> None:
         if _alive(s) and text.strip():
-            await emit_thought(tid, text)
+            schedule_thought(tid, text)
 
     async def ask(tool_key: str, title: str, kind: str, detail: str = "") -> bool:
         if settings.yip()["approval"] == "allow_all" or tool_key in grants_of(main):
@@ -685,17 +723,23 @@ async def _acp_node_once(s: dict) -> dict:
                     thread = await client.open_thread(str(me.get("ext_session") or "") if resident else "")
                     if resident:
                         _POOL[tid] = client
+                        _POOL_AT[tid] = time.monotonic()
                         db.update("tasks", tid, ext_session=thread)
                 if want_model != client.model:  # 驻场中途换了模型：从这一轮起用新的
                     client.model = want_model
                     events.event(tid, "step", f"换成模型 {want_model or '它自己的默认'}", tool=spec.id, label=spec.name)
                 db.update("tasks", tid, note=f"{spec.name} 正在做", progress=0.1)
                 events.task_changed(tid)
+                if resident:
+                    _POOL_AT[tid] = time.monotonic()
                 chunks.append(await client.run_turn(prompt_text, handler))
+                if resident:
+                    _POOL_AT[tid] = time.monotonic()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 _POOL.pop(tid, None)
+                _POOL_AT.pop(tid, None)
                 await client.close() if client else None
                 raise
             finally:
@@ -840,6 +884,7 @@ async def _acp_node_once(s: dict) -> dict:
                     await client.new_session()
                     if resident:
                         _POOL[tid] = client
+                        _POOL_AT[tid] = time.monotonic()
                 if want_model and getattr(client, "cur_model", "") != want_model:  # 头一轮，或驻场中途换了模型
                     why = "它没报能换模型"
                     try:
@@ -851,12 +896,17 @@ async def _acp_node_once(s: dict) -> dict:
                                  tool=spec.id, label=spec.name)
                 db.update("tasks", tid, note=f"{spec.name} 正在做", progress=0.1)
                 events.task_changed(tid)
+                if resident:
+                    _POOL_AT[tid] = time.monotonic()
                 await client.prompt(prompt_text)
+                if resident:
+                    _POOL_AT[tid] = time.monotonic()
             except asyncio.CancelledError:
                 await client.cancel()
                 raise
             except Exception:
                 _POOL.pop(tid, None)
+                _POOL_AT.pop(tid, None)
                 await client.close()
                 raise
             finally:

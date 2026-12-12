@@ -123,8 +123,21 @@ async def probe_current() -> None:
         await probe_and_remember(pid, c["base_url"], c["api_key"], c["model"])
 
 
-async def model_env(fast: bool) -> dict[str, str]:
-    """给 Claude Code 子进程的模型环境：网关、令牌、主模型和小模型。"""
+async def model_env(fast: bool, mine: dict | None = None) -> dict[str, str]:
+    """给 Claude Code 子进程的模型环境：网关、令牌、主模型和小模型。mine：队员单独配的模型（只换主模型）。"""
+    if mine:
+        env = await model_env(fast)
+        pid = mine["provider"]
+        mod = settings.managed(pid)
+        if mod is not None:
+            menv = await mod.anthropic_env(fast)
+            url, tok = menv["ANTHROPIC_BASE_URL"], menv["ANTHROPIC_AUTH_TOKEN"]
+        else:
+            url, tok = anthropic_url(pid), mine["api_key"]
+        if url:  # 这家没有 Anthropic 入口：用不了就照设置走
+            env.update({"ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": tok, "ANTHROPIC_MODEL": mine["model"],
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL": mine["model"]})
+        return env
     pid, mod, c = _target(fast)
     _, _, hard = _target(False)
     if mod is not None:
@@ -319,7 +332,8 @@ async def sdk_node(s: dict) -> dict:
     inbox = [x for x in (s.get("inbox") or []) if str(x).strip()]
     resume = str(me.get("ext_session") or "") if inbox or s.get("reworks") else ""
     text = "\n\n".join(inbox) if inbox and resume else s["goal"]
-    env = {**base_env(), **await model_env(daily)}
+    from .worker import own_model
+    env = {**base_env(), **await model_env(daily, own_model(s) if daily else None)}
     db.update("tasks", tid, note="正在想下一步")
     events.task_changed(tid)
     final, sid = await worker_claude.session(
