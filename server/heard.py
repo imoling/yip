@@ -5,6 +5,7 @@
   听到的/2026-12-01 周会/
   ├─ 录音.m4a / 录音.wav
   ├─ 逐字稿.md
+  ├─ 笔记.md          # 会中自己记的，每条带会议时间
   ├─ 纪要.md
   ├─ chunks/          # 实时录音切片（防崩防休眠，散会合并后保留或清理）
   └─ .meta.json       # 会话元数据、字幕列表、标记、说话人
@@ -19,6 +20,7 @@ import re
 import shutil
 import time
 import uuid
+import wave
 from pathlib import Path
 
 from . import caps, db, events, llm, memory, settings, textsim
@@ -28,6 +30,14 @@ from .caps import builtin as _caps_builtin
 _ACTIVE_ID: str = ""
 _CHUNKS_SEQ: dict[str, int] = {}
 _FINISHING_TASKS: dict[str, asyncio.Task] = {}
+_META_LOCKS: dict[str, asyncio.Lock] = {}
+_BACKFILL: dict[str, asyncio.Task] = {}
+SLICE_SEC = 4.5  # 浏览器录音切片的长度；读不出时长时按它算
+
+
+def _lock(sid: str) -> asyncio.Lock:
+    """同一场的 .meta.json 同一时间只让一处改：边录边转写、补转写、记笔记会同时来"""
+    return _META_LOCKS.setdefault(sid, asyncio.Lock())
 
 
 def heard_root() -> Path:
@@ -136,7 +146,7 @@ def active_session() -> dict | None:
     return _load_meta(sdir) if sdir else None
 
 
-def start_session(title: str = "", *, mode: str = "mic", local_only: bool = False) -> dict:
+def start_session(title: str = "", *, mode: str = "mic", local_only: bool = False, transcribe: bool) -> dict:
     global _ACTIVE_ID
     sid = uuid.uuid4().hex[:10]
     clean_title = (title or "").strip() or f"会议 {dt.datetime.now():%H:%M}"
@@ -162,6 +172,9 @@ def start_session(title: str = "", *, mode: str = "mic", local_only: bool = Fals
         "todos": [],
         "decisions": [],
         "cues": [],
+        "transcribe": bool(transcribe),
+        "pending": [],  # 转写关着时录下的切片：{file, offset, channel}，打开转写或停止后补上
+        "notes": [],
     }
     _save_meta(sdir, meta)
     _write_transcript_md(sdir, meta)
@@ -179,7 +192,8 @@ def _is_echo(mic_text: str, recent_cues: list[dict], now_sec: float) -> bool:
     for c in reversed(recent_cues[-6:]):
         if c.get("channel") != "system":
             continue
-        if abs(now_sec - float(c.get("end") or 0)) > 2.5:
+        # 两个声道各按真实时间排，回声和原声在时间上重叠：落在原声开始前 1 秒到结束后 2.5 秒之间才算
+        if not (float(c.get("start") or 0) - 1.0 <= now_sec <= float(c.get("end") or 0) + 2.5):
             continue
         b = textsim.grams(str(c.get("text") or ""))
         if b and len(a & b) / min(len(a), len(b)) >= 0.65:
@@ -187,44 +201,162 @@ def _is_echo(mic_text: str, recent_cues: list[dict], now_sec: float) -> bool:
     return False
 
 
+def chunk_seconds(path: Path) -> float:
+    """一片录音有多长：转写关着时靠它推进时间轴。WAV 读文件头，别的格式问 ffprobe，都不行按切片长度算。"""
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as w:
+                return w.getnframes() / float(w.getframerate() or 1)
+        except (wave.Error, EOFError, OSError):
+            pass
+    fp = _caps_builtin._find_bin("ffprobe")
+    if fp:
+        import subprocess
+        try:
+            out = subprocess.run([fp, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                                 capture_output=True, text=True, timeout=10).stdout.strip()
+            return float(out)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return SLICE_SEC
+
+
+def _speaker_of(mode: str, channel: str) -> str:
+    if mode == "both" and channel == "mic":
+        return "我"
+    if mode == "both" and channel == "system":
+        return "对方"
+    return "说话人 1"
+
+
+async def _hear(path: Path) -> tuple[list[dict], float]:
+    """转写一片：返回（句子 [{start, end, text}]，这片的时长），时间从这片开头算。"""
+    r = await caps.run("hear", audio=path, lang="auto")
+    dur = float(r.get("duration") or 0.0)
+    out = []
+    for seg in r.get("segments") or []:
+        tx = _caps_builtin.clean_transcript_text(str(seg.get("text") or ""))
+        if tx:
+            out.append({"start": float(seg.get("start") or 0.0), "end": float(seg.get("end") or dur), "text": tx})
+    return out, dur
+
+
+def _add_cues(meta: dict, segs: list[dict], base: float, channel: str) -> list[dict]:
+    """把一片的句子按会议时间加进逐字稿；双通道时去掉麦克风录到的外放回声"""
+    added = []
+    for seg in segs:
+        st = round(base + seg["start"], 1)
+        if meta.get("mode") == "both" and channel == "mic" and _is_echo(seg["text"], meta["cues"], st):
+            continue
+        cue = {"start": st, "end": round(base + seg["end"], 1), "speaker": _speaker_of(meta.get("mode") or "", channel),
+               "text": seg["text"], "channel": channel, "marked": False}
+        meta["cues"].append(cue)
+        added.append(cue)
+    return added
+
+
 async def append_chunk(sid: str, raw: bytes, *, channel: str = "mic", ext: str = ".webm", offset_sec: float | None = None) -> dict:
-    """收到一片录音：立即写盘防丢 → 调 SenseVoice 转写 → 双通道防回声 → 实时落盘逐字稿并推字幕事件。"""
+    """收到一片录音：立即写盘防丢。转写开着就转写、防回声、落盘逐字稿并推字幕；关着就只记下来，等打开或停止后补。"""
     sdir = _find_session_dir(sid)
     if not sdir:
         raise caps.CapError("找不到正在进行的听写会话")
-    meta = _load_meta(sdir)
     seq = _CHUNKS_SEQ.get(sid, 0) + 1
     _CHUNKS_SEQ[sid] = seq
     suffix = ext if ext.startswith(".") else f".{ext}"
     chunk_path = sdir / "chunks" / f"{seq:04d}_{channel}{suffix}"
     chunk_path.write_bytes(raw)
+    secs = await asyncio.to_thread(chunk_seconds, chunk_path)
 
-    base_offset = float(meta.get("duration") or 0.0) if offset_sec is None else float(offset_sec)
-    r = await caps.run("hear", audio=chunk_path, lang="auto")
-    segs = r.get("segments") or []
-    dur = float(r.get("duration") or 0.0)
-    added: list[dict] = []
+    # 每个声道各记各的位置：转写要几秒，期间同声道的下一片、另一声道的同时段片进来，起点都不会算错
+    async with _lock(sid):
+        meta = _load_meta(sdir)
+        ends = meta.setdefault("chan_end", {})
+        base = float(ends.get(channel, meta.get("run_start") or 0.0)) if offset_sec is None else float(offset_sec)
+        ends[channel] = round(base + secs, 2)
+        meta["duration"] = round(max(float(meta.get("duration") or 0.0), base + secs), 1)
+        on = meta.get("transcribe", True)
+        if not on:
+            meta.setdefault("pending", []).append({"file": chunk_path.name, "offset": round(base, 2), "channel": channel})
+        _save_meta(sdir, meta)
+    if not on:
+        return {"ok": True, "added": [], "duration": meta["duration"], "pending": len(meta["pending"])}
 
-    for seg in segs:
-        tx = _caps_builtin.clean_transcript_text(str(seg.get("text") or ""))
-        if not tx:
-            continue
-        st = round(base_offset + float(seg.get("start") or 0.0), 1)
-        ed = round(base_offset + float(seg.get("end") or dur), 1)
-        if meta.get("mode") == "both" and channel == "mic" and _is_echo(tx, meta["cues"], st):
-            continue
-        speaker = "我" if (meta.get("mode") == "both" and channel == "mic") else ("对方" if (meta.get("mode") == "both" and channel == "system") else "说话人 1")
-        cue = {"start": st, "end": ed, "speaker": speaker, "text": tx, "channel": channel, "marked": False}
-        meta["cues"].append(cue)
-        added.append(cue)
-
-    meta["duration"] = round(max(float(meta.get("duration") or 0.0), base_offset + dur), 1)
-    _save_meta(sdir, meta)
-    _write_transcript_md(sdir, meta)
+    segs, _ = await _hear(chunk_path)
+    async with _lock(sid):
+        meta = _load_meta(sdir)
+        added = _add_cues(meta, segs, base, channel)
+        meta["cues"].sort(key=lambda c: float(c.get("start") or 0.0))
+        _save_meta(sdir, meta)
+        _write_transcript_md(sdir, meta)
     if added:
         _index_session(meta)
         events.publish("heard_cue", {"id": sid, "cues": added, "duration": meta["duration"]})
     return {"ok": True, "added": added, "duration": meta["duration"]}
+
+
+async def set_transcribe(sid: str, on: bool) -> dict:
+    """会中随时开关转写：关掉只停转写不停录音；打开时把关着期间录的补上。"""
+    sdir = _find_session_dir(sid)
+    if not sdir:
+        raise caps.CapError("找不到这场听写记录")
+    async with _lock(sid):
+        meta = _load_meta(sdir)
+        meta["transcribe"] = bool(on)
+        _save_meta(sdir, meta)
+    events.publish("heard_transcribe", {"id": sid, "on": bool(on), "pending": len(meta.get("pending") or [])})
+    if on:
+        start_backfill(sid)
+    return meta
+
+
+def start_backfill(sid: str) -> asyncio.Task | None:
+    """后台补转写；同一场同一时间只跑一个"""
+    t = _BACKFILL.get(sid)
+    if t and not t.done():
+        return t
+    sdir = _find_session_dir(sid)
+    if not sdir or not (_load_meta(sdir).get("pending")):
+        return None
+    t = asyncio.create_task(_backfill(sid))
+    _BACKFILL[sid] = t
+    return t
+
+
+async def wait_backfill(sid: str) -> None:
+    """整理纪要前等补转写做完：纪要要用全的逐字稿"""
+    t = start_backfill(sid)
+    if t:
+        await t
+
+
+async def _backfill(sid: str) -> None:
+    sdir = _find_session_dir(sid)
+    try:
+        while sdir:
+            async with _lock(sid):
+                pend = list(_load_meta(sdir).get("pending") or [])
+            if not pend:
+                break
+            item = pend[0]
+            segs: list[dict] = []
+            f = sdir / "chunks" / str(item.get("file") or "")
+            if f.is_file():
+                try:
+                    segs, _ = await _hear(f)
+                except Exception:  # noqa: BLE001 — 一片转不出来不拖垮整场，跳过
+                    segs = []
+            async with _lock(sid):
+                meta = _load_meta(sdir)
+                _add_cues(meta, segs, float(item.get("offset") or 0.0), str(item.get("channel") or "mic"))
+                meta["cues"].sort(key=lambda c: float(c.get("start") or 0.0))
+                meta["pending"] = [x for x in meta.get("pending") or [] if x.get("file") != item.get("file")]
+                _save_meta(sdir, meta)
+                _write_transcript_md(sdir, meta)
+                left = len(meta["pending"])
+            _index_session(meta)
+            events.publish("heard_backfill", {"id": sid, "left": left})
+    finally:
+        _BACKFILL.pop(sid, None)
 
 
 def mark_cue(sid: str, index: int = -1, note: str = "") -> dict | None:
@@ -245,6 +377,59 @@ def mark_cue(sid: str, index: int = -1, note: str = "") -> dict | None:
     _index_session(meta)
     events.publish("heard_mark", {"id": sid, "index": idx, "cue": cues[idx]})
     return cues[idx]
+
+
+def _write_notes_md(sdir: Path, meta: dict) -> None:
+    notes = meta.get("notes") or []
+    f = sdir / "笔记.md"
+    if not notes:
+        f.unlink(missing_ok=True)
+        return
+    lines = [f"# {meta['title']} · 笔记", f"- 时间：{meta.get('created_str') or ''}", ""]
+    lines += [f"- [{_fmt_ts(n.get('at', 0))}] {n.get('text', '')}" for n in notes]
+    f.write_text("\n".join(lines) + "\n", "utf-8")
+
+
+async def add_note(sid: str, text: str, *, at: float | None) -> dict:
+    """会中记一笔：带会议时间（前端按录音计时传，没传就按已录到的长度），存进 笔记.md，整理纪要时当重点"""
+    tx = text.strip()
+    if not tx:
+        raise caps.CapError("笔记是空的")
+    sdir = _find_session_dir(sid)
+    if not sdir:
+        raise caps.CapError("找不到这场听写记录")
+    async with _lock(sid):
+        meta = _load_meta(sdir)
+        sec = float(meta.get("duration") or 0.0) if at is None else max(0.0, float(at))
+        note = {"id": uuid.uuid4().hex[:8], "at": round(sec, 1), "text": tx, "created_at": int(time.time() * 1000)}
+        meta.setdefault("notes", []).append(note)
+        meta["notes"].sort(key=lambda n: float(n.get("at") or 0.0))
+        _save_meta(sdir, meta)
+        _write_notes_md(sdir, meta)
+    events.publish("heard_note", {"id": sid})
+    return note
+
+
+async def edit_note(sid: str, nid: str, text: str) -> dict:
+    """改一条笔记；改成空的就是删掉"""
+    sdir = _find_session_dir(sid)
+    if not sdir:
+        raise caps.CapError("找不到这场听写记录")
+    async with _lock(sid):
+        meta = _load_meta(sdir)
+        notes = meta.get("notes") or []
+        hit = next((n for n in notes if n.get("id") == nid), None)
+        if not hit:
+            raise caps.CapError("这条笔记已经不在了")
+        if text.strip():
+            hit["text"] = text.strip()
+        else:
+            notes.remove(hit)
+        meta["notes"] = notes
+        _save_meta(sdir, meta)
+        _write_notes_md(sdir, meta)
+    events.publish("heard_note", {"id": sid})
+    return {"ok": True, "notes": notes}
 
 
 def recover_interrupted() -> list[dict]:
@@ -368,15 +553,18 @@ SUMMARY_PROMPT = """把下面的会议/录音逐字稿整理成结构化纪要�
   "todos": [{{"who": "负责人或空", "what": "具体要做什么", "when": "截止时间或空"}}],
   "followups": ["还没定下来、待跟进的事项"]
 }}
-逐字稿：
+{notes}逐字稿：
 {transcript}"""
 
 
 async def _summarize(meta: dict, local_only: bool) -> dict:
     cues = meta.get("cues") or []
-    if not cues:
+    if not cues and not meta.get("notes"):
         return {"summary": "没有录到人声内容", "decisions": [], "todos": [], "followups": []}
     tx = "\n".join(f"[{_fmt_ts(c.get('start', 0))}] {c.get('speaker', '说话人')}: {c.get('text', '')}" for c in cues)
+    note_lines = [f"[{_fmt_ts(n.get('at', 0))}] {n.get('text', '')}" for n in meta.get("notes") or []]
+    # 主人会中自己记的是他认为要紧的：纪要优先覆盖，逐字稿里对应时间点附近的话用来补全细节
+    notes_block = ("主人会中记的笔记（这些是重点，纪要必须覆盖，对照逐字稿同一时间点补全细节）：\n" + "\n".join(note_lines) + "\n\n") if note_lines else ""
 
     override = None
     if local_only:
@@ -391,7 +579,7 @@ async def _summarize(meta: dict, local_only: bool) -> dict:
 
     if not override and not llm.configured():
         # 无模型兜底：直接摘录标黄句和前几句
-        marked = [c["text"] for c in cues if c.get("marked")]
+        marked = [n["text"] for n in meta.get("notes") or []] + [c["text"] for c in cues if c.get("marked")]
         return {
             "summary": "；".join((marked or [c["text"] for c in cues[:3]])[:3]),
             "decisions": marked[:5],
@@ -402,7 +590,7 @@ async def _summarize(meta: dict, local_only: bool) -> dict:
     try:
         r = await llm.chat_json(
             [{"role": "user", "content": SUMMARY_PROMPT.format(
-                today=dt.datetime.now().strftime("%Y-%m-%d"), title=meta["title"], transcript=tx[:24000]
+                today=dt.datetime.now().strftime("%Y-%m-%d"), title=meta["title"], transcript=tx[:24000], notes=notes_block
             )}],
             fast=True, timeout=90, override=override,
         )
@@ -436,6 +624,8 @@ def _write_summary_md(sdir: Path, meta: dict, res: dict) -> None:
         ]
     if res.get("followups"):
         lines += ["## 待跟进", *[f"- {f}" for f in res["followups"]], ""]
+    if meta.get("notes"):
+        lines += ["## 会中笔记", *[f"- [{_fmt_ts(n.get('at', 0))}] {n.get('text', '')}" for n in meta["notes"]], ""]
     (sdir / "纪要.md").write_text("\n".join(lines).strip() + "\n", "utf-8")
 
 
@@ -461,7 +651,7 @@ def _next_chunk_seq(sdir: Path) -> int:
     return best
 
 
-def resume_session(sid: str, *, mode: str = "mic", local_only: bool | None = None) -> dict:
+def resume_session(sid: str, *, mode: str = "mic", local_only: bool | None = None, transcribe: bool) -> dict:
     """在同一场记录上继续录音：续接时间轴与切片序号，保留已有逐字稿与纪要。"""
     global _ACTIVE_ID
     sdir = _find_session_dir(sid)
@@ -482,6 +672,9 @@ def resume_session(sid: str, *, mode: str = "mic", local_only: bool | None = Non
     if local_only is not None:
         meta["local_only"] = bool(local_only)
     meta["status"] = "recording"
+    meta["transcribe"] = bool(transcribe)
+    meta["chan_end"] = {}
+    meta["run_start"] = float(meta.get("duration") or 0.0)  # 续录的片各声道都从现在的总时长接着排
     _save_meta(sdir, meta)
     _ACTIVE_ID = sid
     _CHUNKS_SEQ[sid] = _next_chunk_seq(sdir)
@@ -515,6 +708,7 @@ async def stop_session(sid: str) -> dict:
             _write_transcript_md(sdir, cur)
             _index_session(cur)
             events.publish("heard_stopped", {"id": sid, "audio_file": cur.get("audio_file") or ""})
+            start_backfill(sid)  # 转写关过的那几段，停了以后补上
         except Exception:  # noqa: BLE001
             events.publish("heard_stopped", {"id": sid})
 
@@ -540,6 +734,7 @@ async def summarize_session_async(sid: str, *, local_only: bool | None = None) -
     if key not in _FINISHING_TASKS or _FINISHING_TASKS[key].done():
         async def _bg() -> None:
             try:
+                await wait_backfill(sid)
                 cur = _load_meta(sdir)
                 # 以前只在还没合并过时合并：续录过的场次，后来录的部分永远进不了录音文件
                 if not cur.get("audio_file") or _audio_stale(sdir, cur):
@@ -586,6 +781,8 @@ async def finish_session(sid: str, *, local_only: bool | None = None) -> dict:
         _ACTIVE_ID = ""
         events.publish("heard_state", {"active": False, "id": sid})
 
+    await wait_backfill(sid)
+    meta = _load_meta(sdir)
     merged = await _merge_chunks(sdir)
     if merged:
         meta["audio_file"] = merged
@@ -654,7 +851,7 @@ async def import_media(raw: bytes, filename: str, *, title: str = "", local_only
     """导入已有录音或视频文件，一键转写并整理纪要入库。"""
     ext = Path(filename or "audio.m4a").suffix or ".m4a"
     clean_title = (title or "").strip() or Path(filename or "导入录音").stem
-    meta = start_session(clean_title, mode="mic", local_only=local_only)
+    meta = start_session(clean_title, mode="mic", local_only=local_only, transcribe=True)
     sid = meta["id"]
     global _ACTIVE_ID
     _ACTIVE_ID = ""  # 导入是离线任务，不占实时听写状态

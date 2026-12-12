@@ -9,6 +9,8 @@ export type View = "chat" | "studio" | "records" | "heard" | "members" | "memory
 interface Props {
   view: View;
   waiting: number;
+  /** 别的页面也看得到的进行中状态：几个项目在干活、几个等你确认、是不是在录音 */
+  busy: { working: number; confirm: number; listening: boolean };
   settings: Settings | null;
   onView: (v: View) => void;
   onSettings: () => void;
@@ -22,14 +24,20 @@ const GROUPS: [View, string, ArtName, string, string?][][] = [
   [["members", "team", "team", "队员"], ["skills", "skill", "skill", "技能"], ["connectors", "plug", "plug", "连接器"], ["memory", "brain", "memory", "记忆"]],
 ];
 
-export function Side({ view, waiting, settings, onView, onSettings }: Props) {
+export function Side({ view, waiting, busy, settings, onView, onSettings }: Props) {
   const st = settings?.status;
+  const projNote = busy.confirm > 0 ? `${busy.confirm} 个项目等你确认` : busy.working > 0 ? `${busy.working} 个项目在干活` : "";
+  const note = (v: View) => (v === "studio" ? projNote : v === "heard" && busy.listening ? "正在录音" : "");
   const btn = ([v, ic, art, label, key]: [View, string, ArtName, string, string?]) => (
-    <button key={v} className={`nb ${view === v ? "on" : ""}`} onClick={() => onView(v)} title={key ? `${label} ${key}` : label} aria-label={label}>
+    <button key={v} className={`nb ${view === v ? "on" : ""}`} onClick={() => onView(v)}
+      title={[key ? `${label} ${key}` : label, note(v)].filter(Boolean).join(" · ")} aria-label={label}>
       <Icon name={ic} />
       <Art name={art} size={26} />
       <span className="nbl">{label}</span>
       {v === "chat" && waiting > 0 && <span className="badge">{waiting}</span>}
+      {v === "studio" && busy.confirm > 0 && <span className="badge">{busy.confirm}</span>}
+      {v === "studio" && !busy.confirm && busy.working > 0 && <span className="badge work">{busy.working}</span>}
+      {v === "heard" && busy.listening && <span className="rec-dot" />}
     </button>
   );
   return (

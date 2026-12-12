@@ -72,6 +72,7 @@ async def api_heard_start(body: dict | None = None):
         str(b.get("title") or ""),
         mode=mode,
         local_only=bool(b.get("local_only")),
+        transcribe=b.get("transcribe") is not False,
     )
     if use_mic_backend:
         ok_mic, why_mic = await mic_audio.start_capture(sess["id"], device_index=mic_device)
@@ -133,6 +134,45 @@ async def api_heard_mark(sid: str, body: dict | None = None):
     return {"ok": cue is not None, "cue": cue}
 
 
+@router.post("/api/heard/{sid}/transcribe")
+async def api_heard_transcribe(sid: str, body: dict | None = None):
+    """会中开关转写：关掉照样录音，打开时后台补上关着期间的"""
+    from .. import heard
+    try:
+        meta = await heard.set_transcribe(sid, bool((body or {}).get("on")))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "on": meta["transcribe"], "pending": len(meta.get("pending") or [])}
+
+
+@router.post("/api/heard/{sid}/notes")
+async def api_heard_note_add(sid: str, body: dict | None = None):
+    from .. import heard
+    b = body or {}
+    try:
+        return await heard.add_note(sid, str(b.get("text") or ""), at=b.get("at"))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
+@router.put("/api/heard/{sid}/notes/{nid}")
+async def api_heard_note_edit(sid: str, nid: str, body: dict | None = None):
+    from .. import heard
+    try:
+        return await heard.edit_note(sid, nid, str((body or {}).get("text") or ""))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
+@router.delete("/api/heard/{sid}/notes/{nid}")
+async def api_heard_note_del(sid: str, nid: str):
+    from .. import heard
+    try:
+        return await heard.edit_note(sid, nid, "")
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
 @router.post("/api/heard/{sid}/resume")
 async def api_heard_resume(sid: str, body: dict | None = None):
     """在已有听写记录上继续录音，续接时间轴与音频切片。"""
@@ -144,7 +184,7 @@ async def api_heard_resume(sid: str, body: dict | None = None):
     mic_device = str(b.get("mic_device") or "default")
     use_mic_backend = bool(b.get("mic_backend")) and mode in ("mic", "both")
     try:
-        sess = heard.resume_session(sid, mode=mode, local_only=b.get("local_only"))
+        sess = heard.resume_session(sid, mode=mode, local_only=b.get("local_only"), transcribe=b.get("transcribe") is not False)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, str(e)) from e
 

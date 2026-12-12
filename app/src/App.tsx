@@ -199,6 +199,11 @@ export function App() {
   }
 
   const waiting = elsewhereN + state.approvals.length + state.decisions.filter((d) => d.status === "pending_confirm").length;
+  const busy = {
+    working: (state.projects || []).filter((x) => x.run_status === "working").length,
+    confirm: (state.projects || []).filter((x) => x.run_status === "confirm").length,
+    listening: Boolean(state.heard_active),
+  };
   const toggleRail = () => {
     localStorage.setItem("yip.rail", railOpen ? "0" : "1");
     setRailOpen(!railOpen);
@@ -256,7 +261,7 @@ export function App() {
 
   return (
     <div className={`win ${showWideRight ? "doc" : showRail ? "" : "wide"} ${resizing ? "resizing" : ""}`} style={{ gridTemplateColumns: winCols }}>
-      <Side view={view === "studio" && goalPage ? "automations" : view} waiting={waiting} settings={settings}
+      <Side view={view === "studio" && goalPage ? "automations" : view} waiting={waiting} busy={busy} settings={settings}
         onView={(v) => {
           if (v === "studio" && view === "studio") emit("yip:studio-home");
           setView(v);

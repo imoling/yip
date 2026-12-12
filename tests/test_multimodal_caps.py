@@ -145,7 +145,7 @@ def test_voice_policy_rules(isolated):
 
 @pytest.mark.asyncio
 async def test_heard_live_echo_filter_recovery_and_search(isolated, monkeypatch):
-    sess = heard.start_session("周一例会", mode="both")
+    sess = heard.start_session("周一例会", mode="both", transcribe=True)
     sid = sess["id"]
 
     # 1. 系统声音通道录到对方一句话

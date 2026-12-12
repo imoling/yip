@@ -69,7 +69,9 @@ def test_full_flow_mixed_stop_resume_summarize(fresh_db, tmp_path, monkeypatch):
     settings.save({"yip": {"workspace": str(tmp_path / "ws")}})
 
     async def fake_hear(cap, **k):  # 不真跑 SenseVoice：每片给一句话，时长按文件算
-        return {"segments": [{"start": 0.1, "end": 1.0, "text": "测试一句"}], "duration": _dur(k["audio"])}
+        # 两个声道按真实时间并排，同一时刻说同一句会被当成外放回声滤掉，所以两边给不同的话
+        text = "对方说一句" if "_system" in k["audio"].name else "测试一句"
+        return {"segments": [{"start": 0.1, "end": 1.0, "text": text}], "duration": _dur(k["audio"])}
     monkeypatch.setattr(caps, "run", fake_hear)
 
     async def no_sum(meta, local_only):

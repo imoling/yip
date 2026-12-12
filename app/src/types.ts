@@ -204,6 +204,8 @@ export interface ProjectInfo extends ProjectSummary {
   context_inited?: boolean;
   evolved_count?: number;
   primary_file?: string;
+  /** 项目里网页预览的路径前缀 /site/<签名>/<项目>，相对引用的脚本能加载 */
+  site?: string;
   solution?: SolutionAssets;
   recommended_squad: string[];
   suggestions: ProjectSuggestion[];
@@ -373,6 +375,8 @@ export interface AppState {
   avatar?: string;
   goals?: Goal[];
   projects?: ProjectSummary[];
+  /** 「听得到」正在录音：左侧导航亮红点 */
+  heard_active?: boolean;
   resident_ctx?: ResidentCtx | null;
 }
 

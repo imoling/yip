@@ -398,6 +398,22 @@ async def project_office_preview(path: str, rel: str):
     return HTMLResponse(out, headers={"Cache-Control": "no-store"})
 
 
+@router.get("/site/{tok}/{enc}/{rel:path}")
+async def project_site_file(tok: str, enc: str, rel: str):
+    """项目里的网页在右栏原样跑：路径放进 URL，相对引用的 js、css、图片都能加载；只给登记过的项目文件夹里的文件。"""
+    try:
+        root = project.site_root(tok, enc)
+        f = project.safe_file(root, rel)
+    except PermissionError as e:
+        raise HTTPException(401, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    if not f.is_file():
+        _404("文件")
+    return FileResponse(f, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                                    "X-Content-Type-Options": "nosniff"})
+
+
 @router.get("/api/projects/raw")
 async def project_raw_file(path: str, rel: str, request: Request):
     """流式读取目录内图片、PDF、HTML、音视频，原生支持 HTTP Range 分段拖动。"""

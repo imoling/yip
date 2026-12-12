@@ -1,7 +1,7 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 // 工作台右侧核心文件预览/编辑画布（源码、富文本 Markdown、Office、PDF、音视频审片与批注联动）。
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, rawUrl } from "../../api";
+import { api, BASE, rawUrl } from "../../api";
 import { on } from "../../bus";
 import type { PipelineDraft, ProjectInfo, TreeNode } from "../../types";
 import { size } from "../../util";
@@ -339,7 +339,9 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
     return <div className="fbody fimg"><img src={`${rawSrc}&t=${fsTick}`} alt={rel} /></div>;
   }
   if (isWeb) {
-    return <iframe className="fview" src={rawSrc} title={rel} sandbox="allow-scripts allow-same-origin allow-forms" />;
+    // 走 /site/ 路径而不是 ?rel= 查询参数：页面里 <script src="engine.js"> 这类相对引用才找得到
+    const siteSrc = project.site ? `${BASE}${project.site}/${rel.split("/").map(encodeURIComponent).join("/")}` : rawSrc;
+    return <iframe className="fview" src={siteSrc} title={rel} sandbox="allow-scripts allow-same-origin allow-forms" />;
   }
   const openAnnCount = anns.filter((x) => x.status === "open").length;
   const fallbackSend = async (prompt: string) => {

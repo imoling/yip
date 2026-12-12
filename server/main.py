@@ -888,6 +888,7 @@ async def state(project_path: str = ""):
         "goals": goals.listing("active"),
         "connectors": sum(1 for c in t_mcp.load().values() if c.get("enabled", True)),
         "projects": await asyncio.to_thread(project.list_projects, 12),
+        "heard_active": bool(__import__("server.heard", fromlist=["active_session"]).active_session()),
         "resident_ctx": (lambda: __import__("server.resident", fromlist=["context_status"]).context_status(pp))() if pp else None,
     }
 

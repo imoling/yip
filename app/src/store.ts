@@ -74,6 +74,7 @@ export function useData(ready: boolean, onBrowser?: () => void) {
     if (!ready) return;
     reload().catch(() => {});
     let timer: number | undefined;
+    let projTimer: number | undefined;
     let wantFull = false;
     let lastFull = Date.now();
     let disconnected = false;
@@ -99,13 +100,12 @@ export function useData(ready: boolean, onBrowser?: () => void) {
           emit("yip:activity", msg.data || {});
           return;
         }
-        if (msg?.type === "heard_state") {
+        if (msg?.type === "heard_state") {  // 不 return：落到下面防抖重拉，左侧导航的录音红点跟着变
           const on = Boolean(msg.data?.active);
           emit("yip:activity", on ? { kind: "listen", text: "正在听会…" } : { kind: "" });
           emit("yip:heard", msg);
-          return;
         }
-        if (typeof msg?.type === "string" && msg.type.startsWith("heard_")) {
+        if (typeof msg?.type === "string" && msg.type.startsWith("heard_") && msg.type !== "heard_state") {
           emit("yip:heard", msg);
           return;
         }
@@ -165,7 +165,11 @@ export function useData(ready: boolean, onBrowser?: () => void) {
         }
         if (msg?.type === "task" && msg.data?.project_path) {
           setFsTick((n) => n + 1);
-          return; // 项目内任务进度只刷工作台，避免重复重拉全局 /api/state
+          // 项目进度刷工作台；全局 /api/state 最多 1.5 秒拉一次，左侧导航「项目」的在干活数跟得上又不刷屏
+          if (projTimer === undefined) {
+            projTimer = window.setTimeout(() => { projTimer = undefined; reload(false).catch(() => {}); }, 1500);
+          }
+          return;
         }
         if (msg?.type === "task" || msg?.type === "event" || msg?.type === "decision" || msg?.type === "approval" || msg?.type === "artifact") {
           setFsTick((n) => n + 1);
@@ -184,6 +188,7 @@ export function useData(ready: boolean, onBrowser?: () => void) {
     return () => {
       es.close();
       window.clearTimeout(timer);
+      window.clearTimeout(projTimer);
     };
   }, [ready, reload, onBrowser]);
 

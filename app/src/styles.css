@@ -263,6 +263,19 @@ select {
   place-items: center;
   padding: 0 4px;
 }
+.nb .badge.work {
+  background: var(--accent);
+}
+.nb .rec-dot {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 0 2px var(--side);
+}
 .sep {
   width: 32px;
   height: 0.5px;
@@ -8149,3 +8162,49 @@ button.pl-f:hover { color: var(--accent); }
 .md img { max-width: 100%; height: auto; }
 .st-msgs, .st-stream-inner { min-width: 0; }
 .st-stream { overflow-x: hidden; }
+
+/* 听到的：逐字稿左、笔记右；窄了上下排 */
+.heard-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 10px;
+  align-items: start;
+}
+.heard-notes {
+  position: sticky;
+  top: 0;
+  align-content: start;
+}
+.heard-note-in {
+  width: 100%;
+  resize: vertical;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.heard-note {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: 6px;
+  align-items: baseline;
+  padding: 3px 4px;
+  border-radius: 6px;
+}
+.heard-note:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+.heard-note-tx {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  color: var(--ink);
+  line-height: 1.55;
+  cursor: text;
+  white-space: pre-wrap;
+}
+@media (max-width: 860px) {
+  .heard-body { grid-template-columns: minmax(0, 1fr); }
+  .heard-notes { position: static; order: -1; }
+}

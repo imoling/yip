@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import os
 from pathlib import Path
 
@@ -29,6 +32,33 @@ TEXT_EDIT_EXT = WRITING_EXT | CODE_EXT | {".json", ".yaml", ".yml", ".toml", ".x
 
 ACTIVE_WRITES: dict[str, dict] = {}
 _WATCHED: dict[str, dict[str, float]] = {}
+
+
+def site_token(key: str) -> str:
+    """项目网页预览的只读签名：放进路径里，不把全局 SA_API_TOKEN 带进页面地址和 Referer。"""
+    tok = os.environ.get("SA_API_TOKEN", "")
+    if not tok:
+        return "-"
+    return hmac.new(tok.encode("utf-8"), f"site:{key}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def site_base(key: str) -> str:
+    """项目网页预览的路径前缀 /site/<签名>/<项目>：页面里相对引用的脚本、样式、图片照原样加载。"""
+    enc = base64.urlsafe_b64encode(key.encode("utf-8")).decode("ascii").rstrip("=")
+    return f"/site/{site_token(key)}/{enc}"
+
+
+def site_root(tok: str, enc: str) -> Path:
+    """从预览路径认回项目文件夹：签名对、而且是登记过的项目才给，别的文件夹一律不认。"""
+    try:
+        key = base64.urlsafe_b64decode(enc + "=" * (-len(enc) % 4)).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as e:
+        raise ValueError("预览地址不对") from e
+    if not hmac.compare_digest(tok.encode(), site_token(key).encode()):
+        raise PermissionError("预览签名不对")
+    if not db.q1("SELECT 1 FROM projects WHERE path=?", (key,)):
+        raise ValueError("不是登记过的项目")
+    return resolve_project(key)
 
 
 def resolve_project(raw_path: str) -> Path:
