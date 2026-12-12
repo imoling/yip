@@ -173,6 +173,27 @@ async def api_heard_note_del(sid: str, nid: str):
         raise HTTPException(400, str(e)) from e
 
 
+@router.post("/api/heard/{sid}/ask")
+async def api_heard_ask(sid: str, body: dict | None = None):
+    """会议助手：按到目前为止的逐字稿和笔记回答；先返回「正在想」，答好推 heard_qa"""
+    from .. import heard_assist
+    b = body or {}
+    try:
+        return await heard_assist.ask(sid, str(b.get("question") or ""), at=b.get("at"))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+
+
+@router.delete("/api/heard/{sid}/qa/{qid}")
+async def api_heard_qa_del(sid: str, qid: str):
+    from .. import heard_assist
+    try:
+        await heard_assist.delete(sid, qid)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
+
+
 @router.post("/api/heard/{sid}/resume")
 async def api_heard_resume(sid: str, body: dict | None = None):
     """在已有听写记录上继续录音，续接时间轴与音频切片。"""

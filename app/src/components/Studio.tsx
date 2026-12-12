@@ -2,6 +2,7 @@
 // 目录工作台（v10 定稿）：
 // 左栏「项目切换 + 单色文件树」· 中间 C 位「小队调度与对话执行流」· 右栏「按需展开的多页签辅栏工作台（文件/终端/原型/上下文）」。
 // 同时内置项目上下文自动抽取（/init）与执行后自演进沉淀（Self-Improving）。
+import { JumpToLatest, useStickToBottom } from "../stickToBottom";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { emit, on } from "../bus";
@@ -125,8 +126,7 @@ export function Studio(p: Props) {
   }, [loadGoals]);
   useEffect(() => { loadGoals(); }, [loadGoals, curPath, projState.messages.length]);
   const composer = useRef<ComposerHandle>(null);
-  const chatBox = useRef<HTMLDivElement>(null);
-  const stickRef = useRef(true);
+  const chatStick = useStickToBottom(curPath, projState.messages.length);
 
   const loadState = useCallback(async (dirPath: string) => {
     if (!dirPath) return;
@@ -616,7 +616,6 @@ export function Studio(p: Props) {
     setProjectViewCache(curPath, { project, tree, files: flatFiles, state: projState });
   }, [curPath, project, tree, flatFiles, projState]);
 
-  const liveCount = projState.jobs.filter((j) => isLive(j)).length;
   // 代码工程：右栏已开「全部没提交的改动」时由 ChangesPane 同步回填 dirty，避免重复请求同一接口
   const isCode = project?.kind === "code";
   const changesPaneHandlesDirty = rightOpen && wbTab === "changes" && !changeTask;
@@ -635,10 +634,10 @@ export function Studio(p: Props) {
     return () => window.clearTimeout(t);
   }, [curPath, isCode, p.fileTick, changesPaneHandlesDirty]);
 
+  // 自己刚说了话：不管翻到哪儿都回到最新，看得到回话
   useEffect(() => {
-    const el = chatBox.current;
-    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
-  }, [projState.messages.length, pending, liveCount, p.fsTick]);
+    if (pending) chatStick.jump();
+  }, [pending]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function startDrag(kind: "left" | "right", startEvent: React.MouseEvent) {
     startEvent.preventDefault();
@@ -1233,14 +1232,8 @@ export function Studio(p: Props) {
           />
         ) : (
           <>
-            <div
-              className="st-stream"
-              ref={chatBox}
-              onScroll={(e) => {
-                const el = e.currentTarget;
-                stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
-              }}
-            >
+            <div className="stick-wrap">
+            <div className="st-stream" ref={chatStick.ref} onScroll={chatStick.onScroll}>
               <div className="st-stream-inner">
                 {banner && (
                   <div className="st-banner">
@@ -1291,6 +1284,8 @@ export function Studio(p: Props) {
                   </div>
                 )}
               </div>
+            </div>
+            <JumpToLatest away={chatStick.away} fresh={chatStick.fresh} unit="条" onJump={chatStick.jump} />
             </div>
 
             <div className="st-composer-wrap">

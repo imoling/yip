@@ -80,7 +80,10 @@ def _save_meta(sdir: Path, meta: dict) -> None:
 
 
 def _fmt_ts(sec: float) -> str:
+    """一小时以内 mm:ss，过了 h:mm:ss；会议助手引用的时间点和界面显示一致"""
     s = max(0, int(sec))
+    if s >= 3600:
+        return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
     return f"{s // 60:02d}:{s % 60:02d}"
 
 
@@ -557,6 +560,17 @@ SUMMARY_PROMPT = """把下面的会议/录音逐字稿整理成结构化纪要�
 {transcript}"""
 
 
+def local_override(local_only: bool) -> tuple[dict | None, str]:
+    """勾了「只在本机」就只用本机 Ollama：返回（模型覆盖，用不了的原因）"""
+    if not local_only:
+        return None, ""
+    from .caps import local_models
+    ol = local_models.ollama_status()
+    if not (ol["running"] and ol["models"]):
+        return None, "已勾选「仅本机整理」，但 Ollama 未启动或未拉取模型"
+    return {"provider": "ollama", "base_url": "http://localhost:11434/v1", "api_key": "", "model": ol["models"][0]}, ""
+
+
 async def _summarize(meta: dict, local_only: bool) -> dict:
     cues = meta.get("cues") or []
     if not cues and not meta.get("notes"):
@@ -566,16 +580,9 @@ async def _summarize(meta: dict, local_only: bool) -> dict:
     # 主人会中自己记的是他认为要紧的：纪要优先覆盖，逐字稿里对应时间点附近的话用来补全细节
     notes_block = ("主人会中记的笔记（这些是重点，纪要必须覆盖，对照逐字稿同一时间点补全细节）：\n" + "\n".join(note_lines) + "\n\n") if note_lines else ""
 
-    override = None
-    if local_only:
-        from .caps import local_models
-        ol = local_models.ollama_status()
-        if not (ol["running"] and ol["models"]):
-            return {
-                "summary": "已勾选「仅本机整理」，但 Ollama 未启动或未拉取模型，已保留完整逐字稿。",
-                "decisions": [], "todos": [], "followups": [],
-            }
-        override = {"provider": "ollama", "base_url": "http://localhost:11434/v1", "api_key": "", "model": ol["models"][0]}
+    override, why = local_override(local_only)
+    if why:
+        return {"summary": f"{why}，已保留完整逐字稿。", "decisions": [], "todos": [], "followups": []}
 
     if not override and not llm.configured():
         # 无模型兜底：直接摘录标黄句和前几句
@@ -991,6 +998,8 @@ def list_sessions(limit: int = 50) -> list[dict]:
             "speakers_count": len(speakers),
             "summary": m.get("summary") or "",
             "todos_count": len(m.get("todos") or []),
+            "cues_count": len(m.get("cues") or []),
+            "notes_count": len(m.get("notes") or []),
             "folder": m.get("folder") or sub.name,
         })
     out.sort(key=lambda x: x["created_at"], reverse=True)

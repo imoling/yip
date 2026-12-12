@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>听到的 · 改版设计稿</title>
+<style>
+:root {
+  --win: #fbfaf8; --side: #f1efea; --card: #fff; --ink: #1d1d1f; --ink2: #3a3a3c; --muted: #86868b; --faint: #b9b8b4;
+  --line: rgba(0,0,0,.07); --accent: #2f7d5b; --amber: #c48a1b; --danger: #c0392b;
+  --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 14px rgba(0,0,0,.05);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font: 13px/1.5 -apple-system, "PingFang SC", sans-serif; color: var(--ink); background: #e9e6df; padding: 32px; }
+h1.doc { font-size: 20px; margin-bottom: 6px; }
+p.doc { color: var(--ink2); max-width: 900px; margin-bottom: 28px; }
+.frame-t { font-size: 15px; font-weight: 600; margin: 28px 0 4px; }
+.frame-d { color: var(--ink2); margin-bottom: 10px; max-width: 900px; }
+.win { width: 1080px; height: 660px; background: var(--win); border-radius: 12px; box-shadow: 0 20px 50px rgba(0,0,0,.12); display: flex; overflow: hidden; }
+.side { width: 72px; background: var(--side); display: flex; flex-direction: column; align-items: center; gap: 14px; padding-top: 18px; color: var(--muted); font-size: 11px; }
+.side .nb { width: 52px; height: 46px; border-radius: 10px; display: grid; place-items: center; position: relative; }
+.side .nb.on { background: #fff; color: var(--accent); box-shadow: var(--shadow); }
+.side .dot { position: absolute; top: 6px; right: 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+.main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.ph { height: 54px; display: flex; align-items: center; gap: 10px; padding: 0 22px; }
+.ph h2 { font-size: 17px; }
+.sp { flex: 1; }
+.btn { border: 0; border-radius: 8px; padding: 6px 12px; font: inherit; font-size: 12.5px; background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); white-space: nowrap; }
+.btn.p { background: var(--accent); color: #fff; }
+.btn.rec { background: var(--danger); color: #fff; }
+.btn.ghost { background: transparent; color: var(--ink2); }
+.search { flex: 1; max-width: 420px; background: #fff; border-radius: 8px; padding: 6px 12px; color: var(--faint); box-shadow: inset 0 0 0 1px var(--line); }
+.pb { flex: 1; padding: 0 22px 22px; overflow: hidden; }
+.live { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 10px; background: color-mix(in srgb, var(--danger) 7%, #fff); margin-bottom: 14px; }
+.ldot { width: 9px; height: 9px; border-radius: 50%; background: var(--danger); }
+.mono { font-family: "SF Mono", Menlo, monospace; }
+.wave { letter-spacing: 1px; color: color-mix(in srgb, var(--danger) 70%, #fff); }
+.grp { color: var(--muted); font-size: 12px; margin: 14px 0 6px; }
+.row { display: grid; grid-template-columns: 1fr 120px 90px; gap: 14px; align-items: center; padding: 10px 14px; border-radius: 10px; background: #fff; box-shadow: var(--shadow); margin-bottom: 6px; }
+.row b { display: block; }
+.row .s { color: var(--ink2); font-size: 12.5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.row .m { color: var(--muted); font-size: 12px; text-align: right; }
+.tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 5px; margin-left: 6px; vertical-align: 1px; }
+.tag.todo { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+.tag.wait { background: color-mix(in srgb, var(--amber) 14%, transparent); color: var(--amber); }
+.pop { position: absolute; right: 22px; top: 50px; width: 300px; background: #fff; border-radius: 12px; box-shadow: 0 12px 32px rgba(0,0,0,.14); padding: 14px; display: grid; gap: 10px; }
+.field { background: var(--win); border-radius: 8px; padding: 7px 10px; color: var(--ink2); box-shadow: inset 0 0 0 1px var(--line); }
+.chk { display: flex; align-items: center; gap: 6px; color: var(--ink2); }
+.box { width: 13px; height: 13px; border-radius: 3px; background: var(--accent); }
+.two { display: grid; grid-template-columns: minmax(0,1fr) 320px; gap: 14px; height: 100%; }
+.card { background: #fff; border-radius: 12px; box-shadow: var(--shadow); padding: 12px 14px; display: flex; flex-direction: column; min-height: 0; }
+.card-h { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.cue { display: grid; grid-template-columns: 46px 1fr; gap: 8px; padding: 4px 6px; border-radius: 6px; }
+.cue .t { color: var(--faint); font-size: 11.5px; padding-top: 2px; }
+.cue .w { color: var(--muted); font-size: 12px; margin-right: 6px; }
+.cue.now { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.cue.note-hit { box-shadow: inset 3px 0 0 var(--amber); }
+.feed { flex: 1; display: grid; gap: 8px; align-content: start; overflow: hidden; }
+.it { display: grid; grid-template-columns: 40px 1fr; gap: 6px; }
+.it .t { color: var(--faint); font-size: 11.5px; padding-top: 2px; }
+.it.q .body { background: color-mix(in srgb, var(--accent) 8%, #fff); border-radius: 8px; padding: 7px 9px; }
+.it.q .ask { color: var(--muted); font-size: 12px; margin-bottom: 3px; }
+.ref { color: var(--accent); font-size: 12px; }
+.in { margin-top: 8px; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--line); padding: 8px 10px; color: var(--faint); }
+.in .mode { display: flex; gap: 4px; margin-bottom: 6px; }
+.seg { font-size: 12px; padding: 2px 8px; border-radius: 6px; color: var(--ink2); }
+.seg.on { background: var(--ink); color: #fff; }
+.hint { font-size: 11.5px; color: var(--faint); margin-top: 4px; }
+.sum p { color: var(--ink2); margin-bottom: 6px; }
+.sum ul { margin-left: 18px; color: var(--ink2); }
+.tabs { display: flex; gap: 16px; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
+.tab { padding: 6px 0; color: var(--muted); }
+.tab.on { color: var(--ink); box-shadow: inset 0 -2px 0 var(--ink); }
+.player { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 10px; background: color-mix(in srgb, var(--ink) 4%, #fff); margin-top: 8px; }
+.bar { flex: 1; height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--ink) 10%, transparent); position: relative; }
+.bar i { position: absolute; left: 0; top: 0; bottom: 0; width: 34%; background: var(--accent); border-radius: 2px; }
+.bar b { position: absolute; top: -3px; width: 2px; height: 10px; background: var(--amber); }
+.menu { position: absolute; right: 22px; top: 48px; width: 190px; background: #fff; border-radius: 10px; box-shadow: 0 12px 32px rgba(0,0,0,.14); padding: 6px; }
+.menu div { padding: 6px 10px; border-radius: 6px; color: var(--ink2); }
+.menu div.d { color: var(--danger); }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+.rel { position: relative; }
+ol.chg { margin: 8px 0 0 20px; color: var(--ink2); max-width: 900px; }
+ol.chg li { margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<h1 class="doc">听到的 · 改版设计稿</h1>
+<p class="doc">现在的问题是每一层都把能做的事全摆出来：列表顶上是录音控制台，详情页从上到下是文件按钮、录音来源、播放器、纪要、逐字稿五层，复制按钮散在四处。改版按「找会议、开会、会后看」三种时刻分开，每个时刻只露出这一刻要做的事，其余收进菜单。</p>
+
+<div class="frame-t">一、列表：找一场会，或者开一场</div>
+<div class="frame-d">顶栏只有搜索、导入和「开始录音」。主题、录音来源、边录边转写放在点开始录音后弹出的小卡里，默认用上次的设置，直接回车就开录。列表按今天、本周、更早分组，一行只有标题、一句纪要、时长和日期，删除放进右键和详情页菜单。</div>
+<div class="win rel">
+  <div class="side"><div class="nb">对话</div><div class="nb">项目</div><div class="nb on">听到的<span class="dot"></span></div><div class="nb">队员</div></div>
+  <div class="main">
+    <div class="ph"><h2>听到的</h2><span class="sp"></span><div class="search">搜会议、人名、数字</div><button class="btn ghost">导入</button><button class="btn p">● 开始录音</button></div>
+    <div class="pb">
+      <div class="live"><span class="ldot"></span><b>产品周会</b><span class="mono">23:41</span><span class="wave">▁▃▅▂▆▃▁▄▂</span><span style="color:var(--muted)">已记 3 条笔记</span><span class="sp"></span><button class="btn">回到会议</button><button class="btn rec">■ 停止</button></div>
+      <div class="grp">今天</div>
+      <div class="row"><div><b>客户需求沟通 <span class="tag todo">3 件待办</span></b><div class="s">确认二期上线时间为 3 月底，预算按 120 万报，老王周五前交方案</div></div><div class="m">48 分钟 · 4 人</div><div class="m">10:02</div></div>
+      <div class="row"><div><b>架构评审 <span class="tag wait">未整理</span></b><div class="s">12 条笔记，逐字稿 1,204 句</div></div><div class="m">1 小时 12 分</div><div class="m">08:30</div></div>
+      <div class="grp">本周</div>
+      <div class="row"><div><b>周一例会</b><div class="s">本周重点是交付验收，两个项目延期一周</div></div><div class="m">35 分钟 · 6 人</div><div class="m">12-08</div></div>
+      <div class="row"><div><b>访谈：某央企信息中心</b><div class="s">对数字员工最在意的是数据不出域和审计留痕</div></div><div class="m">52 分钟 · 2 人</div><div class="m">12-07</div></div>
+    </div>
+  </div>
+  <div class="pop" style="top:50px">
+    <b>开始录音</b>
+    <div class="field">会议主题（可不填）</div>
+    <div class="field">麦克风 + 系统声音 ▾</div>
+    <label class="chk"><span class="box"></span>边录边转写</label>
+    <button class="btn p">● 开始 ⏎</button>
+  </div>
+</div>
+
+<div class="frame-t">二、会中：看字幕、记笔记、问助手</div>
+<div class="frame-d">顶部一条状态栏：计时、波形、来源、暂停转写、停止。左边是逐字稿，新句子自动滚到底，往上翻就停止自动滚。右边「手记」把笔记和问答按会议时间排成一条，底下一个输入框：回车记一笔，⌘ 回车问助手（也可以点切换）。助手的回答里时间点可以点，左边逐字稿跳到那一句并高亮。</div>
+<div class="win rel">
+  <div class="side"><div class="nb">对话</div><div class="nb">项目</div><div class="nb on">听到的<span class="dot"></span></div><div class="nb">队员</div></div>
+  <div class="main">
+    <div class="ph"><span style="color:var(--muted)">← 听到的</span><h2>产品周会</h2><span class="sp"></span></div>
+    <div class="pb">
+      <div class="live"><span class="ldot"></span><span class="mono">23:41</span><span class="wave">▁▃▅▂▆▃▁▄▂</span><span style="color:var(--muted)">麦克风 + 系统声音</span><span class="sp"></span><button class="btn">暂停转写</button><button class="btn rec">■ 停止</button></div>
+      <div class="two" style="height:520px">
+        <div class="card">
+          <div class="card-h"><b>逐字稿</b></div>
+          <div class="cue"><span class="t mono">21:02</span><div><span class="w">对方</span>二期我们希望三月底能上线，最晚不能过四月中。</div></div>
+          <div class="cue note-hit"><span class="t mono">21:40</span><div><span class="w">对方</span>预算这边按 120 万报，里面包含一年的运维。</div></div>
+          <div class="cue"><span class="t mono">22:15</span><div><span class="w">我</span>运维是按人天算还是按年包？</div></div>
+          <div class="cue now"><span class="t mono">22:31</span><div><span class="w">对方</span>年包，人天的话我们财务那边不好走流程。</div></div>
+          <div class="cue"><span class="t mono">23:20</span><div><span class="w">对方</span>另外数据必须留在我们机房，这个是硬要求。</div></div>
+        </div>
+        <div class="card">
+          <div class="card-h"><b>手记</b><span style="color:var(--muted)">4</span></div>
+          <div class="feed">
+            <div class="it"><span class="t mono">21:41</span><div>预算 120 万含一年运维</div></div>
+            <div class="it q"><span class="t mono">22:40</span><div class="body"><div class="ask">运维是怎么计费的？</div>按年包计，对方说人天方式财务流程走不了 <span class="ref">[22:31]</span>。</div></div>
+            <div class="it"><span class="t mono">23:22</span><div>数据不出机房，私有化部署</div></div>
+            <div class="it q"><span class="t mono">23:35</span><div class="body"><div class="ask">他问交付周期，我怎么回？</div>可以说：「按三月底上线倒排，二月中给到可演示的版本，四月中前留两周验收余量。」依据是对方要求三月底上线 <span class="ref">[21:02]</span>。</div></div>
+          </div>
+          <div class="in"><div class="mode"><span class="seg on">记一笔</span><span class="seg">问助手</span></div>想到什么写下来…<div class="hint">⏎ 记一笔　⌘⏎ 问助手</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="frame-t">三、会后：先看纪要，再按需回听</div>
+<div class="frame-d">标题下一行是日期、时长、人数。右上只有一个主按钮：没整理时是「整理纪要」，整理过是「复制纪要」；访达打开、各种复制、继续录音、只在本机整理、删除都进「…」菜单。左边用页签切「纪要 / 逐字稿」，播放器贴在左栏底部，进度条上用小竖线标出笔记的位置。右边手记照常能问，问的是整场会。</div>
+<div class="win rel">
+  <div class="side"><div class="nb">对话</div><div class="nb">项目</div><div class="nb on">听到的</div><div class="nb">队员</div></div>
+  <div class="main">
+    <div class="ph"><span style="color:var(--muted)">← 听到的</span><h2>客户需求沟通</h2><span style="color:var(--muted)">今天 10:02 · 48 分钟 · 4 人</span><span class="sp"></span><button class="btn">复制纪要</button><button class="btn ghost">…</button></div>
+    <div class="pb">
+      <div class="two" style="height:580px">
+        <div class="card">
+          <div class="tabs"><span class="tab on">纪要</span><span class="tab">逐字稿 1,204 句</span></div>
+          <div class="sum" style="flex:1">
+            <p>二期目标三月底上线，预算按 120 万报（含一年运维，按年包计）。数据必须留在客户机房。</p>
+            <b style="font-size:12.5px">决定</b>
+            <ul><li>报价 120 万，运维按年包 <span class="ref">[21:40]</span></li><li>私有化部署，数据不出机房 <span class="ref">[23:20]</span></li></ul>
+            <b style="font-size:12.5px;display:block;margin-top:8px">待办</b>
+            <ul><li>老王：周五前交方案</li><li>我：下周一前确认机房条件</li></ul>
+          </div>
+          <div class="player"><span>▶</span><span class="mono" style="color:var(--muted)">16:20</span><div class="bar"><i></i><b style="left:44%"></b><b style="left:48%"></b><b style="left:62%"></b></div><span class="mono" style="color:var(--muted)">48:05</span><span style="color:var(--muted)">1×</span></div>
+        </div>
+        <div class="card">
+          <div class="card-h"><b>手记</b><span style="color:var(--muted)">4</span></div>
+          <div class="feed">
+            <div class="it"><span class="t mono">21:41</span><div>预算 120 万含一年运维</div></div>
+            <div class="it q"><span class="t mono">22:40</span><div class="body"><div class="ask">运维是怎么计费的？</div>按年包计 <span class="ref">[22:31]</span>。</div></div>
+            <div class="it"><span class="t mono">23:22</span><div>数据不出机房，私有化部署</div></div>
+          </div>
+          <div class="in"><div class="mode"><span class="seg">记一笔</span><span class="seg on">问助手</span></div>问这场会…<div class="hint">⏎ 发送</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="menu"><div>访达打开</div><div>复制全部文件</div><div>复制录音</div><div>复制逐字稿</div><hr><div>继续录音…</div><div>重新整理纪要</div><div>只在本机整理 ✓</div><hr><div class="d">删除这场</div></div>
+</div>
+
+<div class="frame-t">改了哪些</div>
+<ol class="chg">
+  <li>列表顶上的录音控制台去掉，换成「开始录音」按钮加弹出小卡；录音中只留一条状态条。</li>
+  <li>列表每行的删除按钮去掉，标题旁用小标签标「几件待办」「未整理」。</li>
+  <li>详情页五层变两栏：左边纪要和逐字稿用页签切换，播放器贴底；右边手记把笔记和问答合成一条时间线，一个输入框两种用法。</li>
+  <li>会中和会后是同一个页面的两种状态，不跳页：停止录音后状态条收起，左栏自动切到纪要页签并提示整理。</li>
+  <li>四处复制按钮、访达打开、只在本机、删除、继续录音全部收进「…」菜单；主按钮只有一个。</li>
+  <li>文案按项目规矩压到最少，去掉「点一下查看逐字稿」「停止录音后可在这里…」这类说明句。</li>
+</ol>
+</body>
+</html>

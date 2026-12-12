@@ -1,6 +1,6 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 // 工作台右侧核心文件预览/编辑画布（源码、富文本 Markdown、Office、PDF、音视频审片与批注联动）。
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api, BASE, rawUrl } from "../../api";
 import { on } from "../../bus";
 import type { PipelineDraft, ProjectInfo, TreeNode } from "../../types";
@@ -11,6 +11,7 @@ import { Icon } from "../Icon";
 import { OfficeView } from "../OfficeView";
 import { PdfView } from "../PdfView";
 import { ReviewMode } from "../ReviewMode";
+import { CodeView } from "./CodeView";
 import { clearPendingSeek, fmtTime, getPendingSeek, parseSrt, type SrtCue } from "./studioUtils";
 
 const RichMarkdownEditor = lazy(() => import("../RichMarkdownEditor").then((m) => ({ default: m.RichMarkdownEditor })));
@@ -87,6 +88,10 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
   const [addingAnn, setAddingAnn] = useState<AnnSel | null>(null);
   const [editorMenu, setEditorMenu] = useState<EditorMenuState | null>(null);
   const [reviewing, setReviewing] = useState(false);  // 审阅模式：铺满主窗口
+  const [webMode, setWebMode] = useState<"preview" | "code">("preview");
+  const [reloadN, setReloadN] = useState(0);
+  const [wrap, setWrap] = useState(() => localStorage.getItem("yip.code.wrap") !== "0");
+  const toggleWrap = () => setWrap((v) => { localStorage.setItem("yip.code.wrap", v ? "0" : "1"); return !v; });
 
   const taRef = useRef<HTMLTextAreaElement>(null);
   const mediaRef = useRef<HTMLMediaElement>(null);
@@ -152,6 +157,7 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
 
   useEffect(() => {
     setMode(isMd ? "view" : "edit");
+    setWebMode("preview");
     setSelRange(null);
     setConflict(false);
     setLoadErr("");
@@ -169,7 +175,7 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
   }, [projectPath, rel, isVideo, isAudio, flatFiles, fsTick]);
 
   const loadText = useCallback(async (silent = false) => {
-    if (isVideo || isAudio || isImg || isWeb || isOffice || isPdf) return;
+    if (isVideo || isAudio || isImg || isOffice || isPdf) return;
     if (!silent) setLoading(true);
     try {
       const r = await api<{ content: string; mtime: number; size: number }>(
@@ -190,7 +196,7 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [projectPath, rel, isVideo, isAudio, isImg, isWeb, isOffice, isPdf, dirty, mtime]);
+  }, [projectPath, rel, isVideo, isAudio, isImg, isOffice, isPdf, dirty, mtime]);
 
   useEffect(() => { loadText(false); }, [projectPath, rel]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (fsTick > 0) loadText(true); }, [fsTick]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -226,12 +232,6 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
     setSelRange({ a, b });
   }
 
-  const lineCount = Math.max(1, text.split("\n").length);
-  // hook 要在所有提前 return 之前。行号栏只在行数变了时重建：以前每敲一个字都重建最多 2000 个 div
-  const gutter = useMemo(
-    () => Array.from({ length: Math.min(lineCount, 2000) }, (_, i) => <div key={i}>{i + 1}</div>),
-    [lineCount],
-  );
   const rawSrc = rawUrl(`/api/projects/raw?path=${encodeURIComponent(projectPath)}&rel=${encodeURIComponent(rel)}`);
 
   if (isVideo || isAudio) {
@@ -338,10 +338,38 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
   if (isImg) {
     return <div className="fbody fimg"><img src={`${rawSrc}&t=${fsTick}`} alt={rel} /></div>;
   }
-  if (isWeb) {
-    // 走 /site/ 路径而不是 ?rel= 查询参数：页面里 <script src="engine.js"> 这类相对引用才找得到
-    const siteSrc = project.site ? `${BASE}${project.site}/${rel.split("/").map(encodeURIComponent).join("/")}` : rawSrc;
-    return <iframe className="fview" src={siteSrc} title={rel} sandbox="allow-scripts allow-same-origin allow-forms" />;
+  // 走 /site/ 路径而不是 ?rel= 查询参数：页面里 <script src="engine.js"> 这类相对引用才找得到
+  const siteSrc = isWeb && project.site ? `${BASE}${project.site}/${rel.split("/").map(encodeURIComponent).join("/")}` : rawSrc;
+  const webSeg = isWeb && (
+    <div className="st-seg">
+      <button className={webMode === "preview" ? "on" : ""} onClick={() => setWebMode("preview")}>预览</button>
+      <button className={webMode === "code" ? "on" : ""} onClick={() => setWebMode("code")}>代码</button>
+    </div>
+  );
+  const openInBrowser = () => {
+    const url = new URL(siteSrc, window.location.href).href;
+    api("/api/browser/open_external", { body: { url } }).catch((e) => onError(`没能打开浏览器：${(e as Error).message}`));
+  };
+  const browserBtn = isWeb && (
+    <button type="button" className="st-btn-lite" title="在浏览器打开" onClick={openInBrowser}>
+      <Icon name="globe" size={13} />{webMode === "preview" && " 在浏览器打开"}
+    </button>
+  );
+  if (isWeb && webMode === "preview") {
+    return (
+      <div className="st-doc">
+        <div className="st-dbar">
+          {webSeg}
+          <span className="sp" />
+          <button type="button" className="st-btn-lite" onClick={() => setReloadN((n) => n + 1)}>
+            <Icon name="restart" size={13} /> 刷新
+          </button>
+          {browserBtn}
+        </div>
+        {/* 文件存盘（mtime 变了）或点刷新才重载：项目里别的动静不打断正在跑的页面 */}
+        <iframe key={`${mtime}:${reloadN}`} className="fview" src={siteSrc} title={rel} sandbox="allow-scripts allow-same-origin allow-forms" />
+      </div>
+    );
   }
   const openAnnCount = anns.filter((x) => x.status === "open").length;
   const fallbackSend = async (prompt: string) => {
@@ -553,6 +581,7 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
             <button className={mode === "edit" ? "on" : ""} onClick={() => setMode("edit")}>源码</button>
           </div>
         )}
+        {webSeg}
         <span className="note">{size(fsize)}{dirty ? " · 未保存" : ""}</span>
         <span className="sp" />
         {isMd && docSel && mode === "view" && (
@@ -583,6 +612,10 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
         )}
         {isMd && reviewBtn}
         {!loading && !loadErr && text && <CopyBtn text={isMd ? cleanMd : text} label="复制全文" className="st-copy" />}
+        {mode === "edit" && !loadErr && (
+          <button type="button" className={`st-btn-lite ${wrap ? "on" : ""}`} title="⌥Z" onClick={toggleWrap}>换行</button>
+        )}
+        {browserBtn}
         {(mode === "edit" || (isMd && dirty)) && (
           <button className="st-btn-lite" disabled={!dirty || saving} onClick={() => save(false)}>
             {saving ? "正在保存…" : "保存 ⌘S"}
@@ -625,28 +658,17 @@ export function StageViewer({ project, rel, flatFiles, fsTick, sending = false, 
           />
         </Suspense>
       ) : (
-        <div className="st-code-wrap">
-          {!isMd && (
-            <div className="st-gutter mono" aria-hidden="true">
-              {gutter}
-            </div>
-          )}
-          <textarea
-            ref={taRef}
-            className="st-editor mono sel"
-            value={text}
-            spellCheck={false}
-            onChange={(e) => { setText(e.target.value); setDirty(true); }}
-            onSelect={updateSel}
-            onKeyUp={updateSel}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-                e.preventDefault();
-                if (dirty) save(false);
-              }
-            }}
-          />
-        </div>
+        <CodeView
+          key={rel}
+          rel={rel}
+          text={text}
+          wrap={wrap}
+          onToggleWrap={toggleWrap}
+          taRef={taRef}
+          onChange={(next) => { setText(next); setDirty(true); }}
+          onSelect={updateSel}
+          onSave={() => { if (dirty) void save(false); }}
+        />
       )}
       {isMd && annOpen && (
         <AnnotationPanel

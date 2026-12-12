@@ -1,7 +1,8 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 // 右栏里看一个队员在这件事里的进展：现在在干嘛、这块活和验收标准、一步一步做了什么、交了哪些文件。
 // 对话里点队员的名片、看板里点队员那一行都开这里；跟着状态实时刷新。
-import { useEffect, useRef, useState } from "react";
+import { JumpToLatest, useStickToBottom } from "../stickToBottom";
+import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { AppState, Artifact, Task, TaskEvent, TeamMsg, Worker } from "../types";
 import { fileBadge, isLive, pct, statusText, fileTone } from "../util";
@@ -29,8 +30,6 @@ export function MemberPane({ taskId, state, workers, onClose, onOpenFile }: Prop
   const [d, setD] = useState<Detail | null>(null);
   const [open, setOpen] = useState<number | null>(null);
   const [goal, setGoal] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
 
   useEffect(() => {
     let off = false;
@@ -41,10 +40,7 @@ export function MemberPane({ taskId, state, workers, onClose, onOpenFile }: Prop
   const lastTodos = (d?.events || []).filter((e) => e.task_id === taskId && e.type === "todos").pop();
   const todos = ((lastTodos?.payload as { items?: { text: string; done: boolean }[] } | undefined)?.items) || [];
   const evs = (d?.events || []).filter((e) => e.task_id === taskId && !SKIP.has(e.type)).slice().reverse();
-  useEffect(() => {
-    const el = box.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [evs.length]);
+  const stick = useStickToBottom(taskId, evs.length);
 
   if (!kid) {
     return (
@@ -65,10 +61,8 @@ export function MemberPane({ taskId, state, workers, onClose, onOpenFile }: Prop
         <img className="mav" src={avatarOf(kid.worker_id, workers)} alt="" />
         <span className="fpn">{card?.name || kid.worker_id}<small>{kid.title}</small></span>
       </div>
-      <div className="fbody mbody" ref={box} onScroll={(e) => {
-        const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-      }}>
+      <div className="stick-wrap">
+      <div className="fbody mbody" ref={stick.ref} onScroll={stick.onScroll}>
         <div className={`mnow ${live ? "live" : kid.status}`}>
           <span className="dot" />
           <span className="t">{live ? kid.note || "在做" : statusText(kid)}</span>
@@ -152,6 +146,8 @@ export function MemberPane({ taskId, state, workers, onClose, onOpenFile }: Prop
             <div className="mres sel"><Markdown text={kid.result} /></div>
           </>
         )}
+      </div>
+      <JumpToLatest away={stick.away} fresh={stick.fresh} unit="条" onJump={stick.jump} />
       </div>
     </aside>
   );

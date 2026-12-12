@@ -1,6 +1,7 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 // 和 Yip 的唯一一条对话：按时间分段，派活卡片、回执、文件卡片穿插其中。
-import { forwardRef, useEffect, useRef, useState, type RefObject } from "react";
+import { JumpToLatest, useStickToBottom } from "../stickToBottom";
+import { forwardRef, useEffect, useState, type RefObject } from "react";
 import { api, rawUrl } from "../api";
 import { on } from "../bus";
 import type { AppState, Artifact, Message, StarterPack, Worker } from "../types";
@@ -63,8 +64,6 @@ const STARTERS = [
 ];
 
 export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer) {
-  const box = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
   const [packs, setPacks] = useState<StarterPack[]>([]);
   const [channel, setChannel] = useState<"pc" | "phone">("pc");
   const [seenPhoneId, setSeenPhoneId] = useState(0);
@@ -90,7 +89,7 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
   async function loadOlder() {
     if (!canLoadOlder || loadingOlder) return;
     setLoadingOlder(true);
-    const el = box.current;
+    const el = chatStick.el;
     const prevHeight = el ? el.scrollHeight : 0;
     const prevTop = el ? el.scrollTop : 0;
     try {
@@ -123,6 +122,7 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
   const showChannelSwitch = Boolean(p.wechatOnline || phoneMsgs.length > 0);
   const msgs = channel === "phone" ? phoneMsgs : pcMsgs;
   const chPending = p.pending && p.pending.channel === channel ? p.pending.text : null;
+  const chatStick = useStickToBottom(channel, msgs.length);
   const lastInCh = msgs[msgs.length - 1];
   // 只在当前通道最后一条是 2 分钟内未回复的用户闲聊时显示「正在想…」，不跨通道串台、也不被重启遗留消息永久卡住
   const chThinking = !chPending && !!lastInCh && lastInCh.role === "user" && lastInCh.task_id === null
@@ -146,10 +146,10 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
   const face = mood === "work" ? working : mood === "ask" ? wave : icon;
   const label = mood === "ask" ? (outline.length && asks === outline.length ? "等你看大纲" : `${asks} 件事等你确认`) : mood === "work" ? `${busy} 位队员在干活` : mood === "think" ? (planning ? "正在拆活" : "正在想") : "随时待命";
 
+  // 自己刚说了话：不管翻到哪儿都回到最新，看得到回话
   useEffect(() => {
-    const el = box.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [msgs.length, chPending, chThinking, p.state.approvals.length, chStream?.text, chStream?.status]);
+    if (chPending) chatStick.jump();
+  }, [chPending]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 卡片上的选项：上一句还在路上就不再发，免得连点发出好几遍
   const ctx = { state: p.state, workers: p.workers, onOpenFile: p.onOpenFile, onError: p.onError, onChanged: p.onChanged, onMemory: p.onMemory, onAutomations: p.onAutomations, onMember: p.onMember, onSay: (t: string) => { if (!p.sending) p.onSend(t, []); } };
@@ -245,10 +245,8 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
           </button>
         </div>
       </div>
-      <div className="chat" ref={box} onScroll={(e) => {
-        const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-      }}>
+      <div className="stick-wrap">
+      <div className="chat" ref={chatStick.ref} onScroll={chatStick.onScroll}>
         {msgs.length === 0 && !chPending ? (
           channel === "phone" ? (
             <div className="empty phone-empty">
@@ -318,6 +316,8 @@ export const Chat = forwardRef<ComposerHandle, Props>(function Chat(p, composer)
             <div style={{ height: 24 }} />
           </div>
         )}
+      </div>
+      <JumpToLatest away={chatStick.away} fresh={chatStick.fresh} unit="条" onJump={chatStick.jump} />
       </div>
       <Composer
         ref={composer}

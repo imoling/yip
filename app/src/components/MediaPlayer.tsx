@@ -21,8 +21,11 @@ export function AudioPlayer({
   fileHint,
   onReveal,
   onTimeUpdate,
+  marks,
 }: {
   src: string;
+  /** 进度条上标的位置（秒），点一下跳过去；听到的用来标笔记 */
+  marks?: { at: number; title: string }[];
   audioRef?: RefObject<HTMLAudioElement>;
   compact?: boolean;
   autoPlay?: boolean;
@@ -102,6 +105,10 @@ export function AudioPlayer({
       <div className="ymp-track-wrap">
         <div className="ymp-track">
           <div className="ymp-fill" style={{ width: `${pct}%` }} />
+          {dur > 0 && (marks || []).filter((m) => m.at <= dur).map((m, k) => (
+            <button key={k} type="button" className="ymp-mark" style={{ left: `${(m.at / dur) * 100}%` }}
+              title={m.title} aria-label={m.title} onClick={() => seek(m.at)} />
+          ))}
           <input
             type="range"
             min={0}

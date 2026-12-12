@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { api, rawUrl } from "../api";
 import { Icon } from "./Icon";
 import { AudioPlayer } from "./MediaPlayer";
+import { Markdown } from "./Markdown";
+import { JumpToLatest, useStickToBottom } from "../stickToBottom";
 
 interface HeardCue {
   start: number;
@@ -23,7 +25,18 @@ interface HeardSessionSummary {
   speakers_count: number;
   summary: string;
   todos_count: number;
+  cues_count?: number;
+  notes_count?: number;
+  created_at?: number;
   folder: string;
+}
+
+interface HeardQa {
+  id: string;
+  q: string;
+  a: string;
+  at: number;
+  status: "thinking" | "done" | "error";
 }
 
 interface HeardNote {
@@ -35,6 +48,7 @@ interface HeardNote {
 interface HeardSessionDetail extends HeardSessionSummary {
   cues: HeardCue[];
   notes?: HeardNote[];
+  qa?: HeardQa[];
   transcribe?: boolean;
   /** 转写关着时录下、还没补转写的片 */
   pending?: unknown[];
@@ -42,7 +56,6 @@ interface HeardSessionDetail extends HeardSessionSummary {
   todos: { who?: string; what: string; when?: string }[];
   followups: string[];
   audio_file: string;
-  created_at?: number;
 }
 
 interface HeardHit {
@@ -92,7 +105,21 @@ function parseAudioSource(src: string): { mode: RecMode; micDevice: string } {
   return { mode: "mic", micDevice: "default" };
 }
 
-const fmtSec = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+const fmtSec = (s: number) => {
+  const t = Math.max(0, Math.floor(s));
+  const mm = String(Math.floor((t % 3600) / 60)).padStart(2, "0");
+  const ss = String(t % 60).padStart(2, "0");
+  return t >= 3600 ? `${Math.floor(t / 3600)}:${mm}:${ss}` : `${mm}:${ss}`;
+};
+
+const TIME_REF = /\[(?:(\d{1,2}):)?(\d{1,3}):(\d{2})\]/g;
+const refSec = (h: string | undefined, m: string, s: string) => Number(h || 0) * 3600 + Number(m) * 60 + Number(s);
+
+/** 回答里的 [mm:ss] 换成 Markdown 链接 #t=秒，渲染时点一下跳到逐字稿那一句 */
+const linkRefs = (text: string) => text.replace(TIME_REF, (_all, h, m, s) => {
+  const sec = refSec(h, m, s);
+  return `[${fmtSec(sec)}](#t=${sec})`;
+});
 
 function friendlyMicError(raw: string): HeardErr {
   const low = raw.toLowerCase();
@@ -127,17 +154,7 @@ function friendlyMicError(raw: string): HeardErr {
 }
 
 export function HeardPage() {
-  return (
-    <section className="page">
-      <div className="ph" data-tauri-drag-region>
-        <h1>听到的</h1>
-        <span className="sp" data-tauri-drag-region />
-      </div>
-      <div className="pb">
-        <HeardPane />
-      </div>
-    </section>
-  );
+  return <HeardPane />;
 }
 
 const WAVE_LEN = 16;
@@ -201,8 +218,14 @@ export function HeardPane() {
   const [editSp, setEditSp] = useState<{ idx: number; val: string } | null>(null);
   const [transcribeOn, setTranscribeOn] = useState(() => localStorage.getItem("yip.heard.transcribe") !== "0");
   const [liveTranscribe, setLiveTranscribe] = useState(true);
-  const [noteIn, setNoteIn] = useState("");
   const [editNote, setEditNote] = useState<{ id: string; val: string } | null>(null);
+  const [tab, setTab] = useState<"summary" | "transcript">("transcript");
+  const [focusCue, setFocusCue] = useState(-1);
+  const [startPop, setStartPop] = useState<{ resume: string } | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [rowMenu, setRowMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [handMode, setHandMode] = useState<"note" | "ask">("note");
+  const [handIn, setHandIn] = useState("");
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const recRef = useRef<{
@@ -287,7 +310,7 @@ export function HeardPane() {
         if (sid && (sid === detailIdRef.current || sid === listeningIdRef.current)) {
           void openSession(sid).catch(() => {});
         }
-      } else if (t === "heard_note" || t === "heard_backfill" || t === "heard_transcribe") {
+      } else if (t === "heard_note" || t === "heard_qa" || t === "heard_backfill" || t === "heard_transcribe") {
         const sid = String(d.id || "");
         if (t === "heard_transcribe" && sid === listeningIdRef.current) setLiveTranscribe(Boolean(d.on));
         if (sid && sid === detailIdRef.current) void openSession(sid).catch(() => {});
@@ -604,7 +627,7 @@ export function HeardPane() {
 
     // 2. 仅停止录音并后台合并音频，不强行整理纪要（可随时点「继续录音」或「整理纪要」）
     setErrInfo(null);
-    setNote("已停止录音，你可以继续录音，或点「整理纪要」生成总结");
+    setNote("");
     try {
       const resp = await api<HeardSessionDetail>(`/api/heard/${sid}/stop`, { method: "POST" });
       setDetail((prev) => (prev && prev.id === sid ? { ...prev, status: resp.status } : resp));
@@ -706,10 +729,10 @@ export function HeardPane() {
 
   const curParsedMode = parseAudioSource(audioSource).mode;
 
-  const renderModeSeg = () => (
+  const renderSourceSel = () => (
     <select
       className="input heard-src-sel"
-      aria-label="音频输入来源"
+      aria-label="录音来源"
       value={audioSource}
       disabled={isListening || starting}
       onChange={(e) => selectAudioSource(e.target.value)}
@@ -720,8 +743,8 @@ export function HeardPane() {
       {audioDevices.map((d) => (
         <option key={d.id} value={`mic:${d.id}`}>{d.name}</option>
       ))}
-      <option value="system">系统声音（网课、线上会议里电脑放出来的声音）</option>
-      <option value="both">麦克风 + 系统声音（线上会议，同时录自己和对方）</option>
+      <option value="system">系统声音（线上会议、网课）</option>
+      <option value="both">麦克风 + 系统声音（线上会议录双方）</option>
     </select>
   );
 
@@ -740,23 +763,51 @@ export function HeardPane() {
     }
   }
 
-  const jumpTo = (sec: number) => {
+  const seekTo = (sec: number, play: boolean) => {
     if (!audioRef.current) return;
     audioRef.current.currentTime = sec;
     setPlayTime(sec);
-    void audioRef.current.play().catch(() => {});
+    if (play) void audioRef.current.play().catch(() => {});
   };
 
-  async function addNote(sid: string, at: number) {
-    const text = noteIn.trim();
+  /** 点手记或纪要里的时间点：切到逐字稿、高亮那一句并滚过去，有录音就把进度挪过去 */
+  function gotoTime(sec: number) {
+    const cues = detail?.cues || [];
+    let idx = -1;
+    for (let i = 0; i < cues.length; i++) {
+      if (cues[i].start <= sec + 0.5) idx = i;
+      else break;
+    }
+    setTab("transcript");
+    setFocusCue(idx);
+    seekTo(sec, false);
+    window.setTimeout(() => document.getElementById(`heard-cue-${idx}`)?.scrollIntoView({ block: "center", behavior: "smooth" }), 60);
+  }
+
+  // 会中按录音计时；会后笔记记在正在回听的位置，问题排在整场之后
+  const nowAt = (mode: "note" | "ask") => {
+    if (detail && isListeningHere) return elapsedSec;
+    if (mode === "note" && playTime > 0) return playTime;
+    return detail?.duration || 0;
+  };
+
+  async function submitHand(mode: "note" | "ask") {
+    if (!detail) return;
+    const text = handIn.trim();
     if (!text) return;
-    setNoteIn("");
+    setHandIn("");
     try {
-      await api(`/api/heard/${sid}/notes`, { body: { text, at } });
-      await openSession(sid);
+      if (mode === "note") {
+        await api(`/api/heard/${detail.id}/notes`, { body: { text, at: nowAt("note") } });
+      } else {
+        await api(`/api/heard/${detail.id}/ask`, { body: { question: text, at: nowAt("ask") } });
+      }
+      feedStick.jump();
+      await openSession(detail.id);
     } catch (e) {
-      setNoteIn(text);
-      setErrInfo({ text: `笔记没存上：${(e as Error).message}`, raw: String(e) });
+      setHandIn(text);
+      const what = mode === "note" ? "笔记没存上" : "没问出去";
+      setErrInfo({ text: `${what}：${(e as Error).message}`, raw: String(e) });
     }
   }
 
@@ -774,424 +825,519 @@ export function HeardPane() {
     }
   }
 
-  const renderTranscribeChk = () => (
-    <label className="heard-local-chk" title="不勾也照常录音，停了以后再转写">
-      <input type="checkbox" checked={transcribeOn} onChange={(e) => {
-        setTranscribeOn(e.target.checked);
-        localStorage.setItem("yip.heard.transcribe", e.target.checked ? "1" : "0");
-      }} />
-      <span>边录边转写</span>
-    </label>
-  );
+  async function deleteQa(sid: string, qid: string) {
+    try {
+      await api(`/api/heard/${sid}/qa/${qid}`, { method: "DELETE" });
+      await openSession(sid);
+    } catch (e) {
+      setErrInfo({ text: `删除失败：${(e as Error).message}`, raw: String(e) });
+    }
+  }
 
-  const renderLiveDeck = (showJump?: boolean) => (
-    <div className="heard-deck live">
-      <div className="heard-deck-main">
-        <span className="heard-live-dot" />
-        <b className="heard-live-lbl">正在录音</b>
-        <span className="heard-live-time mono">{fmtSec(elapsedSec)}</span>
-        <LiveWaveMeter />
-        <span className="heard-live-meta">
-          {MODE_LABEL[listeningMode]}
-          {!liveTranscribe ? " · 转写已暂停" : detail?.cues?.length && isListeningHere ? ` · 已出 ${detail.cues.length} 句` : ""}
-          {silentHint
-            ? (listeningMode === "system"
-              ? " · 暂未听到电脑声音，确认正在播放音频"
-              : listeningMode === "both"
-                ? " · 暂未听到声音，检查麦克风或播放音量"
-                : " · 暂未听到声音，检查一下麦克风")
-            : ""}
-        </span>
-      </div>
-      <div className="heard-deck-acts">
-        {showJump && listeningId && (
-          <button type="button" className="btn sm" onClick={() => void openSession(listeningId)}>查看当前录音</button>
-        )}
-        <button type="button" className="btn sm" onClick={() => void toggleTranscribe()}
-          title={liveTranscribe ? "录音照常，停了以后自动补转写" : "把暂停期间的录音补转出来"}>
-          {liveTranscribe ? "暂停转写" : "继续转写"}
-        </button>
-        <button type="button" className="btn sm p" style={{ background: "var(--danger)" }} onClick={() => void stopListening()}>
-          ■ 停止录音
-        </button>
-      </div>
+  const cuesStick = useStickToBottom(`${detail?.id || ""}:${tab}`, detail?.cues?.length || 0);
+  const feedStick = useStickToBottom(detail?.id || "", (detail?.notes?.length || 0) + (detail?.qa?.length || 0));
+
+  // 换一场、或者这场停了：会中看逐字稿，会后先看纪要
+  const tabKey = `${detail?.id || ""}:${isListeningHere ? "live" : "done"}`;
+  useEffect(() => {
+    if (!detail) return;
+    setTab(isListeningHere ? "transcript" : "summary");
+    setFocusCue(-1);
+    setMenuOpen(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabKey]);
+
+  useEffect(() => {
+    if (!startPop && !menuOpen && !rowMenu) return;
+    const close = (e: Event) => {
+      if (e instanceof KeyboardEvent && e.key !== "Escape") return;
+      if (e instanceof MouseEvent && (e.target as HTMLElement).closest(".heard-pop")) return;
+      setStartPop(null);
+      setMenuOpen(false);
+      setRowMenu(null);
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", close);
+    };
+  }, [startPop, menuOpen, rowMenu]);
+
+  const renderStartPop = (resumeSid: string) => (
+    <div className="heard-pop heard-start-pop">
+      <b>{resumeSid ? "继续录音" : "开始录音"}</b>
+      {!resumeSid && (
+        <input
+          className="input"
+          autoFocus
+          value={titleIn}
+          onChange={(e) => setTitleIn(e.target.value)}
+          placeholder="会议主题（可不填）"
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            setStartPop(null);
+            void startListening();
+          }}
+        />
+      )}
+      {renderSourceSel()}
+      <label className="heard-chk" title="不勾也照常录音，停了以后再转写">
+        <input type="checkbox" checked={transcribeOn} onChange={(e) => {
+          setTranscribeOn(e.target.checked);
+          localStorage.setItem("yip.heard.transcribe", e.target.checked ? "1" : "0");
+        }} />
+        <span>边录边转写</span>
+      </label>
+      <button type="button" className="btn p" disabled={starting} onClick={() => {
+        setStartPop(null);
+        void startListening(resumeSid || undefined);
+      }}>● {resumeSid ? "继续录音" : "开始"}</button>
     </div>
   );
 
-  return (
-    <div className="heard-wrap">
-      {/* 隐藏的导入文件 input，列表页和详情页共用 */}
-      <input ref={importRef} type="file" accept="audio/*,video/*" hidden onChange={(e) => {
-        const f = e.target.files?.[0];
-        if (f) void importFile(f);
-        e.target.value = "";
-      }} />
-
-      {/* 列表视图顶部：搜索 + 统一录音控制台 */}
-      {!detail && (
-        <>
-          <div className="heard-bar">
-            <label className="rsearch" style={{ flex: 1 }}>
-              <Icon name="search" />
-              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜听过的会议、人名、数字，比如「老王 120 套」" />
-            </label>
-            <button type="button" className="btn sm" disabled={!!busy || starting || isListening} onClick={() => importRef.current?.click()}>
-              导入录音
-            </button>
-          </div>
-
-          {isListening ? renderLiveDeck(true) : (
-            <div className="heard-deck">
-              <div className="heard-deck-main">
-                <input
-                  className="input heard-title-in"
-                  value={titleIn}
-                  onChange={(e) => setTitleIn(e.target.value)}
-                  placeholder="会议主题（可选）"
-                />
-                {renderModeSeg()}
-                {renderTranscribeChk()}
-              </div>
-              <div className="heard-deck-acts">
-                <button type="button" className="btn sm p" disabled={!!busy || starting} onClick={() => void startListening()}>
-                  {starting ? (curParsedMode === "system" ? "正在连接系统声音…" : "正在打开麦克风…") : "● 开始录音"}
-                </button>
-              </div>
-            </div>
-          )}
-        </>
+  const renderLiveStrip = (inList: boolean) => (
+    <div className="heard-live">
+      <span className="heard-live-dot" />
+      {inList && <b>{data?.active?.title || detail?.title || "正在录音"}</b>}
+      <span className="heard-live-time mono">{fmtSec(elapsedSec)}</span>
+      <LiveWaveMeter />
+      <span className="heard-live-meta">
+        {MODE_LABEL[listeningMode]}
+        {!liveTranscribe ? " · 转写已暂停" : ""}
+        {silentHint ? (listeningMode === "system" ? " · 没听到电脑的声音" : " · 没听到声音，看看麦克风") : ""}
+      </span>
+      <span className="sp" />
+      {inList ? (
+        <button type="button" className="btn sm" onClick={() => void openSession(liveSid())}>回到会议</button>
+      ) : (
+        <button type="button" className="btn sm" onClick={() => void toggleTranscribe()}
+          title={liveTranscribe ? "录音照常，停了以后补转写" : "补上暂停那段"}>
+          {liveTranscribe ? "暂停转写" : "继续转写"}
+        </button>
       )}
+      <button type="button" className="btn sm heard-stop" onClick={() => void stopListening()}>■ 停止</button>
+    </div>
+  );
 
-      {/* 结构化错误条：提供「打开系统设置」与一键「交给 Yip 修复」 */}
+  const renderBanners = () => (
+    <>
       {errInfo && (
         <div className="heard-err">
           <div className="heard-err-tx">{errInfo.text}</div>
           <div className="heard-err-acts">
             {errInfo.needMicPerm && (
-              <button type="button" className="btn sm" onClick={() => void openPrivacySettings("microphone")}>
-                打开系统设置
-              </button>
+              <button type="button" className="btn sm" onClick={() => void openPrivacySettings("microphone")}>打开系统设置</button>
             )}
             {errInfo.needScreenPerm && (
-              <button type="button" className="btn sm" onClick={() => void openPrivacySettings("screen")}>
-                打开系统设置
-              </button>
+              <button type="button" className="btn sm" onClick={() => void openPrivacySettings("screen")}>打开系统设置</button>
             )}
-            <button type="button" className="btn sm p" onClick={() => askYipFix(errInfo)}>
-              交给 Yip 修复
-            </button>
-            <button type="button" className="lk" onClick={() => setErrInfo(null)}>✕</button>
+            <button type="button" className="btn sm p" onClick={() => askYipFix(errInfo)}>交给 Yip 修复</button>
+            <button type="button" className="lk" aria-label="关掉" onClick={() => setErrInfo(null)}>✕</button>
           </div>
         </div>
       )}
-
       {busy && <div className="note">{busy}</div>}
       {note && <div className="note">{note}</div>}
+    </>
+  );
 
-      {!detail && (data?.interrupted || []).map((it) => (
-        <div key={it.id} className="cap-found">
-          <span>上次「{it.title}」录到 {Math.max(1, Math.round(it.duration / 60))} 分钟中断了（已存 {it.cues_count} 句）</span>
-          <span className="sp" />
-          <button type="button" className="btn sm" disabled={isListening || starting} onClick={() => void startListening(it.id)}>
-            ● 继续录音
-          </button>
-          <button type="button" className="btn sm p" disabled={!!summarizingId} onClick={() => void summarizeSession(it.id)}>
-            整理纪要
-          </button>
-          <button
-            type="button"
-            className={`btn sm ${confirmDelId === it.id ? "danger" : ""}`}
-            onClick={() => void deleteSessionById(it.id)}
-          >
-            {confirmDelId === it.id ? "确认删除" : "删除"}
-          </button>
-        </div>
-      ))}
+  // ---------- 列表 ----------
+  const groupOf = (ms: number) => {
+    const d = new Date(ms);
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    if (ms >= today) return "今天";
+    if (ms >= today - 6 * 86400000) return "本周";
+    return d.getFullYear() === now.getFullYear() ? "更早" : `${d.getFullYear()} 年`;
+  };
 
-      {!detail && q.trim() && (data?.hits || []).length > 0 && (
-        <div className="heard-hits">
-          {data!.hits.map((h, i) => (
-            <button key={i} type="button" className="heard-ans" onClick={() => void openSession(h.session_id, h.start_sec)}>
-              <b>{h.title} · {h.time_str} · {h.speaker}</b>
-              <span>「{h.text}」</span>
-              <small>点一下从这里放录音</small>
-            </button>
-          ))}
-        </div>
-      )}
+  const rowLine = (s: HeardSessionSummary, live: boolean) => {
+    if (!live && s.summary) return s.summary;
+    const bits = [];
+    if (s.notes_count) bits.push(`${s.notes_count} 条笔记`);
+    if (s.cues_count) bits.push(`逐字稿 ${s.cues_count} 句`);
+    return bits.join("，") || (live ? "刚开始" : "没有录到内容");
+  };
 
-      {detail ? (
-        <div className="heard-detail">
-          {/* 详情页头部：返回 + 标题信息 + 精简文件与删除操作 */}
-          <div className="cap-dh heard-dhead">
-            <button type="button" className="lk" onClick={() => setDetail(null)}>← 全部听到的</button>
-            <b>{detail.title}</b>
-            <span className="note">{detail.created_str} · {Math.max(1, Math.round(detail.duration / 60))} 分钟</span>
+  const rowTime = (s: HeardSessionSummary) => {
+    const d = new Date(s.created_at || 0);
+    const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    return groupOf(s.created_at || 0) === "今天" ? hm : `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")}`;
+  };
+
+  const fmtDur = (sec: number) => {
+    const m = Math.max(1, Math.round(sec / 60));
+    return m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分` : `${m} 分钟`;
+  };
+
+  const renderList = () => {
+    const sessions = data?.sessions || [];
+    const groups: [string, HeardSessionSummary[]][] = [];
+    for (const s of sessions) {
+      const g = groupOf(s.created_at || 0);
+      const last = groups[groups.length - 1];
+      if (last && last[0] === g) last[1].push(s);
+      else groups.push([g, [s]]);
+    }
+    return (
+      <>
+        {isListening && renderLiveStrip(true)}
+        {renderBanners()}
+        {(data?.interrupted || []).map((it) => (
+          <div key={it.id} className="heard-interrupted">
+            <span>「{it.title}」录到 {fmtDur(it.duration)} 中断了</span>
             <span className="sp" />
-            <div className="heard-acts">
-              <button
-                type="button"
-                className="btn sm"
-                title={detail.folder ? `打开本地文件夹：${detail.folder}` : "在访达中打开"}
-                onClick={() => {
-                  api(`/api/heard/${detail.id}/reveal`, { method: "POST" }).catch((e) => setNote((e as Error).message));
-                }}
-              >
-                <Icon name="folder" size={13} /> 访达打开
-              </button>
-              <button type="button" className="btn sm" onClick={() => void copyFile("all")}>
-                {copiedWhat === "all" ? "已复制" : "复制全部文件"}
-              </button>
-              <button
-                type="button"
-                className={`btn sm ${confirmDelId === detail.id ? "danger" : ""}`}
-                disabled={isListeningHere}
-                title={isListeningHere ? "请先停止录音再删除" : "删除这场记录"}
-                onClick={() => void deleteSessionById(detail.id)}
-              >
-                {confirmDelId === detail.id ? "确认删除" : "删除"}
-              </button>
-            </div>
+            <button type="button" className="btn sm" disabled={isListening || starting} onClick={() => void startListening(it.id)}>● 继续录音</button>
+            <button type="button" className="btn sm" onClick={() => void openSession(it.id)}>打开</button>
           </div>
-
-          {/* 本场统一录音控制台：录音来源选择 + 继续录音 / 停止录音 */}
-          {isListeningHere ? renderLiveDeck(false) : (
-            <div className="heard-deck">
-              <div className="heard-deck-main">
-                <span className="heard-deck-lbl">录音</span>
-                {renderModeSeg()}
-                {renderTranscribeChk()}
-              </div>
-              <div className="heard-deck-acts">
-                {detail.audio_file && (
-                  <button type="button" className="btn sm" onClick={() => void copyFile("audio")}>
-                    {copiedWhat === "audio" ? "已复制" : "复制录音"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn sm p"
-                  disabled={starting || !!busy || isListening}
-                  title="接着这场记录继续录，时间轴和逐字稿自动续接"
-                  onClick={() => void startListening(detail.id)}
-                >
-                  {starting ? (curParsedMode === "system" ? "正在连接系统声音…" : "正在打开麦克风…") : "● 继续录音"}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {detail.audio_file && (
-            <AudioPlayer
-              src={rawUrl(`/api/heard/${detail.id}/audio?v=${audioVer}`)}
-              audioRef={audioRef}
-              showRate
-              fileHint={detail.folder || detail.audio_file}
-              onTimeUpdate={setPlayTime}
-              onReveal={() => {
-                api(`/api/heard/${detail.id}/reveal`, { method: "POST" }).catch((e) => setNote((e as Error).message));
-              }}
-            />
-          )}
-
-          {/* 会议纪要专属卡片：把「仅本机整理」「整理纪要」「复制纪要」全部归拢在一起 */}
-          <div className="heard-card">
-            <div className="heard-card-hd">
-              <b>会议纪要</b>
-              <span className="sp" />
-              <label className="heard-local-chk" title="勾选后只用本机 Ollama 整理，文字不出电脑">
-                <input type="checkbox" checked={localOnly} onChange={(e) => setLocalOnly(e.target.checked)} />
-                <span>仅本机整理</span>
-              </label>
-              <button
-                type="button"
-                className="btn sm p"
-                disabled={isListeningHere || summarizingId === detail.id || !(detail.cues?.length || detail.notes?.length || detail.pending?.length)}
-                title={detail.summary ? "根据最新逐字稿重新生成纪要与待办" : "用模型把逐字稿整理成纪要、决定与待办"}
-                onClick={() => void summarizeSession(detail.id)}
-              >
-                {summarizingId === detail.id ? "整理中…" : (detail.summary ? "重新整理纪要" : "整理纪要")}
+        ))}
+        {q.trim() ? (
+          <div className="heard-hits">
+            {(data?.hits || []).map((h, i) => (
+              <button key={i} type="button" className="heard-hit" onClick={() => void openSession(h.session_id, h.start_sec)}>
+                <span className="heard-hit-h">{h.title} · {h.time_str} · {h.speaker}</span>
+                <span>{h.text}</span>
               </button>
-              {detail.summary && (
-                <button type="button" className="btn sm" onClick={() => void copyFile("notes")}>
-                  {copiedWhat === "notes" ? "已复制" : "复制纪要"}
-                </button>
-              )}
-            </div>
-            {summarizingId === detail.id ? (
-              <div className="heard-finishing" style={{ padding: "6px 10px" }}>
-                <span className="heard-spin" />
-                <span>正在后台整理纪要、决定与待办…（可先看下方逐字稿）</span>
-              </div>
-            ) : detail.summary ? (
-              <>
-                <p>{detail.summary}</p>
-                {detail.decisions?.length > 0 && (
-                  <ul>{detail.decisions.map((d, i) => <li key={i}>决定：{d}</li>)}</ul>
-                )}
-                {detail.todos?.length > 0 && (
-                  <ul>{detail.todos.map((t, i) => <li key={i}>待办：{t.who ? `${t.who} ` : ""}{t.what}{t.when ? `（${t.when}）` : ""}</li>)}</ul>
-                )}
-              </>
-            ) : (
-              <div className="note">
-                {isListeningHere
-                  ? "停止录音后，可在这里点「整理纪要」提取概要、决定与待办"
-                  : (detail.cues?.length ? "尚未整理纪要，点右上角「整理纪要」生成概要、决定与待办" : "录到人声内容后，可在这里整理会议纪要")}
-              </div>
-            )}
+            ))}
+            {data && data.hits.length === 0 && <div className="hempty">没搜到</div>}
           </div>
-
-          <div className="heard-body">
-          <div className="heard-cues">
-            <div className="heard-card-hd">
-              <b>逐字稿{detail.cues?.length ? `（${detail.cues.length} 句）` : ""}</b>
-              <span className="sp" />
-              {detail.cues?.length > 0 && (
-                <button type="button" className="btn sm" onClick={() => void copyFile("transcript")}>
-                  {copiedWhat === "transcript" ? "已复制" : "复制逐字稿"}
-                </button>
-              )}
-            </div>
-            {(detail.cues || []).map((c, idx) => {
-              const nextStart = detail.cues[idx + 1]?.start ?? Number.POSITIVE_INFINITY;
-              const isPlayingHere = Boolean(detail.audio_file) && playTime >= c.start && playTime < nextStart && playTime > 0;
-              const jumpToCue = () => jumpTo(c.start);
-              return (
-                <div key={idx} className={`heard-cue ${c.marked ? "mark" : ""} ${isPlayingHere ? "active" : ""}`}>
-                  <button type="button" className="lk mono" onClick={jumpToCue} title="点一下从这里回听">{fmtSec(c.start)}</button>
-                  <div className="heard-cue-body">
-                    {editSp?.idx === idx ? (
-                      <span className="heard-sp-edit">
-                        <input className="input" value={editSp.val} onChange={(e) => setEditSp({ idx, val: e.target.value })}
-                          placeholder="输入真实姓名" style={{ width: 110, padding: "2px 6px" }} />
-                        <button type="button" className="btn sm p" onClick={() => void rename("session")}>这场都改</button>
-                        <button type="button" className="btn sm" onClick={() => void rename("single")}>只改这句</button>
-                        <button type="button" className="lk" onClick={() => setEditSp(null)}>取消</button>
+        ) : (
+          <div className="heard-list">
+            {groups.map(([g, rows]) => (
+              <div key={g} className="heard-grp">
+                <div className="heard-grp-h">{g}</div>
+                {rows.map((s) => {
+                  const live = isListening && (listeningId === s.id || recRef.current?.sid === s.id);
+                  return (
+                    <button key={s.id} type="button" className="heard-row" onClick={() => void openSession(s.id)}
+                      onContextMenu={(e) => { e.preventDefault(); setRowMenu({ id: s.id, x: e.clientX, y: e.clientY }); }}>
+                      <span className="heard-row-main">
+                        <b>
+                          {s.title}
+                          {live && <span className="heard-tag live">录音中</span>}
+                          {!live && !s.summary && (s.cues_count || s.notes_count) ? <span className="heard-tag wait">未整理</span> : null}
+                          {s.todos_count > 0 && <span className="heard-tag todo">{s.todos_count} 件待办</span>}
+                        </b>
+                        <span className="heard-row-sum">{rowLine(s, live)}</span>
                       </span>
-                    ) : (
-                      <button type="button" className="heard-sp" title="点一下修改说话人" onClick={() => setEditSp({ idx, val: c.speaker })}>
-                        {c.speaker}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="heard-cue-tx"
-                      onClick={jumpToCue}
-                      title={detail.audio_file ? "点一下从这句开始回听录音" : undefined}
-                    >
-                      {c.text}
+                      <span className="heard-row-m">{fmtDur(s.duration)}{s.speakers_count > 1 ? ` · ${s.speakers_count} 人` : ""}</span>
+                      <span className="heard-row-m">{rowTime(s)}</span>
                     </button>
-                  </div>
-                </div>
-              );
-            })}
-            {(detail.pending?.length ?? 0) > 0 && !(isListeningHere && !liveTranscribe) && (
-              <div className="heard-finishing"><span className="heard-spin" /><span>正在补转写，还有 {detail.pending!.length} 段</span></div>
-            )}
-            {isListeningHere && !liveTranscribe ? (
-              <div className="note">转写已暂停；录音照常，继续转写或停止后补上</div>
-            ) : (!detail.cues || detail.cues.length === 0) && !(detail.pending?.length) && (
-              <div className="note">{isListeningHere ? "正在听，说话后几秒出字幕…" : "暂无逐字稿"}</div>
-            )}
-          </div>
-
-          <div className="heard-card heard-notes">
-            <div className="heard-card-hd">
-              <b>笔记{detail.notes?.length ? `（${detail.notes.length}）` : ""}</b>
-            </div>
-            <textarea
-              className="input heard-note-in"
-              rows={2}
-              value={noteIn}
-              placeholder={isListeningHere ? `记一笔，回车保存（${fmtSec(elapsedSec)}）` : "记一笔，回车保存"}
-              onChange={(e) => setNoteIn(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
-                e.preventDefault();
-                const at = isListeningHere ? elapsedSec : (playTime > 0 ? playTime : detail.duration);
-                void addNote(detail.id, at);
-              }}
-            />
-            {(detail.notes || []).map((n) => (
-              <div key={n.id} className="heard-note">
-                <button type="button" className="lk mono" disabled={!detail.audio_file}
-                  title={detail.audio_file ? "点一下从这里回听" : undefined} onClick={() => jumpTo(n.at)}>{fmtSec(n.at)}</button>
-                {editNote?.id === n.id ? (
-                  <textarea
-                    className="input heard-note-in"
-                    rows={2}
-                    autoFocus
-                    onFocus={(e) => e.currentTarget.setSelectionRange(e.currentTarget.value.length, e.currentTarget.value.length)}
-                    value={editNote.val}
-                    onChange={(e) => setEditNote({ id: n.id, val: e.target.value })}
-                    onBlur={() => {
-                      // 回车和 Esc 都靠失焦收尾，保存只在这一处，不会存两次
-                      if (cancelNoteRef.current) { cancelNoteRef.current = false; setEditNote(null); return; }
-                      void saveNote(detail.id, n.id, editNote.val);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") { e.preventDefault(); cancelNoteRef.current = true; e.currentTarget.blur(); return; }
-                      if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
-                      e.preventDefault();
-                      e.currentTarget.blur();
-                    }}
-                  />
-                ) : (
-                  <button type="button" className="heard-note-tx" title="点一下修改，清空就是删掉"
-                    onClick={() => setEditNote({ id: n.id, val: n.text })}>{n.text}</button>
-                )}
+                  );
+                })}
               </div>
             ))}
-          </div>
-          </div>
-        </div>
-      ) : (
-        <div className="heard-list">
-          {(data?.sessions || []).map((s) => {
-            const isRowActive = isListening && (listeningId === s.id || recRef.current?.sid === s.id);
-            return (
-              <div key={s.id} className="heard-row-wrap">
-                <button type="button" className="heard-row" onClick={() => void openSession(s.id)}>
-                  <div>
-                    <b>{s.title}</b>
-                    <small>{Math.max(1, Math.round(s.duration / 60))} 分钟 · {s.speakers_count || 1} 人</small>
-                  </div>
-                  <div className="heard-row-sum">
-                    {s.summary || (isRowActive ? "正在录音…" : (s.status === "stopped" ? "已停止录音 · 点一下继续录或整理纪要" : "点一下查看逐字稿"))}
-                  </div>
-                  <span className="note">{s.created_str}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`btn sm heard-row-del ${confirmDelId === s.id ? "danger" : ""}`}
-                  disabled={isRowActive}
-                  title={isRowActive ? "正在录音中，请先停止再删除" : "删除这场记录"}
-                  onClick={() => void deleteSessionById(s.id)}
-                >
-                  {confirmDelId === s.id ? "确认删除" : "删除"}
-                </button>
+            {data && sessions.length === 0 && (
+              <div className="heard-empty">
+                <Icon name="mic" size={26} />
+                <b>还没有听过的会</b>
+                <span>录音和逐字稿只存在本机</span>
+                <div className="heard-empty-acts">
+                  <button type="button" className="btn p" onClick={() => setStartPop({ resume: "" })}>● 开始录音</button>
+                  <button type="button" className="btn" onClick={() => importRef.current?.click()}>导入录音</button>
+                </div>
               </div>
-            );
-          })}
-          {data && data.sessions.length === 0 && (
-            <div className="hempty">点「开始录音」记一场会，或「导入录音」转写；录音和逐字稿只留在本机</div>
+            )}
+            {(data?.voiceprints || []).length > 0 && (
+              <details className="smore heard-voices">
+                <summary>记住的声音（{data!.voiceprints.length} 人）</summary>
+                <div className="mchips">
+                  {data!.voiceprints.map((v) => (
+                    <button key={v.name} type="button" title="点一下忘掉这个人的声音" onClick={async () => {
+                      await api(`/api/heard/voiceprints/${encodeURIComponent(v.name)}`, { method: "DELETE" });
+                      await refresh();
+                    }}>{v.name} ✕</button>
+                  ))}
+                </div>
+              </details>
+            )}
+          </div>
+        )}
+        {rowMenu && (
+          <div className="heard-pop heard-menu" style={{ left: rowMenu.x, top: rowMenu.y, position: "fixed" }}>
+            <button type="button" onClick={() => { setRowMenu(null); void openSession(rowMenu.id); }}>打开</button>
+            <button type="button" className="d"
+              disabled={isListening && (listeningId === rowMenu.id || recRef.current?.sid === rowMenu.id)}
+              onClick={() => void deleteSessionById(rowMenu.id)}>
+              {confirmDelId === rowMenu.id ? "再点一下确认删除" : "删除这场"}
+            </button>
+          </div>
+        )}
+      </>
+    );
+  };
+
+  // ---------- 详情 ----------
+  const renderAnswer = (text: string) => {
+    const parts = text.split(/(\[(?:\d{1,2}:)?\d{1,3}:\d{2}\])/);
+    return parts.map((p, i) => {
+      const m = p.match(/^\[(?:(\d{1,2}):)?(\d{1,3}):(\d{2})\]$/);
+      if (!m) return <span key={i}>{p}</span>;
+      const sec = Number(m[1] || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+      return <button key={i} type="button" className="heard-ref mono" onClick={() => gotoTime(sec)}>{fmtSec(sec)}</button>;
+    });
+  };
+
+  const renderHand = (d: HeardSessionDetail) => {
+    const items = [
+      ...(d.notes || []).map((n) => ({ kind: "note" as const, at: n.at, key: `n${n.id}`, n })),
+      ...(d.qa || []).map((x) => ({ kind: "qa" as const, at: x.at, key: `q${x.id}`, x })),
+    ].sort((a, b) => a.at - b.at);
+    return (
+      <div className="heard-card heard-hand">
+        <div className="heard-card-hd"><b>手记</b>{items.length > 0 && <span className="heard-count">{items.length}</span>}</div>
+        <div className="stick-wrap">
+        <div className="heard-feed" ref={feedStick.ref} onScroll={feedStick.onScroll}>
+          {items.length === 0 && (
+            <div className="heard-feed-empty">{isListeningHere ? "想到什么记一笔，听不清的问助手" : "记笔记，或者问这场会"}</div>
           )}
-          {(data?.voiceprints || []).length > 0 && (
-            <details className="smore" style={{ marginTop: 10 }}>
-              <summary>已记住的声音（{data!.voiceprints.length} 人）</summary>
-              <div className="mchips">
-                {data!.voiceprints.map((v) => (
-                  <button key={v.name} type="button" title="点一下忘记这个人的声音" onClick={async () => {
-                    await api(`/api/heard/voiceprints/${encodeURIComponent(v.name)}`, { method: "DELETE" });
-                    await refresh();
-                  }}>{v.name} ✕</button>
-                ))}
+          {items.map((it) => it.kind === "note" ? (
+            <div key={it.key} className="heard-it">
+              <button type="button" className="heard-it-t mono" onClick={() => gotoTime(it.n.at)}>{fmtSec(it.n.at)}</button>
+              {editNote?.id === it.n.id ? (
+                <textarea
+                  className="input heard-note-in"
+                  rows={2}
+                  autoFocus
+                  onFocus={(e) => e.currentTarget.setSelectionRange(e.currentTarget.value.length, e.currentTarget.value.length)}
+                  value={editNote.val}
+                  onChange={(e) => setEditNote({ id: it.n.id, val: e.target.value })}
+                  onBlur={() => {
+                    // 回车和 Esc 都靠失焦收尾，保存只在这一处，不会存两次
+                    if (cancelNoteRef.current) { cancelNoteRef.current = false; setEditNote(null); return; }
+                    void saveNote(d.id, it.n.id, editNote.val);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelNoteRef.current = true; e.currentTarget.blur(); return; }
+                    if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+                    e.preventDefault();
+                    e.currentTarget.blur();
+                  }}
+                />
+              ) : (
+                <button type="button" className="heard-note-tx" title="点一下修改，清空就是删掉"
+                  onClick={() => setEditNote({ id: it.n.id, val: it.n.text })}>{it.n.text}</button>
+              )}
+            </div>
+          ) : (
+            <div key={it.key} className={`heard-it qa ${it.x.status}`}>
+              <button type="button" className="heard-it-t mono" onClick={() => gotoTime(it.x.at)}>{fmtSec(it.x.at)}</button>
+              <div className="heard-qa">
+                <div className="heard-qa-q">{it.x.q}</div>
+                <div className="heard-qa-a">
+                  {it.x.status === "thinking" ? <span className="heard-thinking">正在想…</span> : (
+                    <Markdown text={linkRefs(it.x.a)} fileRef={(ref) => {
+                      const m = ref.match(/^#t=(\d+)$/);
+                      return m ? () => gotoTime(Number(m[1])) : null;
+                    }} />
+                  )}
+                </div>
+                {it.x.status !== "thinking" && (
+                  <button type="button" className="heard-qa-del" aria-label="删掉这条问答" title="删掉这条问答" onClick={() => void deleteQa(d.id, it.x.id)}>✕</button>
+                )}
               </div>
-            </details>
-          )}
+            </div>
+          ))}
         </div>
+        <JumpToLatest away={feedStick.away} fresh={feedStick.fresh} unit="条" onJump={feedStick.jump} />
+        </div>
+        <div className="heard-hand-in">
+          <div className="heard-seg" role="tablist">
+            <button type="button" role="tab" aria-selected={handMode === "note"} className={handMode === "note" ? "on" : ""} onClick={() => setHandMode("note")}>记一笔</button>
+            <button type="button" role="tab" aria-selected={handMode === "ask"} className={handMode === "ask" ? "on" : ""} onClick={() => setHandMode("ask")}>问助手</button>
+            <span className="sp" />
+            <span className="heard-kbd">{handMode === "note" ? "⏎ 记一笔　⌘⏎ 问助手" : "⏎ 发送"}</span>
+          </div>
+          <textarea
+            className="heard-hand-ta"
+            rows={2}
+            value={handIn}
+            placeholder={handMode === "note"
+              ? (isListeningHere ? `想到什么写下来（${fmtSec(elapsedSec)}）` : "想到什么写下来")
+              : (isListeningHere ? "问刚才说的，比如「预算定了多少」" : "问这场会")}
+            onChange={(e) => setHandIn(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              void submitHand(e.metaKey || e.ctrlKey ? "ask" : handMode);
+            }}
+          />
+        </div>
+      </div>
+    );
+  };
+
+  const renderSummary = (d: HeardSessionDetail) => {
+    if (summarizingId === d.id) {
+      return <div className="heard-finishing"><span className="heard-spin" /><span>正在整理纪要</span></div>;
+    }
+    if (d.summary) {
+      return (
+        <div className="heard-sum">
+          <p>{d.summary}</p>
+          {d.decisions?.length > 0 && (<><h4>决定</h4><ul>{d.decisions.map((x, i) => <li key={i}>{renderAnswer(x)}</li>)}</ul></>)}
+          {d.todos?.length > 0 && (
+            <><h4>待办</h4><ul>{d.todos.map((t, i) => <li key={i}>{t.who ? <b>{t.who}：</b> : null}{t.what}{t.when ? `（${t.when}）` : ""}</li>)}</ul></>
+          )}
+          {d.followups?.length > 0 && (<><h4>待跟进</h4><ul>{d.followups.map((x, i) => <li key={i}>{x}</li>)}</ul></>)}
+        </div>
+      );
+    }
+    if (isListeningHere) return <div className="heard-feed-empty">停止录音后整理</div>;
+    const has = Boolean(d.cues?.length || d.notes?.length || d.pending?.length);
+    return (
+      <div className="heard-empty small">
+        <Icon name="spark" size={22} />
+        <b>{has ? "还没整理" : "没有录到内容"}</b>
+        {has && <span>概要、决定和待办，笔记当重点</span>}
+        {has && <button type="button" className="btn p" onClick={() => void summarizeSession(d.id)}>整理纪要</button>}
+      </div>
+    );
+  };
+
+  const renderTranscript = (d: HeardSessionDetail) => (
+    <div className="stick-wrap">
+    <div className="heard-cues" ref={cuesStick.ref} onScroll={cuesStick.onScroll}>
+      {(d.cues || []).map((c, idx) => {
+        const nextStart = d.cues[idx + 1]?.start ?? Number.POSITIVE_INFINITY;
+        const playing = Boolean(d.audio_file) && playTime > 0 && playTime >= c.start && playTime < nextStart;
+        return (
+          <div key={idx} id={`heard-cue-${idx}`} className={`heard-cue ${c.marked ? "mark" : ""} ${playing ? "active" : ""} ${focusCue === idx ? "focus" : ""}`}>
+            <button type="button" className="heard-it-t mono" onClick={() => seekTo(c.start, true)} disabled={!d.audio_file}>{fmtSec(c.start)}</button>
+            <div className="heard-cue-body">
+              {editSp?.idx === idx ? (
+                <span className="heard-sp-edit">
+                  <input className="input" autoFocus value={editSp.val} onChange={(e) => setEditSp({ idx, val: e.target.value })} placeholder="真实姓名" />
+                  <button type="button" className="btn sm p" onClick={() => void rename("session")}>这场都改</button>
+                  <button type="button" className="btn sm" onClick={() => void rename("single")}>只改这句</button>
+                  <button type="button" className="lk" onClick={() => setEditSp(null)}>取消</button>
+                </span>
+              ) : (
+                <button type="button" className="heard-sp" title="点一下改说话人" onClick={() => setEditSp({ idx, val: c.speaker })}>{c.speaker}</button>
+              )}
+              <span className="heard-cue-tx">{c.text}</span>
+            </div>
+          </div>
+        );
+      })}
+      {(d.pending?.length ?? 0) > 0 && !(isListeningHere && !liveTranscribe) && (
+        <div className="heard-finishing"><span className="heard-spin" /><span>正在补转写，还有 {d.pending!.length} 段</span></div>
+      )}
+      {isListeningHere && !liveTranscribe ? (
+        <div className="heard-feed-empty">转写已暂停，录音照常</div>
+      ) : (!d.cues || d.cues.length === 0) && !(d.pending?.length) && (
+        <div className="heard-feed-empty">{isListeningHere ? "正在听，说话后几秒出字幕" : "没有逐字稿"}</div>
       )}
     </div>
+    <JumpToLatest away={cuesStick.away} fresh={cuesStick.fresh} unit="句" onJump={() => { setFocusCue(-1); cuesStick.jump(); }} />
+    </div>
+  );
+
+  const renderDetail = (d: HeardSessionDetail) => {
+    return (
+      <div className="heard-detail">
+        {isListeningHere && renderLiveStrip(false)}
+        {renderBanners()}
+        <div className="heard-body">
+          <div className="heard-card heard-left">
+            <div className="heard-tabs" role="tablist">
+              <button type="button" role="tab" aria-selected={tab === "summary"} className={tab === "summary" ? "on" : ""} onClick={() => setTab("summary")}>纪要</button>
+              <button type="button" role="tab" aria-selected={tab === "transcript"} className={tab === "transcript" ? "on" : ""} onClick={() => setTab("transcript")}>
+                逐字稿{d.cues?.length ? <span className="heard-count">{d.cues.length}</span> : null}
+              </button>
+            </div>
+            <div className="heard-left-body">
+              {tab === "summary" ? renderSummary(d) : renderTranscript(d)}
+            </div>
+            {d.audio_file && !isListeningHere && (
+              <AudioPlayer
+                src={rawUrl(`/api/heard/${d.id}/audio?v=${audioVer}`)}
+                audioRef={audioRef}
+                showRate
+                onTimeUpdate={setPlayTime}
+                marks={(d.notes || []).map((n) => ({ at: n.at, title: `${fmtSec(n.at)} ${n.text}` }))}
+              />
+            )}
+          </div>
+          {renderHand(d)}
+        </div>
+      </div>
+    );
+  };
+
+  const renderDetailHead = (d: HeardSessionDetail) => {
+    const primary = isListeningHere ? null : summarizingId === d.id ? (
+      <button type="button" className="btn sm" disabled>正在整理…</button>
+    ) : d.summary ? (
+      <button type="button" className="btn sm" onClick={() => void copyFile("notes")}>{copiedWhat === "notes" ? "已复制" : "复制纪要"}</button>
+    ) : tab === "summary" ? null : (
+      <button type="button" className="btn sm p" disabled={!(d.cues?.length || d.notes?.length || d.pending?.length)}
+        onClick={() => void summarizeSession(d.id)}>整理纪要</button>
+    );
+    const copy = (what: "all" | "audio" | "transcript" | "notes") => { setMenuOpen(false); void copyFile(what); };
+    const speakers = new Set((d.cues || []).map((c) => c.speaker)).size;
+    return (
+      <>
+        <button type="button" className="lk heard-back" onClick={() => setDetail(null)}>← 听到的</button>
+        <h1 className="heard-title">{d.title}</h1>
+        <span className="heard-meta">{d.created_str} · {fmtDur(d.duration)}{speakers > 1 ? ` · ${speakers} 人` : ""}</span>
+        <span className="sp" data-tauri-drag-region />
+        {primary}
+        <div className="heard-pop-anchor">
+          <button type="button" className="btn sm ghost" aria-label="更多" onClick={() => setMenuOpen((v) => !v)}>…</button>
+          {menuOpen && (
+            <div className="heard-pop heard-menu">
+              <button type="button" onClick={() => { setMenuOpen(false); api(`/api/heard/${d.id}/reveal`, { method: "POST" }).catch((e) => setNote((e as Error).message)); }}>在访达中显示</button>
+              <button type="button" onClick={() => copy("all")}>复制全部文件</button>
+              {d.audio_file && <button type="button" onClick={() => copy("audio")}>复制录音</button>}
+              {d.cues?.length > 0 && <button type="button" onClick={() => copy("transcript")}>复制逐字稿</button>}
+              <hr />
+              {!isListening && <button type="button" onClick={() => { setMenuOpen(false); setStartPop({ resume: d.id }); }}>继续录音…</button>}
+              {d.summary && !isListeningHere && <button type="button" disabled={!!summarizingId} onClick={() => { setMenuOpen(false); void summarizeSession(d.id); }}>重新整理纪要</button>}
+              <button type="button" onClick={() => setLocalOnly((v) => !v)}>只在本机整理{localOnly ? " ✓" : ""}</button>
+              <hr />
+              <button type="button" className="d" disabled={isListeningHere} onClick={() => void deleteSessionById(d.id)}>
+                {confirmDelId === d.id ? "再点一下确认删除" : "删除这场"}
+              </button>
+            </div>
+          )}
+          {startPop?.resume === d.id && renderStartPop(d.id)}
+        </div>
+      </>
+    );
+  };
+
+  return (
+    <section className="page heard-page">
+      <input ref={importRef} type="file" accept="audio/*,video/*" hidden onChange={(e) => {
+        const f = e.target.files?.[0];
+        if (f) void importFile(f);
+        e.target.value = "";
+      }} />
+      <div className="ph heard-ph" data-tauri-drag-region>
+        {detail ? renderDetailHead(detail) : (
+          <>
+            <h1>听到的</h1>
+            <label className="rsearch heard-search">
+              <Icon name="search" />
+              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜会议、人名、数字" />
+            </label>
+            <span className="sp" data-tauri-drag-region />
+            <button type="button" className="btn sm ghost" disabled={!!busy || starting || isListening} onClick={() => importRef.current?.click()}>导入</button>
+            <div className="heard-pop-anchor">
+              <button type="button" className="btn sm p" disabled={!!busy || starting || isListening} onClick={() => setStartPop(startPop ? null : { resume: "" })}>
+                {starting ? (curParsedMode === "system" ? "正在连接…" : "正在打开麦克风…") : "● 开始录音"}
+              </button>
+              {startPop?.resume === "" && renderStartPop("")}
+            </div>
+          </>
+        )}
+      </div>
+      <div className="pb heard-pb">
+        {detail ? renderDetail(detail) : renderList()}
+      </div>
+    </section>
   );
 }
