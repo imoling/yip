@@ -626,9 +626,47 @@ def browse_dirs(raw_path: str = "") -> dict:
     return {"path": str(base), "parent": parent, "dirs": dirs[:200]}
 
 
+RECENT_DONE_MS = 24 * 60 * 60 * 1000
+
+
+def _calc_project_status(
+    has_confirm: bool,
+    has_live: bool,
+    latest_done_at: int,
+    last_opened_at: int,
+    now_ms: int,
+) -> str:
+    if has_confirm:
+        return "confirm"
+    if has_live:
+        return "working"
+    if latest_done_at > last_opened_at and (now_ms - latest_done_at) <= RECENT_DONE_MS:
+        return "done"
+    return ""
+
+
+def _project_has_pending_confirm(pp: str) -> bool:
+    if db.q1(
+        "SELECT 1 FROM approvals a JOIN tasks t ON t.id=a.main_id WHERE a.status='pending' AND t.project_path=? LIMIT 1",
+        (pp,),
+    ):
+        return True
+    if db.q1(
+        "SELECT 1 FROM decisions d JOIN tasks t ON t.id=d.task_id WHERE d.status='pending_confirm' AND t.project_path=? LIMIT 1",
+        (pp,),
+    ):
+        return True
+    plan_wait = db.q1(
+        "SELECT 1 FROM tasks WHERE parent_id IS NULL AND project_path=? AND status='running' AND note='等你点头' LIMIT 1",
+        (pp,),
+    )
+    return bool(plan_wait)
+
+
 def list_projects(limit: int = 12) -> list[dict]:
     """最近项目。Yip 为目标新建的文件夹不算项目，只从「目标」进。"""
     from . import goals
+    now_ms = db.now()
     rows = db.q("SELECT * FROM projects ORDER BY last_opened_at DESC LIMIT ?", (limit * 3,))
     out = []
     for r in rows:
@@ -637,34 +675,50 @@ def list_projects(limit: int = 12) -> list[dict]:
             continue
         if len(out) >= limit:
             break
+        opened_at = int(r["last_opened_at"] or 0)
         out.append({
             "path": r["path"],
             "name": r["name"],
             "kind": r.get("kind") or "general",
             "label": PROFILES.get(r.get("kind") or "general", PROFILES["general"])["label"],
             "squad": r.get("squad") or [],
-            "last_opened_at": r["last_opened_at"],
-            **_activity(r["path"]),
+            "last_opened_at": opened_at,
+            **_activity(r["path"], opened_at, now_ms),
         })
     return out
 
 
-def _activity(pp: str) -> dict:
-    """项目卡第二行：最近一件事、谁在干、是不是还在干；挂没挂目标。"""
+def _activity(pp: str, last_opened_at: int, now_ms: int) -> dict:
+    """项目卡第二行与下拉状态：最近一件事、谁在干、运行状态（在干活 / 等你确认 / 刚完成）；挂没挂目标。"""
     from . import goals
     from .workers import registry
     j = db.q1("SELECT id, title, status, note, worker_id, kind, updated_at FROM tasks WHERE parent_id IS NULL "
               "AND project_path=? AND COALESCE(kind,'') NOT IN ('trial') ORDER BY updated_at DESC LIMIT 1", (pp,))
-    act: dict = {"live": False, "last": None, "has_goal": bool(goals.for_project(pp))}
+    live_row = db.q1(
+        "SELECT id FROM tasks WHERE parent_id IS NULL AND project_path=? "
+        "AND COALESCE(kind,'') NOT IN ('trial') AND status NOT IN ('done','failed','cancelled') LIMIT 1",
+        (pp,),
+    )
+    done_row = db.q1(
+        "SELECT updated_at FROM tasks WHERE parent_id IS NULL AND project_path=? "
+        "AND COALESCE(kind,'') NOT IN ('trial') AND status='done' ORDER BY updated_at DESC LIMIT 1",
+        (pp,),
+    )
+    has_live = bool(live_row)
+    has_confirm = _project_has_pending_confirm(pp)
+    latest_done_at = int(done_row["updated_at"]) if done_row else 0
+    run_status = _calc_project_status(has_confirm, has_live, latest_done_at, last_opened_at, now_ms)
+    act: dict = {"live": has_live, "run_status": run_status, "last": None, "has_goal": bool(goals.for_project(pp))}
     if j:
         kid = db.q1("SELECT worker_id, title, status, note FROM tasks WHERE parent_id=? ORDER BY updated_at DESC LIMIT 1", (j["id"],)) or {}
         wid = j.get("worker_id") or kid.get("worker_id")
         card = registry.get(wid) if wid else None
-        live = j["status"] not in db.TERMINAL
-        act.update(live=live, last={
-            "title": (kid.get("title") if live and kid else None) or j["title"],
+        j_live = j["status"] not in db.TERMINAL
+        act["last"] = {
+            "title": (kid.get("title") if j_live and kid else None) or j["title"],
             "who": card.name if card else "", "worker_id": wid or "",
-            "status": j["status"], "note": j.get("note") or "", "at": j["updated_at"]})
+            "status": j["status"], "note": j.get("note") or "", "at": j["updated_at"],
+        }
     return act
 
 

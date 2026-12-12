@@ -160,6 +160,8 @@ export interface ProjectSuggestion {
   prompt: string;
 }
 
+export type ProjectRunStatus = "working" | "confirm" | "done" | "";
+
 export interface ProjectSummary {
   path: string;
   name: string;
@@ -168,6 +170,7 @@ export interface ProjectSummary {
   squad: string[];
   last_opened_at: number;
   live?: boolean; // 有队员在干活
+  run_status?: ProjectRunStatus; // 下拉切换器状态：在干活 / 等你确认 / 刚完成
   has_goal?: boolean; // 挂着目标
   last?: { title: string; who: string; worker_id: string; status: string; note: string; at: number } | null;
 }

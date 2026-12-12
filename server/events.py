@@ -30,6 +30,9 @@ def unsubscribe(qu: asyncio.Queue) -> None:
 
 
 def publish(kind: str, data: dict) -> None:
+    if kind == "fs_changed":
+        from . import codechange
+        codechange.invalidate_snapshot(str(data.get("file") or data.get("path") or ""))
     msg = json.dumps({"type": kind, "data": data}, ensure_ascii=False)
     for qu in list(_subs):
         try:

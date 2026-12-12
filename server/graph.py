@@ -325,7 +325,7 @@ async def dispatch(s: SupervisorState) -> dict:
     if code:
         codechange.ensure_tmp(Path(pp))
     if code and not main_row.get("code_base"):  # 开工前拍快照，收尾时比出这件事改了什么；推翻重跑沿用第一次的
-        base = await asyncio.to_thread(codechange.snapshot, Path(pp))
+        base = await asyncio.to_thread(codechange.snapshot, Path(pp), use_cache=False)
         if base:
             db.update("tasks", mid, code_base=base)
     events.message(mid, "assistant", human_plan(lines, code=code), kind="plan", items=lines)
@@ -473,7 +473,7 @@ async def summarize(s: SupervisorState) -> dict:
         # 代码工程交「改动」：改了哪些文件、各加减几行、跑过的测试；编译产物、补丁、日志不交。审查意见有的话附一份报告
         from . import codechange
         root = Path(main["project_path"])
-        changed = await asyncio.to_thread(codechange.changes, root, main.get("code_base") or "")
+        changed = await asyncio.to_thread(codechange.changes, root, main.get("code_base") or "", use_cache=False)
         junk = [c for c in changed if codechange.is_junk(root / c["path"])]
         changed = [c for c in changed if c not in junk]
         if not changed and not junk:  # 不是 git 仓库或没拍到快照：按队员写过的源码文件列

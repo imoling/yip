@@ -53,6 +53,8 @@ async def delete_goal(gid: str):
                 with contextlib.suppress(Exception):
                     await runner.get().cancel_main(j["id"])
         project._WATCHED.pop(pp, None)
+        from .. import terminal
+        await terminal.close_project(pp)
     return {"ok": True, **goals.remove(gid)}
 
 

@@ -61,6 +61,8 @@ async def lifespan(app: FastAPI):
         wechat.BRIDGE.configure_handlers(on_say=say, on_approval=resolve_approval, on_decision=resolve_decision)
         await wechat.BRIDGE.start()
         yield
+        with contextlib.suppress(Exception):
+            await _terminal.shutdown()
         await wechat.BRIDGE.stop()
         await remote_approval.BRIDGE.stop()
         watcher.cancel()
@@ -305,11 +307,17 @@ async def records(q: str = "", status: str = "", before: int = 0, limit: int = 4
 
 
 @app.get("/api/tasks/{tid}")
-async def task_detail(tid: str):
+async def task_detail(tid: str, since: int = 0):
     t = db.task(tid) or _404()
     main = actions.main_of(t)
     ids = [main["id"]] + [k["id"] for k in db.children(main["id"])]
     ph = ",".join("?" * len(ids))
+    if since > 0:
+        rows = db.q(
+            f"SELECT * FROM task_events WHERE task_id IN ({ph}) AND id>? ORDER BY id ASC LIMIT 500",
+            (*ids, since),
+        )
+        return {"id": main["id"], "events": rows}
     main["children"] = db.children(main["id"])
     main["events"] = db.q(f"SELECT * FROM task_events WHERE task_id IN ({ph}) ORDER BY id DESC LIMIT 200", tuple(ids))
     main["decisions"] = db.q("SELECT * FROM decisions WHERE task_id=? ORDER BY id", (main["id"],))
@@ -804,6 +812,8 @@ async def _with_attachments(text: str, files: list[dict]) -> str:
 async def state(project_path: str = ""):
     """对话页或目录工作台一次拿齐：对应作用域的对话、最近的事（带子任务）、判断、待确认、产物。"""
     pp = str(Path(os.path.expanduser(project_path)).resolve()) if project_path.strip() else ""
+    if pp:
+        db.ex("UPDATE projects SET last_opened_at=? WHERE path=?", (db.now(), pp))
     jobs = db.main_tasks(project_path=pp)[:40]
     skip_ev = ("created", "planned", "dispatched", "summarized", "memorized", "queued", "constraint_added")
     skip_ph = ",".join("?" * len(skip_ev))

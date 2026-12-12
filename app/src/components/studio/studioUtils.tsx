@@ -1,10 +1,78 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
 // 工作台共享工具、常量与文件图标组件（从 Studio.tsx 拆出以降低主组件复杂度）。
 import { emit } from "../../bus";
-import type { AppState, ProfileCatalogItem } from "../../types";
+import type { AppState, ProfileCatalogItem, ProjectInfo, TreeNode } from "../../types";
 import { Icon } from "../Icon";
 
 export type WbTab = "log" | "changes" | "file" | "proto" | "context" | "flow";
+
+export const MAX_TERM_TABS = 4;
+
+export interface TermTab {
+  id: string;
+  subDir: string;
+  num: number;
+}
+
+export interface ProjectTermState {
+  tabs: TermTab[];
+  activeId: string;
+  open: boolean;
+  nextNum: number;
+}
+
+const TERM_STORE = new Map<string, ProjectTermState>();
+
+export function createTermTabId(): string {
+  const ts = Date.now().toString(36);
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `s_${ts}_${rand}`;
+}
+
+export function getSavedTermState(projectPath: string): ProjectTermState {
+  const hit = TERM_STORE.get(projectPath);
+  if (hit) return hit;
+  return { tabs: [], activeId: "", open: false, nextNum: 1 };
+}
+
+export function saveTermState(projectPath: string, st: ProjectTermState): void {
+  if (!projectPath) return;
+  TERM_STORE.set(projectPath, st);
+}
+
+export function dropTermState(projectPath: string): void {
+  if (!projectPath) return;
+  TERM_STORE.delete(projectPath);
+}
+
+export interface ProjectViewSnapshot {
+  project: ProjectInfo;
+  tree: TreeNode[];
+  files: string[];
+  state: AppState;
+}
+
+const VIEW_CACHE = new Map<string, ProjectViewSnapshot>();
+const MAX_VIEW_CACHE = 10;
+
+export function getProjectViewCache(projectPath: string): ProjectViewSnapshot | null {
+  return VIEW_CACHE.get(projectPath) || null;
+}
+
+export function setProjectViewCache(projectPath: string, snap: ProjectViewSnapshot): void {
+  if (!projectPath) return;
+  if (VIEW_CACHE.has(projectPath)) VIEW_CACHE.delete(projectPath);
+  else if (VIEW_CACHE.size >= MAX_VIEW_CACHE) {
+    const oldest = VIEW_CACHE.keys().next().value;
+    if (oldest) VIEW_CACHE.delete(oldest);
+  }
+  VIEW_CACHE.set(projectPath, snap);
+}
+
+export function dropProjectViewCache(projectPath: string): void {
+  if (!projectPath) return;
+  VIEW_CACHE.delete(projectPath);
+}
 
 /** 从流程页、审片条目点进小样时要跳到的那一秒：小样打开后（或已经开着）读一次 */
 let pendingSeek: { rel: string; sec: number } | null = null;

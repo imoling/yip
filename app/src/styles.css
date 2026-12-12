@@ -4763,14 +4763,79 @@ label.check {
 }
 .st-term-h {
   height: 32px;
-  padding: 0 12px;
+  padding: 0 8px;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   font-size: 11.5px;
   color: #9aa39d;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   cursor: default;
+}
+.st-term-tabs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.st-term-tabs::-webkit-scrollbar {
+  display: none;
+}
+.st-term-tab {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 5px;
+  color: #9aa39d;
+  background: transparent;
+}
+.st-term-tab:hover {
+  color: #dfe3e0;
+  background: rgba(255, 255, 255, 0.05);
+}
+.st-term-tab.on {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.11);
+}
+.st-term-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 6px;
+  font-size: 11.5px;
+  color: inherit;
+  white-space: nowrap;
+}
+.st-term-tab-x {
+  width: 16px;
+  height: 16px;
+  margin-right: 2px;
+  border-radius: 3px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  line-height: 1;
+  color: #7f8a83;
+}
+.st-term-tab-x:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.12);
+}
+.st-term-add {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #9aa39d;
+  flex: none;
+}
+.st-term-add:hover:not(:disabled) {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.08);
 }
 .st-term-st {
   color: #7f8a83;
@@ -4896,6 +4961,33 @@ label.check {
 .st-switch-menu .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .st-switch-menu small, .st-switch-menu kbd { font-size: 11px; color: var(--muted); font-family: inherit; }
 .st-switch-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
+.st-proj-st {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+}
+.st-proj-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.st-proj-st.s-confirm {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+.st-proj-st.s-done {
+  color: var(--sheet);
+  background: color-mix(in srgb, var(--sheet) 12%, transparent);
+}
 .st-item.mod .nm { color: var(--amber); }
 .st-mod { font-size: 10px; color: var(--amber); margin-left: auto; padding-right: 2px; }
 

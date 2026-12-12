@@ -484,6 +484,8 @@ async def delete_project(raw_path: str, trash_folder: bool = False) -> dict:
     db.ex("DELETE FROM messages WHERE project_path=?", (key,))
     db.ex("DELETE FROM projects WHERE path=?", (key,))
     _WATCHED.pop(key, None)
+    from . import terminal
+    await terminal.close_project(key)
     trashed = ""
     if trash_folder and Path(key).is_dir():
         if sys.platform == "darwin":

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 imoling <imoling.cn@gmail.com>. Apache License 2.0, see LICENSE.
-// 工作台对话流内联的多队员执行步骤树与耗时/工具聚合。
+// 工作台对话流内联的多队员执行步骤树与耗时/工具聚合（同一件事共享增量事件流）。
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api";
 import { useTaskStream } from "../../store";
@@ -102,13 +102,143 @@ function toLines(evs: TaskEvent[], arts: Artifact[], root: string): FlowLine[] {
   return out;
 }
 
+// ---------- 按主任务合并请求并按 since 游标增量拉取事件 ----------
+
+interface JobEventSlot {
+  events: TaskEvent[] | null;
+  maxId: number;
+  inflight: boolean;
+  queued: boolean;
+  timer: number | null;
+  listeners: Set<() => void>;
+}
+
+const JOB_SLOTS = new Map<string, JobEventSlot>();
+const MAX_CACHED_JOBS = 60;
+
+function getOrCreateSlot(jobId: string): JobEventSlot {
+  const hit = JOB_SLOTS.get(jobId);
+  if (hit) return hit;
+  if (JOB_SLOTS.size >= MAX_CACHED_JOBS) {
+    for (const [oldId, oldSlot] of JOB_SLOTS) {
+      if (oldSlot.listeners.size === 0 && !oldSlot.inflight) {
+        JOB_SLOTS.delete(oldId);
+        break;
+      }
+    }
+  }
+  const created: JobEventSlot = {
+    events: null,
+    maxId: 0,
+    inflight: false,
+    queued: false,
+    timer: null,
+    listeners: new Set(),
+  };
+  JOB_SLOTS.set(jobId, created);
+  return created;
+}
+
+function mergeEvents(existing: TaskEvent[] | null, incoming: TaskEvent[]): { list: TaskEvent[]; maxId: number } {
+  const byId = new Map<number, TaskEvent>();
+  for (const e of existing || []) byId.set(e.id, e);
+  for (const e of incoming) byId.set(e.id, e);
+  const list = Array.from(byId.values()).sort((a, b) => a.id - b.id);
+  const maxId = list.length > 0 ? list[list.length - 1].id : 0;
+  return { list, maxId };
+}
+
+function notifySlot(slot: JobEventSlot): void {
+  slot.listeners.forEach((fn) => fn());
+}
+
+function runSlotFetch(jobId: string, slot: JobEventSlot): void {
+  if (slot.inflight) {
+    slot.queued = true;
+    return;
+  }
+  slot.inflight = true;
+  const url = slot.maxId > 0 ? `/api/tasks/${jobId}?since=${slot.maxId}` : `/api/tasks/${jobId}`;
+  api<{ events: TaskEvent[] }>(url)
+    .then((r) => {
+      const incoming = r.events || [];
+      if (slot.events === null || incoming.length > 0) {
+        const merged = mergeEvents(slot.events, incoming);
+        slot.events = merged.list;
+        slot.maxId = merged.maxId;
+        notifySlot(slot);
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      slot.inflight = false;
+      if (slot.queued) {
+        slot.queued = false;
+        scheduleSlotFetch(jobId, 250);
+      }
+    });
+}
+
+function scheduleSlotFetch(jobId: string, delayMs: number): void {
+  const slot = getOrCreateSlot(jobId);
+  if (delayMs <= 0 && slot.events === null) {
+    runSlotFetch(jobId, slot);
+    return;
+  }
+  if (slot.timer !== null) return;
+  slot.timer = window.setTimeout(() => {
+    slot.timer = null;
+    runSlotFetch(jobId, slot);
+  }, delayMs);
+}
+
+function useSharedJobEvents(
+  jobId: string,
+  kid: Task,
+  live: boolean,
+  frozen: boolean,
+  fsTick: number,
+): TaskEvent[] | null {
+  const [, bump] = useState(0);
+  const prevStatusRef = useRef(kid.status);
+  const slot = getOrCreateSlot(jobId);
+
+  useEffect(() => {
+    const fn = () => bump((n) => n + 1);
+    slot.listeners.add(fn);
+    return () => {
+      slot.listeners.delete(fn);
+    };
+  }, [jobId, slot]);
+
+  const recent = kid.recent_events;
+  const lastEv = recent && recent.length > 0 ? recent[recent.length - 1].id : 0;
+
+  useEffect(() => {
+    const statusChanged = prevStatusRef.current !== kid.status;
+    prevStatusRef.current = kid.status;
+    if (kid.status === "waiting" || frozen) return;
+    if (slot.events === null) {
+      scheduleSlotFetch(jobId, 0);
+      return;
+    }
+    // /api/state 已带回子任务最新事件 id：仅当出现新事件、状态切换、或未携带 recent_events 时才增量拉取
+    const hasNewHint = recent === undefined ? live : lastEv > slot.maxId;
+    if (hasNewHint || statusChanged) {
+      scheduleSlotFetch(jobId, 250);
+    }
+  }, [jobId, kid.id, kid.status, kid.updated_at, lastEv, live ? fsTick : 0, frozen, recent, live, slot]);
+
+  if (slot.events === null) return null;
+  return slot.events.filter((e) => e.task_id === kid.id);
+}
+
 /** 一个队员在这件事里的过程：名字一行，下面一条细线串起他的每一步 */
 export function KidFlow({ kid, fsTick, ctx, projectPath, jobId, since, until, defaultOpen = true }: {
   kid: Task; fsTick: number; ctx: Ctx; projectPath: string; jobId: string;
   /** 驻场模式按轮显示：只看 since 到 until 之间的步骤；until 为空是正在做的这一轮 */
   since?: number; until?: number; defaultOpen?: boolean;
 }) {
-  const [allEvs, setEvs] = useState<TaskEvent[] | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
   const liveSay = useTaskStream(kid.id);
   const ranged = since !== undefined;
@@ -121,20 +251,11 @@ export function KidFlow({ kid, fsTick, ctx, projectPath, jobId, since, until, de
     else if (wasLive.current && ranged) setOpen(false);
     wasLive.current = live;
   }, [live, ranged]);
-  const lastEv = kid.recent_events?.[kid.recent_events.length - 1]?.id || 0;
-  const frozen = ranged && !live && allEvs !== null; // 做完的那几轮步骤不会再变，不用再拉
-  const evs = allEvs && ranged ? allEvs.filter((e) => e.created_at >= since! - 500 && (until === undefined || e.created_at <= until)) : allEvs;
 
-  useEffect(() => {
-    if (kid.status === "waiting" || frozen) return;
-    let cancelled = false;
-    const t = window.setTimeout(() => {
-      api<{ events: TaskEvent[] }>(`/api/tasks/${kid.id}`)
-        .then((r) => { if (!cancelled) setEvs(r.events.filter((e) => e.task_id === kid.id).sort((a, b) => a.id - b.id)); })
-        .catch(() => {});
-    }, allEvs ? 250 : 0);
-    return () => { cancelled = true; window.clearTimeout(t); };
-  }, [kid.id, kid.status, kid.updated_at, lastEv, live ? fsTick : 0, frozen]); // eslint-disable-line react-hooks/exhaustive-deps
+  const hasLoaded = (JOB_SLOTS.get(jobId)?.events ?? null) !== null;
+  const frozen = ranged && !live && hasLoaded; // 做完的那几轮步骤不会再变，不用再拉
+  const allEvs = useSharedJobEvents(jobId, kid, live, frozen, fsTick);
+  const evs = allEvs && ranged ? allEvs.filter((e) => e.created_at >= since! - 500 && (until === undefined || e.created_at <= until)) : allEvs;
 
   const w = ctx.workers.find((x) => x.id === kid.worker_id);
   const name = w?.name || kid.worker_id || "队员";
@@ -176,13 +297,13 @@ export function KidFlow({ kid, fsTick, ctx, projectPath, jobId, since, until, de
             const tip = hmTime(l.k === "read" ? l.items[0].at : l.at);
             if (l.k === "think") return <div key={l.id} className="fl-l think" title={tip}>{l.text}</div>;
             if (l.k === "read") {
-              const open = openId === l.id;
+              const isOpen = openId === l.id;
               return (
                 <div key={l.id} className="fl-l" title={tip}>
-                  <button className="fl-fold-l" onClick={() => setOpenId(open ? null : l.id)}>
-                    <Icon name={open ? "chev" : "right"} size={11} />{readSummary(l.items)}
+                  <button className="fl-fold-l" onClick={() => setOpenId(isOpen ? null : l.id)}>
+                    <Icon name={isOpen ? "chev" : "right"} size={11} />{readSummary(l.items)}
                   </button>
-                  {open && <div className="fl-sub-list">{l.items.map((x, i) => <div key={i} className="mono">{x.text}</div>)}</div>}
+                  {isOpen && <div className="fl-sub-list">{l.items.map((x, i) => <div key={i} className="mono">{x.text}</div>)}</div>}
                 </div>
               );
             }
@@ -193,15 +314,15 @@ export function KidFlow({ kid, fsTick, ctx, projectPath, jobId, since, until, de
                 </button>
               );
             if (l.k === "run") {
-              const open = openId === l.id;
+              const isOpen = openId === l.id;
               return (
                 <div key={l.id} className="fl-l" title={tip}>
-                  <button className="fl-fold-l run" onClick={() => setOpenId(open ? null : l.id)}>
+                  <button className="fl-fold-l run" onClick={() => setOpenId(isOpen ? null : l.id)}>
                     <span className="fl-k">跑</span>
                     <span className="mono cmd">{l.cmd}</span>
                     {l.code === 0 ? <span className="ok">✓</span> : l.code != null ? <span className="bad">✗ 退出码 {l.code}</span> : null}
                   </button>
-                  {open && l.output && <pre className="fl-out sel">{l.output}</pre>}
+                  {isOpen && l.output && <pre className="fl-out sel">{l.output}</pre>}
                 </div>
               );
             }

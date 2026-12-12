@@ -22,25 +22,25 @@ def _repo(tmp: Path) -> Path:
 def test_changes_since_snapshot_only(tmp_path):
     r = _repo(tmp_path)
     (r / "a.go").write_text("package a\n\nfunc A() { _ = 1 }\n")  # 开工前就有的改动
-    base = codechange.snapshot(r)
+    base = codechange.snapshot(r, use_cache=False)
     assert base
     staged_before = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=r, capture_output=True, text=True).stdout
     (r / "a.go").write_text("package a\n\nfunc A() { _ = 2 }\nfunc B() {}\n")
     (r / "b_test.go").write_text("package a\n")
     (r / "bin").mkdir()
     (r / "bin" / "tool").write_bytes(b"\0" * 10)
-    got = {c["path"]: c for c in codechange.changes(r, base)}
+    got = {c["path"]: c for c in codechange.changes(r, base, use_cache=True)}
     assert set(got) == {"a.go", "b_test.go"}, "忽略的不算"
     assert got["a.go"]["add"] == 2 and got["a.go"]["del"] == 1, "只算开工后的那部分"
     assert got["b_test.go"]["status"] == "A"
-    assert "func B" in codechange.file_diff(r, base, "a.go")
+    assert "func B" in codechange.file_diff(r, base, "a.go", use_cache=True)
     after = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=r, capture_output=True, text=True).stdout
     assert after == staged_before, "不动主人的暂存区"
 
 
 def test_not_a_repo(tmp_path):
-    assert codechange.snapshot(tmp_path) == ""
-    assert codechange.changes(tmp_path, "") == []
+    assert codechange.snapshot(tmp_path, use_cache=False) == ""
+    assert codechange.changes(tmp_path, "", use_cache=True) == []
 
 
 def test_junk(tmp_path):
@@ -64,10 +64,10 @@ def test_checks_keep_last_run():
 
 def test_tmp_is_self_ignored(tmp_path):
     r = _repo(tmp_path)
-    base = codechange.snapshot(r)
+    base = codechange.snapshot(r, use_cache=False)
     d = codechange.ensure_tmp(r)
     (d / "imls-test").write_bytes(b"\0")
-    assert codechange.changes(r, base) == [], ".yip/tmp 自己忽略自己"
+    assert codechange.changes(r, base, use_cache=False) == [], ".yip/tmp 自己忽略自己"
     codechange.clean_tmp(r)
     assert [x.name for x in d.iterdir()] == [".gitignore"]
 
@@ -82,10 +82,10 @@ def test_checks_drop_fixed_failures_and_read_output():
 
 def test_cache_not_listed(tmp_path):
     r = _repo(tmp_path)
-    base = codechange.snapshot(r)
+    base = codechange.snapshot(r, use_cache=False)
     (r / "__pycache__").mkdir()
     (r / "__pycache__" / "a.cpython-312.pyc").write_bytes(b"\0")
-    assert codechange.changes(r, base) == []
+    assert codechange.changes(r, base, use_cache=False) == []
 
 
 def test_snapshot_skips_deps_and_reuses_index(tmp_path):
@@ -97,11 +97,11 @@ def test_snapshot_skips_deps_and_reuses_index(tmp_path):
     (d / "a.py").write_text("x = 1\n")
     for a in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"], ["add", "-A"], ["commit", "-qm", "i"]):
         subprocess.run(["git", *a], cwd=d, check=True, capture_output=True)
-    base = codechange.snapshot(d)
+    base = codechange.snapshot(d, use_cache=False)
     (d / "web" / "node_modules" / "x").mkdir(parents=True)
     (d / "web" / "node_modules" / "x" / "i.js").write_text("big\n")
     (d / "a.py").write_text("x = 2\n")
-    got = codechange.changes(d, base)
+    got = codechange.changes(d, base, use_cache=False)
     assert [c["path"] for c in got] == ["a.py"]
     assert (d / ".git" / "yip" / "index").exists()
     staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=d, capture_output=True, text=True).stdout

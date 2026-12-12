@@ -293,7 +293,7 @@ def test_code_project_delivers_changes_not_files(tmp_path):
     db.insert("tasks", id=cid, parent_id=mid, label="A", title="修监听", goal="修", constraints=[], status="done",
               worker_id="developer", result="改好了，go test 通过", created_at=db.now(), updated_at=db.now())
     from server import codechange
-    db.update("tasks", mid, code_base=codechange.snapshot(d))
+    db.update("tasks", mid, code_base=codechange.snapshot(d, use_cache=False))
     (d / "main.go").write_text("package main\n\nfunc main() {}\n")
     (d / "run.log").write_text("x")
     ctx = SimpleNamespace(task_id=cid, main_id=mid, worker_id="developer")

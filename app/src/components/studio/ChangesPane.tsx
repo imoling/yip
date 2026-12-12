@@ -26,33 +26,79 @@ function useSerialLoad() {
   }, []);
 }
 
-export function ChangesPane({ projectPath, taskId, rel, fsTick, jobTitle, onScope, onPick, onOpenFile }: {
-  projectPath: string; taskId: string; rel: string; fsTick: number; jobTitle: string;
-  onScope: (taskId: string) => void; onPick: (rel: string) => void; onOpenFile: (rel: string) => void;
+export function ChangesPane({
+  projectPath,
+  taskId,
+  rel,
+  fsTick,
+  jobTitle,
+  onScope,
+  onPick,
+  onOpenFile,
+  onDirtySync,
+}: {
+  projectPath: string;
+  taskId: string;
+  rel: string;
+  fsTick: number;
+  jobTitle: string;
+  onScope: (taskId: string) => void;
+  onPick: (rel: string) => void;
+  onOpenFile: (rel: string) => void;
+  onDirtySync?: (files: CodeChange[]) => void;
 }) {
   const [files, setFiles] = useState<CodeChange[] | null>(null);
   const [repo, setRepo] = useState(true);
   const [diff, setDiff] = useState<string | null>(null);
   const q = `path=${encodeURIComponent(projectPath)}&task=${encodeURIComponent(taskId)}`;
+  const syncRef = useRef(onDirtySync);
+  syncRef.current = onDirtySync;
 
   // 队员写文件时 fsTick 一直在跳：同一时间只发一个请求，跳的期间攒着，回来后补一次
   const listLoad = useSerialLoad();
+  const prevQRef = useRef("");
   useEffect(() => {
-    const t = window.setTimeout(() => listLoad(q, (fresh) =>
+    const immediate = prevQRef.current !== q;
+    prevQRef.current = q;
+    const trigger = () => listLoad(q, (fresh) =>
       api<{ files: CodeChange[]; repo: boolean }>(`/api/projects/changes?${q}`)
-        .then((r) => { if (fresh()) { setFiles(r.files); setRepo(r.repo); } })
-        .catch(() => { if (fresh()) setFiles([]); })), 400);
+        .then((r) => {
+          if (!fresh()) return;
+          setFiles(r.files);
+          setRepo(r.repo);
+          if (!taskId && syncRef.current) syncRef.current(r.files);
+        })
+        .catch(() => { if (fresh()) setFiles([]); }));
+    if (immediate) {
+      trigger();
+      return;
+    }
+    const t = window.setTimeout(trigger, 400);
     return () => window.clearTimeout(t);
-  }, [q, fsTick, listLoad]);
+  }, [q, taskId, fsTick, listLoad]);
 
   const cur = files?.some((f) => f.path === rel) ? rel : files?.[0]?.path || "";
   const diffLoad = useSerialLoad();
+  const prevDiffKeyRef = useRef("");
   useEffect(() => {
-    if (!cur) { setDiff(null); return; }
+    if (!cur) {
+      prevDiffKeyRef.current = "";
+      setDiff(null);
+      return;
+    }
     const key = `${q}|${cur}`;
-    diffLoad(key, (fresh) => api<{ diff: string }>(`/api/projects/diff?${q}&rel=${encodeURIComponent(cur)}`)
-      .then((r) => { if (fresh()) setDiff(r.diff); })
-      .catch(() => { if (fresh()) setDiff(""); }));
+    const immediate = prevDiffKeyRef.current !== key;
+    prevDiffKeyRef.current = key;
+    const trigger = () => diffLoad(key, (fresh) =>
+      api<{ diff: string }>(`/api/projects/diff?${q}&rel=${encodeURIComponent(cur)}`)
+        .then((r) => { if (fresh()) setDiff(r.diff); })
+        .catch(() => { if (fresh()) setDiff(""); }));
+    if (immediate) {
+      trigger();
+      return;
+    }
+    const t = window.setTimeout(trigger, 400);
+    return () => window.clearTimeout(t);
   }, [cur, q, fsTick, diffLoad]);
 
   return (

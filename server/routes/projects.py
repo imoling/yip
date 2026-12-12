@@ -347,7 +347,7 @@ async def project_changes(path: str, task: str = ""):
         root, base = await asyncio.to_thread(_change_base, path, task)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    files = await asyncio.to_thread(codechange.changes, root, base) if base else []
+    files = await asyncio.to_thread(codechange.changes, root, base, use_cache=True) if base else []
     return {"files": files, "repo": bool(base), "task": task}
 
 
@@ -358,7 +358,7 @@ async def project_diff(path: str, rel: str, task: str = ""):
         root, base = await asyncio.to_thread(_change_base, path, task)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    return {"rel": rel, "diff": await asyncio.to_thread(codechange.file_diff, root, base, rel) if base else ""}
+    return {"rel": rel, "diff": await asyncio.to_thread(codechange.file_diff, root, base, rel, use_cache=True) if base else ""}
 
 
 @router.put("/api/projects/file")

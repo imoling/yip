@@ -25,13 +25,22 @@ import { FlowTrace, KidFlow } from "./studio/FlowTrace";
 import { defaultTab, ProjectSetupCard, ProtoWorkbench } from "./studio/SetupAndProto";
 import { GeneralLedgerStage, StageViewer } from "./studio/StageViewer";
 import {
+  createTermTabId,
+  dropProjectViewCache,
+  dropTermState,
   EMPTY_STATE,
   extractDroppedFiles,
   FALLBACK_PROFILES,
+  getProjectViewCache,
+  getSavedTermState,
   home,
+  MAX_TERM_TABS,
   parentDir,
+  saveTermState,
   seekTo,
+  setProjectViewCache,
   type DroppedItem,
+  type TermTab,
   type WbTab,
 } from "./studio/studioUtils";
 
@@ -90,8 +99,12 @@ export function Studio(p: Props) {
   const [sureDel, setSureDel] = useState(false);
   const [newProj, setNewProj] = useState(false);
   const [banner, setBanner] = useState<string | null>(null); // 第一次打开、自动认的类型：顶上一条横幅能改
-  const [termOpen, setTermOpen] = useState(false); // 终端从右栏底部升起
-  const [termSubDir, setTermSubDir] = useState(""); // 右键子文件夹「在终端中打开」时的目录
+  const [termOpen, setTermOpen] = useState(false); // 终端面板是否展开可见（收起仅隐藏不卸载）
+  const [termTabs, setTermTabs] = useState<TermTab[]>([]);
+  const [activeTermId, setActiveTermId] = useState("");
+  const termSeqRef = useRef(1);
+  const termPathRef = useRef("");
+  const openSeqRef = useRef(0);
   const [prevTab, setPrevTab] = useState<WbTab>("file"); // 看上下文前在哪个页签
   const [dropTarget, setDropTarget] = useState<string | null>(null); // null 未拖；"" 根目录；其他为子文件夹 rel
   const [pasteDir, setPasteDir] = useState<string>(""); // 最近在目录树点选的目标目录（⌘V 粘贴落点）
@@ -246,45 +259,98 @@ export function Studio(p: Props) {
     setRightOpen(true);
   }, []);
 
+  const applyProjectTerm = useCallback((nextKey: string) => {
+    const savedTerm = getSavedTermState(nextKey);
+    termPathRef.current = nextKey;
+    termSeqRef.current = savedTerm.nextNum;
+    setTermTabs(savedTerm.tabs);
+    setActiveTermId(savedTerm.activeId);
+    setTermOpen(savedTerm.open);
+    if (savedTerm.tabs.length > 0) return;
+    api<{ sessions: { session_id: string; sub_dir: string }[] }>(
+      `/api/projects/terminals?path=${encodeURIComponent(nextKey)}`,
+    ).then((tr) => {
+      if (termPathRef.current !== nextKey || !tr.sessions?.length) return;
+      setTermTabs((cur) => {
+        if (cur.length > 0) return cur;
+        const restored = tr.sessions.map((s, idx) => ({ id: s.session_id, subDir: s.sub_dir || "", num: idx + 1 }));
+        termSeqRef.current = restored.length + 1;
+        setActiveTermId(restored[0].id);
+        return restored;
+      });
+    }).catch(() => {});
+  }, []);
+
   const openDir = useCallback(async (dirPath: string): Promise<ProjectInfo | null> => {
     if (!dirPath) return null;
     setErr("");
+    setSwitcher(false);
+    const reqSeq = ++openSeqRef.current;
+    const cached = getProjectViewCache(dirPath);
+    if (cached && cached.project.configured) {
+      setBanner(null);
+      applyProjectTerm(cached.project.path);
+      setCurPath(cached.project.path);
+      if (!cached.project.goal_owned) localStorage.setItem("yip.studio.last", cached.project.path);
+      setProject(cached.project);
+      setTree(cached.tree);
+      setFlatFiles(cached.files);
+      setProjState(cached.state);
+      setOpenRel(cached.project.primary_file || "");
+      setShowSetup(false);
+      setChangeTask("");
+      setChangeRel("");
+      setWbTab(defaultTab(cached.project));
+    }
     try {
       type Opened = { project: ProjectInfo; profiles?: ProfileCatalogItem[]; tree: TreeNode[]; files: string[] };
-      let r = await api<Opened>("/api/projects/open", { body: { path: dirPath } });
+      const [opened0, st0] = await Promise.all([
+        api<Opened>("/api/projects/open", { body: { path: dirPath } }),
+        api<AppState>(`/api/state?project_path=${encodeURIComponent(dirPath)}`),
+      ]);
+      if (openSeqRef.current !== reqSeq) return opened0.project;
+      let r = opened0;
       let proj = r.project;
-      setBanner(null);
+      if (!cached) setBanner(null);
       if (!proj.configured) {  // 第一次打开：按自动识别的类型和推荐小队直接配好，不弹设定卡
         proj = await api<ProjectInfo>("/api/projects/configure", {
           body: { path: proj.path, kind: "auto", squad: proj.recommended_squad || [] },
         });
+        if (openSeqRef.current !== reqSeq) return proj;
         setBanner(proj.label);
         if (proj.pipeline && !r.project.pipeline) {  // 刚搭上出片流程，多了文件：重读一遍树
           r = await api<Opened>("/api/projects/open", { body: { path: dirPath } });
+          if (openSeqRef.current !== reqSeq) return proj;
           proj = { ...r.project, label: proj.label };
         }
       }
       r.project = proj;
-      setCurPath(r.project.path);
+      const nextKey = r.project.path;
+      if (!cached || cached.project.path !== nextKey) {
+        applyProjectTerm(nextKey);
+        setOpenRel(r.project.primary_file || "");
+        setShowSetup(false);
+        setChangeTask("");
+        setChangeRel("");
+        setWbTab(defaultTab(r.project));
+      }
+      setCurPath(nextKey);
       if (!r.project.goal_owned) localStorage.setItem("yip.studio.last", r.project.path);
       setProject(r.project);
       if (r.profiles?.length) setProfiles(r.profiles);
       setTree(r.tree);
       setFlatFiles(r.files);
-      setOpenRel(r.project.primary_file || "");
-      setShowSetup(false);
-      setChangeTask("");
-      setChangeRel("");
-      setSwitcher(false);
-      setWbTab(defaultTab(r.project));
-      await loadState(r.project.path);
+      const finalState = nextKey === dirPath ? st0 : await api<AppState>(`/api/state?project_path=${encodeURIComponent(nextKey)}`);
+      if (openSeqRef.current !== reqSeq) return r.project;
+      setProjState(finalState);
+      setProjectViewCache(nextKey, { project: r.project, tree: r.tree, files: r.files, state: finalState });
       p.onChanged();
       return r.project;
     } catch (e) {
-      setErr(`打不开项目：${(e as Error).message}`);
+      if (openSeqRef.current === reqSeq) setErr(`打不开项目：${(e as Error).message}`);
       return null;
     }
-  }, [loadState, p]);
+  }, [applyProjectTerm, p]);
 
   /** 原生访达选文件夹（Tauri Dialog 优先，后端 osascript 兜底） */
   const pickNativeFolder = useCallback(async () => {
@@ -341,6 +407,64 @@ export function Studio(p: Props) {
     }
   }, [p.initialPath]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const addTermTab = useCallback((sub: string) => {
+    if (!curPath) return;
+    if (termTabs.length >= MAX_TERM_TABS) {
+      setErr("每个项目最多开 4 个终端");
+      setRightOpen(true);
+      setTermOpen(true);
+      return;
+    }
+    const num = termSeqRef.current;
+    termSeqRef.current = num + 1;
+    const id = createTermTabId();
+    setTermTabs((prev) => [...prev, { id, subDir: sub, num }]);
+    setActiveTermId(id);
+    setRightOpen(true);
+    setTermOpen(true);
+  }, [curPath, termTabs.length]);
+
+  const toggleTerminal = useCallback(() => {
+    if (!curPath) return;
+    if (rightOpen && termOpen) {
+      setTermOpen(false);
+      return;
+    }
+    if (termTabs.length === 0) {
+      addTermTab("");
+      return;
+    }
+    setRightOpen(true);
+    setTermOpen(true);
+  }, [curPath, rightOpen, termOpen, termTabs.length, addTermTab]);
+
+  const openTerminalIn = useCallback((sub: string) => {
+    const hit = termTabs.find((t) => t.subDir === sub);
+    if (hit) {
+      setActiveTermId(hit.id);
+      setRightOpen(true);
+      setTermOpen(true);
+      return;
+    }
+    addTermTab(sub);
+  }, [termTabs, addTermTab]);
+
+  const closeTermTab = useCallback((tabId: string) => {
+    const idx = termTabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const next = termTabs.filter((t) => t.id !== tabId);
+    setTermTabs(next);
+    if (next.length === 0) {
+      setActiveTermId("");
+      setTermOpen(false);
+    } else if (activeTermId === tabId) {
+      setActiveTermId(next[Math.min(idx, next.length - 1)].id);
+    }
+    if (curPath) {
+      api("/api/projects/terminal/close", { body: { path: curPath, session_id: tabId } }).catch(() => {});
+    }
+  }, [termTabs, activeTermId, curPath]);
+
   // 全局快捷键：⌘O 打开文件夹，⌘J / ⌘` 开终端，⇧⌘F 开文件预览，⇧⌘B 开原型，⇧⌘M 开项目上下文
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -354,8 +478,7 @@ export function Studio(p: Props) {
         setNewProj(true);
       } else if (!e.shiftKey && (k === "j" || e.key === "`")) {
         e.preventDefault();
-        if (rightOpen && termOpen) setTermOpen(false);
-        else { setRightOpen(true); setTermOpen(true); }
+        toggleTerminal();
       } else if (e.shiftKey && k === "f") {
         e.preventDefault();
         openWorkbench("file", openRel || project?.primary_file || "");
@@ -385,7 +508,7 @@ export function Studio(p: Props) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pickNativeFolder, rightOpen, termOpen, wbTab, openWorkbench, openRel, project?.primary_file, curPath, leftOpen, pasteDir, pasteIntoTree]);
+  }, [pickNativeFolder, toggleTerminal, wbTab, openWorkbench, openRel, project?.primary_file, curPath, leftOpen, pasteDir, pasteIntoTree]);
 
   useEffect(() => {
     setPasteDir("");
@@ -393,8 +516,17 @@ export function Studio(p: Props) {
     setTreeMenu(null);
     setRenaming(null);
     setCreatingDir(null);
-    setTermSubDir("");
   }, [curPath]);
+
+  useEffect(() => {
+    if (!curPath || termPathRef.current !== curPath) return;
+    saveTermState(curPath, {
+      tabs: termTabs,
+      activeId: activeTermId,
+      open: termOpen,
+      nextNum: termSeqRef.current,
+    });
+  }, [curPath, termTabs, activeTermId, termOpen]);
 
   const commitRename = useCallback(async () => {
     if (!renaming || !curPath) return;
@@ -443,12 +575,6 @@ export function Studio(p: Props) {
     }
   }, [curPath, openRel, loadTree]);
 
-  const openTerminalIn = useCallback((sub = "") => {
-    setTermSubDir(sub);
-    setRightOpen(true);
-    setTermOpen(true);
-  }, []);
-
   const compactResident = useCallback(async () => {
     if (!curPath || compacting) return;
     setErr("");
@@ -485,22 +611,29 @@ export function Studio(p: Props) {
     return () => window.clearTimeout(t);
   }, [p.fileTick, p.changedPath, curPath, loadTree]);
 
+  useEffect(() => {
+    if (!project || project.path !== curPath) return;
+    setProjectViewCache(curPath, { project, tree, files: flatFiles, state: projState });
+  }, [curPath, project, tree, flatFiles, projState]);
+
   const liveCount = projState.jobs.filter((j) => isLive(j)).length;
-  // 代码工程：拉一次全部没提交的改动，左栏文件树给改过的文件标 M
+  // 代码工程：右栏已开「全部没提交的改动」时由 ChangesPane 同步回填 dirty，避免重复请求同一接口
   const isCode = project?.kind === "code";
+  const changesPaneHandlesDirty = rightOpen && wbTab === "changes" && !changeTask;
   const [pl, setPl] = usePipeline(curPath, !!project?.pipeline, p.fileTick);
   useEffect(() => {
     if (!curPath || !isCode) {
       setDirty([]);
       return;
     }
+    if (changesPaneHandlesDirty) return;
     const t = window.setTimeout(() => {
       api<{ files: CodeChange[] }>(`/api/projects/changes?path=${encodeURIComponent(curPath)}`)
         .then((r) => setDirty(r.files))
         .catch(() => setDirty([]));
     }, 600);
     return () => window.clearTimeout(t);
-  }, [curPath, isCode, p.fileTick]);
+  }, [curPath, isCode, p.fileTick, changesPaneHandlesDirty]);
 
   useEffect(() => {
     const el = chatBox.current;
@@ -798,7 +931,13 @@ export function Studio(p: Props) {
   }
   const tailLiveJobs = live.filter((j) => !renderedTraceJobs.has(j.id) && !isResident(j));
 
-  const others = p.recentProjects.filter((x) => x.path !== project.path).slice(0, 7);
+  const projectPool = projState.projects && projState.projects.length > 0 ? projState.projects : p.recentProjects;
+  const others = projectPool.filter((x) => x.path !== project.path).slice(0, 7);
+  const runStatusLabel: Record<"working" | "confirm" | "done", string> = {
+    working: "在干活",
+    confirm: "等你确认",
+    done: "刚完成",
+  };
   const marks = new Set(dirty.map((c) => c.path));
   const goal = goals.find((g) => g.project_path === project.path && g.status !== "done") || null;
   const otherGoals = goals.filter((g) => g !== goal && g.status !== "done" && g.status !== "draft" && g.project_path);
@@ -877,7 +1016,14 @@ export function Studio(p: Props) {
                         <button key={pr.path} onClick={() => openDir(pr.path)} title={pr.path}>
                           <img className="st-cur-ic sm img" src={kindImg(pr.kind)} alt="" />
                           <span className="nm">{pr.name}</span>
-                          <small>{pr.last_opened_at ? dayLabel(pr.last_opened_at) : ""}</small>
+                          {pr.run_status ? (
+                            <span className={`st-proj-st s-${pr.run_status}`}>
+                              <i className="st-proj-dot" />
+                              {runStatusLabel[pr.run_status]}
+                            </span>
+                          ) : (
+                            <small>{pr.last_opened_at ? dayLabel(pr.last_opened_at) : ""}</small>
+                          )}
                         </button>
                       ))}
                       {others.length > 0 && <hr />}
@@ -1184,10 +1330,12 @@ export function Studio(p: Props) {
 
       {rightOpen && <div className="st-resizer" onMouseDown={(e) => startDrag("right", e)} />}
 
-      {/* 3. 右栏：改动 / 文件 / 终端 / 原型 / 上下文 */}
-      {rightOpen && (
-        <aside className="st-workbench">
-          <div className="st-wb-top" data-tauri-drag-region>
+      {/* 3. 右栏：改动 / 文件 / 终端 / 原型 / 上下文；收起右栏时仅保留终端挂载，其余内容照旧卸载 */}
+      {(rightOpen || termTabs.length > 0) && (
+        <aside className="st-workbench" style={rightOpen ? undefined : { display: "none" }}>
+          {rightOpen && (
+            <>
+              <div className="st-wb-top" data-tauri-drag-region>
             <div className="st-wb-tabs2">
               {tabs.map(([k, label]) => (
                 <button key={k} className={wbTab === k ? "on" : ""}
@@ -1198,7 +1346,7 @@ export function Studio(p: Props) {
               ))}
             </div>
             <span className="sp" data-tauri-drag-region />
-            <button className={`icon-btn ${termOpen ? "on" : ""}`} onClick={() => setTermOpen((v) => !v)} title="终端 ⌘J" aria-label="终端">
+            <button className={`icon-btn ${termOpen ? "on" : ""}`} onClick={toggleTerminal} title="终端 ⌘J" aria-label="终端">
               <Icon name="terminal" size={15} />
             </button>
             <button className={`icon-btn ${wbTab === "context" ? "on" : ""}`} onClick={toggleContext} title="项目上下文 ⇧⌘M" aria-label="项目上下文">
@@ -1234,6 +1382,7 @@ export function Studio(p: Props) {
                 onScope={(t) => openChanges(t, "")}
                 onPick={setChangeRel}
                 onOpenFile={(rel) => openWorkbench("file", rel)}
+                onDirtySync={setDirty}
                 jobTitle={changeTask ? jobMap.get(changeTask)?.title || "这件事" : ""}
               />
             ) : wbTab === "proto" ? (
@@ -1293,14 +1442,21 @@ export function Studio(p: Props) {
               </div>
             )}
           </div>
-          {termOpen && (
-            <div className="st-wb-term">
+            </>
+          )}
+          {termTabs.length > 0 && (
+            <div className="st-wb-term" style={termOpen ? undefined : { display: "none" }}>
               <Suspense fallback={<div className="st-pad note">正在打开终端…</div>}>
                 <StudioTerminal
                   projectPath={project.path}
-                  subDir={termSubDir}
+                  tabs={termTabs}
+                  activeId={activeTermId}
+                  visible={rightOpen && termOpen}
+                  onSelectTab={setActiveTermId}
+                  onNewTab={() => addTermTab("")}
+                  onCloseTab={closeTermTab}
                   onRefOutput={(snippet) => composer.current?.append(snippet)}
-                  onClose={() => setTermOpen(false)}
+                  onHide={() => setTermOpen(false)}
                 />
               </Suspense>
             </div>
@@ -1333,6 +1489,8 @@ export function Studio(p: Props) {
       )}
       {removing && (
         <RemoveProject path={removing} onClose={() => setRemoving("")} onDone={() => {
+          dropTermState(removing);
+          dropProjectViewCache(removing);
           if (localStorage.getItem("yip.studio.last") === removing) localStorage.removeItem("yip.studio.last");
           setRemoving("");
           setProject(null);

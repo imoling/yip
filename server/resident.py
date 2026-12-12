@@ -123,7 +123,7 @@ def _create(pp: str, wid: str, text: str) -> dict:
               worker_id=wid, resident=1, steps=6, thread_id=f"task:{kid}", created_at=now, updated_at=now)
     if project.project_kind(pp) == "code":
         codechange.ensure_tmp(Path(pp))
-        base = codechange.snapshot(Path(pp))
+        base = codechange.snapshot(Path(pp), use_cache=False)
         if base:
             db.update("tasks", mid, code_base=base)
     events.task_changed(mid)
@@ -136,7 +136,7 @@ async def _turn(main: dict, kid: dict, text: str, brief: str = "") -> None:
     pp = main.get("project_path") or ""
     base = ""
     if pp and project.project_kind(pp) == "code":
-        base = await asyncio.to_thread(codechange.snapshot, Path(pp))
+        base = await asyncio.to_thread(codechange.snapshot, Path(pp), use_cache=False)
     last_ev = (db.q1("SELECT MAX(id) AS i FROM task_events WHERE task_id=?", (kid["id"],)) or {}).get("i") or 0
     db.update("tasks", kid["id"], turn_base=base, turn_ev=last_ev)
     db.update("tasks", main["id"], status="running", note="在做")
@@ -162,7 +162,7 @@ async def turn_done(kid: dict) -> None:
         say_txt = (kid.get("result") or "").strip() or "做完了"
         if pp and project.project_kind(pp) == "code" and kid.get("turn_base"):
             root = Path(pp)
-            changed = await asyncio.to_thread(codechange.changes, root, kid["turn_base"])
+            changed = await asyncio.to_thread(codechange.changes, root, kid["turn_base"], use_cache=False)
             changed = [c for c in changed if not codechange.is_junk(root / c["path"])]
             codechange.clean_tmp(root)
             ev_from = int(kid.get("turn_ev") or 0)
