@@ -5,6 +5,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api, rawUrl, uploadFile, type Upload } from "../api";
 import { pickFolder } from "../tauri";
+import { quotaHint } from "../quota";
 import type { ResidentCtx, Worker } from "../types";
 import { size } from "../util";
 import { avatarOf } from "./Avatar";
@@ -337,14 +338,16 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
   const parsedCmd = parseCmd(text);
   const ctx = p.resident?.ctx;
   const showCtx = !!ctx && (ctx.turns > 0 || ctx.tokens > 0);
+  const qHint = extWorker ? quotaHint(extWorker.name, extWorker.quota, Date.now()) : null;
   const tokLabel = showCtx ? fmtTok(ctx.tokens) : "";
   return (
     <div className="composer">
       {(p.error || err) && <div className="cerr">{p.error || err}</div>}
       {p.tray}
-      {showCtx && (
+      {(showCtx || qHint) && (
         <div className="ctx-strip">
-          <button
+          {qHint && <span className={`quota-pill ${qHint.level}`}><span className="ctx-dot" />{qHint.text}</span>}
+          {showCtx && <button
             type="button"
             className={`ctx-compact ${ctx.level}`}
             disabled={p.resident?.compacting || p.running || !ctx.can_compact}
@@ -359,7 +362,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
                 tokLabel,
                 ctx.level === "high" ? "建议压缩" : ctx.can_compact ? "压缩" : "",
               ].filter(Boolean).join(" · ")}
-          </button>
+          </button>}
         </div>
       )}
       <div ref={box} className={`cbox ${drag ? "drag" : ""}`}

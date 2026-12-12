@@ -109,6 +109,10 @@ export function useData(ready: boolean, onBrowser?: () => void) {
           emit("yip:heard", msg);
           return;
         }
+        if (msg?.type === "quota") {  // 外部队员额度变了：队员页重读，驻场输入框跟着队员列表刷新
+          emit("yip:quota", msg.data || {});
+          wantFull = true;
+        }
         if (msg?.type === "pipeline") {  // 出片流程：步骤、渲染进度变了
           emit("yip:pipeline", msg.data || {});
           return;

@@ -65,6 +65,6 @@ async def test_acp_without_models():
 
 
 def test_codex_carries_model():
-    c = worker_codex.CodexClient(["codex"], Path("/tmp"), {}, model="gpt-6-luna")
+    c = worker_codex.CodexClient(["codex"], Path("/tmp"), {}, model="gpt-6-luna", worker_id="ext-codex")
     assert c._thread_params()["model"] == "gpt-6-luna"
-    assert "model" not in worker_codex.CodexClient(["codex"], Path("/tmp"), {})._thread_params()
+    assert "model" not in worker_codex.CodexClient(["codex"], Path("/tmp"), {}, worker_id="ext-codex")._thread_params()

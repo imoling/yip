@@ -341,7 +341,8 @@ async def sdk_node(s: dict) -> dict:
         permission_mode="default" if policy in ("ask_writes", "ask_all") else "acceptEdits",
         append=prompt(card, s, skills) + "\n\n" + worker_acp.LANG_RULE, resume=resume, step=step, thought=thought,
         mcp_servers={SERVER: create_sdk_mcp_server(SERVER, tools=[_mcp_tool(t, ctx) for t in tools])},
-        brief=brief, extra=extra, on_edit=on_edit, setting_sources=[], on_usage=budget.add, pre_tool=pre_tool)
+        brief=brief, extra=extra, on_edit=on_edit, setting_sources=[], on_usage=budget.add, pre_tool=pre_tool,
+        on_rate_limit=None)  # 引擎走设置里的模型服务，不是哪个队员的订阅
     if sid:
         db.update("tasks", tid, ext_session=sid)
     if not _alive(s):

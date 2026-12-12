@@ -400,9 +400,28 @@ export interface Worker {
   connectors: string[] | null;
   /** 单独配的对话模型 provider:model；空串跟着设置 */
   model?: string;
+  /** 外部队员的订阅额度；内置队员和没读到时为空 */
+  quota?: Quota | null;
+}
+
+export interface QuotaWindow {
+  kind: string;
+  mins: number | null;
+  used_pct: number | null;
+  resets_at: number | null;
+  state: "ok" | "warn" | "out";
+}
+
+export interface Quota {
+  plan: string;
+  windows: QuotaWindow[];
+  status: "ok" | "warn" | "out";
+  stale: boolean;
+  updated_at: number;
 }
 
 export interface ExternalAgent {
+  quota?: Quota | null;
   id: string;
   name: string;
   protocol: "acp" | "cli" | "openapi";

@@ -14,6 +14,7 @@ export interface YipEventMap {
   "yip:heard": Record<string, unknown>;
   "yip:pipeline": Record<string, unknown>;
   "yip:seek": { rel: string; sec: number };
+  "yip:quota": { worker_id: string; status: string };
 }
 
 export function emit<K extends keyof YipEventMap>(

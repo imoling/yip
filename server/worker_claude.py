@@ -104,7 +104,8 @@ Ask = Callable[[str, str, str, str], Awaitable[bool]]
 
 async def run(*, spec_id: str, cli_path: str, project_dir: Path, prompt: str, resume: str,
               step, thought, ask: Ask, grants: Callable[[], list[str]],
-              on_usage: Callable[[int], None] | None = None, model: str = "") -> tuple[str, str]:
+              on_usage: Callable[[int], None] | None = None, model: str = "",
+              on_rate_limit: Callable[[dict], None] | None) -> tuple[str, str]:
     """跑一轮，返回最后的回复和 session_id。"""
     from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 
@@ -127,7 +128,8 @@ async def run(*, spec_id: str, cli_path: str, project_dir: Path, prompt: str, re
         env.update(await apps.SDK_ENV[spec_id]())
     return await session(prompt, cwd=pdir, cli_path=cli_path, env=env, can_use_tool=can_use_tool,
                          permission_mode="default" if policy in ("ask_writes", "ask_all") else "acceptEdits",
-                         append=LANG_RULE, resume=resume, step=step, thought=thought, on_usage=on_usage, model=model)
+                         append=LANG_RULE, resume=resume, step=step, thought=thought, on_usage=on_usage, model=model,
+                         on_rate_limit=on_rate_limit)
 
 
 EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -146,16 +148,18 @@ async def session(prompt: str, *, cwd: str, cli_path: str, env: dict, can_use_to
                   brief: Callable[[str, dict], str] | None = None, extra: Callable[[str], dict] | None = None,
                   on_edit: Callable[[str], None] | None = None, setting_sources: list[str] | None = None,
                   model: str = "", on_usage: Callable[[int], None] | None = None,
-                  pre_tool: Callable[..., Awaitable[dict]] | None = None) -> tuple[str, str]:
+                  pre_tool: Callable[..., Awaitable[dict]] | None = None,
+                  on_rate_limit: Callable[[dict], None] | None) -> tuple[str, str]:
     """开一段 Claude Code 会话跑一轮，把消息流翻成 Yip 的步骤，返回（最后的回复，session_id）。
 
     命令跑完带退出码记成「跑」那一行；读文件、搜索按类别合成一行；改文件交给 on_edit 记产物；
     别的工具出错写成「xx 没成：原因」。走 Agent SDK 的外部队员和 Agent SDK 引擎共用。
 
     on_usage：每调一次模型报一次用了多少 token（同一次回复拆成几条消息时按消息号只算一次）。
-    pre_tool：每次调工具前先过它（PreToolUse 钩子，只读工具也过），用来在预算到顶时停下等主人。"""
+    pre_tool：每次调工具前先过它（PreToolUse 钩子，只读工具也过），用来在预算到顶时停下等主人。
+    on_rate_limit：订阅登录时额度状态变了（正常 / 快到了 / 用完）报一次，交给额度快照；API 密钥模式不会来。"""
     from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, ClaudeSDKError,
-                                  CLIJSONDecodeError, HookMatcher, ResultMessage, TextBlock, ThinkingBlock,
+                                  CLIJSONDecodeError, HookMatcher, RateLimitEvent, ResultMessage, TextBlock, ThinkingBlock,
                                   ToolResultBlock, ToolUseBlock, UserMessage)
     brief = brief or _brief
     err_tail: list[str] = []
@@ -225,6 +229,11 @@ async def session(prompt: str, *, cwd: str, cli_path: str, env: dict, can_use_to
                                 await step(f"{what} 没成" + (f"：{why}" if why else ""), output=out[-600:], failed=True)
                             elif on_edit and name in EDITS:
                                 on_edit(str(inp.get("file_path") or inp.get("notebook_path") or ""))
+                    elif isinstance(msg, RateLimitEvent):
+                        if on_rate_limit:
+                            i = msg.rate_limit_info
+                            on_rate_limit({"status": i.status, "rate_limit_type": i.rate_limit_type,
+                                           "utilization": i.utilization, "resets_at": i.resets_at})
                     elif isinstance(msg, ResultMessage):
                         sid = msg.session_id or sid
                         if msg.usage:  # 收尾对账：有的中转站逐条报 0、只在整轮合计里给数，少记了补上差额

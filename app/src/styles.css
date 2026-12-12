@@ -3927,6 +3927,41 @@ label.check {
 .ctx-compact.high:hover:not(:disabled) {
   background: color-mix(in srgb, var(--danger) 18%, transparent);
 }
+.ctx-strip .quota-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  margin-right: auto;
+  border-radius: 999px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.quota-pill.warm {
+  border: 1px solid color-mix(in srgb, var(--amber) 40%, transparent);
+  background: color-mix(in srgb, var(--amber) 10%, transparent);
+  color: var(--amber);
+}
+.quota-pill.high {
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--danger);
+}
+.quota-pill.warm .ctx-dot,
+.quota-pill.high .ctx-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.note.quota-line.warn {
+  color: var(--amber);
+}
+.note.quota-line.out {
+  color: var(--danger);
+}
 .ctx-compact:disabled {
   opacity: 0.72;
   cursor: default;

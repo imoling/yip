@@ -2,6 +2,8 @@
 // 队员页：按小队分组的卡片墙。新建（一句话 / 手动 / 导入）、详情（资料、模型和权限、试一下）、编辑、复制。
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { on } from "../bus";
+import { quotaLine } from "../quota";
 import type { Artifact, Connector, ExternalAgent, GlobalSkill, Report, TaskEvent, Worker, WorkerForm } from "../types";
 import { AVATARS, AVATAR_IDS, avatarOf } from "./Avatar";
 import { FileSheet } from "./FileSheet";
@@ -33,6 +35,7 @@ export function Members({ workers, configured, onChanged }: Props) {
 
   const loadExts = () => api<ExternalAgent[]>("/api/external-agents").then(setExts).catch(() => undefined);
   useEffect(() => { loadExts(); }, []);
+  useEffect(() => on("yip:quota", () => { loadExts(); }), []);
 
   async function importZip(f: File) {
     const fd = new FormData();
@@ -151,6 +154,9 @@ export function Members({ workers, configured, onChanged }: Props) {
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <b>{ext.name}</b>
                         <div className="note">{sub}</div>
+                        {ready && ext.enabled && quotaLine(ext.quota, Date.now()) && (
+                          <div className={`note quota-line ${ext.quota?.status || ""}`}>{quotaLine(ext.quota, Date.now())}</div>
+                        )}
                       </div>
                     </div>
                     <p>{ext.introduction}</p>

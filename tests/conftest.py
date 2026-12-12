@@ -23,8 +23,9 @@ from server import db  # noqa: E402
 @pytest.fixture(autouse=True)
 def no_local_agents(monkeypatch):
     """外部队员的默认上岗看本机装没装：测试里一律当没装，结果不随这台电脑变"""
-    from server import external, worker_sdk
+    from server import external, quota, worker_sdk
     monkeypatch.setattr(external, "_found", lambda spec_id: False)
+    quota.reset_for_tests()  # 额度快照是模块级缓存：每个测试从空的开始
 
     async def no_probe(*a, **k):  # 不真去探模型服务的 Anthropic 入口
         return ""

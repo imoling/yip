@@ -812,10 +812,11 @@ async def list_models(spec_id: str) -> dict:
     elif proto == "app-server":
         from . import worker_codex
         env, key = worker_codex.env_for(spec_id)
-        c = worker_codex.CodexClient(pr["cmd"], Path(tempfile.gettempdir()), env)
+        c = worker_codex.CodexClient(pr["cmd"], Path(tempfile.gettempdir()), env, worker_id=spec_id)
         try:
             await c.start()
             await asyncio.wait_for(c.handshake(key), timeout=30.0)
+            await c.read_rate_limits()  # 顺手读一次额度，不花额度
             res = await asyncio.wait_for(c.request("model/list", {}, timeout=30.0), timeout=35.0) or {}
             for m in res.get("data") or res.get("models") or []:
                 mid = str(m.get("model") or m.get("id") or "")

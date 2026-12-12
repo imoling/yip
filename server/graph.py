@@ -169,14 +169,31 @@ async def plan(s: SupervisorState) -> dict:
     return {"subtasks": subs}
 
 
+def usable_cards(main_id: str) -> list:
+    """派活能选的队员：额度用完的外部队员先拿掉，进度里记一笔谁、什么时候重置。"""
+    from . import quota
+    now = db.now()
+    cards, out = [], []
+    for c in registry.active():
+        blk = quota.blocked(c.id)
+        if blk:
+            out.append(quota.block_text(c.name, blk, now))
+        else:
+            cards.append(c)
+    if out:
+        events.event(main_id, "quota_exhausted", "；".join(out) + "，这次不派给它")
+    return cards
+
+
 async def match(s: SupervisorState) -> dict:
-    from . import project
+    from . import project, quota
     main = db.task(s["main_id"]) or {}
-    if main.get("worker_id") and registry.get(main["worker_id"]):
-        wid = main["worker_id"]
+    cards = usable_cards(s["main_id"])
+    wid = main.get("worker_id") or ""
+    if wid and registry.get(wid) and not quota.blocked(wid):  # 主人点名的照旧给他，额度用完才改派
         return {"subtasks": [{**st, "worker_id": wid, "reason": "你指定的"} for st in s["subtasks"]]}
     pref = project.squad_for(main.get("project_path") or "")
-    res = await matcher.match(s["subtasks"], goal=s["goal"], preferred_ids=pref)
+    res = await matcher.match(s["subtasks"], cards, goal=s["goal"], preferred_ids=pref)
     subs = [{**st, **m} for st, m in zip(s["subtasks"], res)]
     return {"subtasks": whole_to_external(subs, s["goal"])}
 

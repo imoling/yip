@@ -53,6 +53,7 @@
 | 改动 | `server/codechange.py`、消息 `kind=changes`、右栏「改动」页签 | 代码工程不交附件，交这件事改了哪些文件（开工前给 git 工作区拍树快照，收尾比对）、跑过的测试、还差什么；日志、补丁、编译产物、缓存不列；队员的临时文件放 `.yip/tmp/`（自带忽略，收尾清掉） |
 | 驻场 | `server/resident.py`、主任务 `kind=resident`、输入框选择器 | 项目工作台里选一个队员一直干：话直接交给他、接着上一轮，不经过 Yip 分流拆活和插话判断；干活时说的话排队「下一轮带上」；换人带交接单；`/新事`、清屏结束；代码工程默认开发工程师，其他类型默认「Yip 派活」 |
 | 外部队员只套外壳 | `worker.verify_node`、`graph.whole_to_external`、`worker_acp._POOL` | Codex、Antigravity 这类自己会拆步骤和自查：Yip 不写验收、不评审返工，接力里有它就整件交给它；驻场时 ACP 会话常开，Codex 走 `codex app-server`（`worker_codex.py`，线程 id 记在 ext_session，进程没了 thread/resume），Claude Code 走 Agent SDK（`worker_claude.py`，resume 接着上一轮）；主人填过 `codex exec` / `claude -p` 老命令照老路走 |
+| 额度 / 用量 | `server/quota.py`、SSE `quota`、`app/src/quota.ts` | 用量是这件事花的 token：Codex 按 `thread/tokenUsage/updated`、ACP 按回包里的 usage 记进 `tokens_used`，计法同 `worker_claude.tokens_of`；额度是外部队员订阅的 5 小时 / 每周窗口：Codex 读 `account/rateLimits`（队员页打开时过了 10 分钟后台重读，不花额度），Claude Code 收 `RateLimitEvent`；快照存内存和 `data/quota.json`，不存账号；用完的不参与派活（进度里记 `quota_exhausted`），驻场和点名时直接说几点重置；队员页卡片一行、驻场输入框快到了或用完时一行 |
 | 派活分档 | `graph.PLAN_PROMPT`、`graph.wants_light` | 写代码默认「直接做」一个人做完自己跑测试；动接口或配置「做完看一眼」加审查；新功能新模块才走全流程；主人说「别这么重」「直接改」就并成一个人 |
 | 小队 | `workers/_teams.json` / 偏好里的 `team` | 队员分组，不写进 yip.json |
 | 试一下 | 主任务 `kind=trial` | 只派给一个队员的试用活，不进对话、记录和记忆 |

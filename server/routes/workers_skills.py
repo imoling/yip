@@ -18,7 +18,7 @@ from pathlib import Path
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
-from .. import apps, artifacts, automation, db, events, goals, graph, llm, memory, project, remote_approval, runner, settings, starters, team, uploads, wechat, worker
+from .. import apps, artifacts, automation, db, events, goals, graph, llm, memory, project, quota, remote_approval, runner, settings, starters, team, uploads, wechat, worker
 from ..router import actions, classify, front
 from ..schema import Assign, Interject, NewTask, Override
 from ..tools import mail as t_mail, mcp as t_mcp, mcp_presets, skills as t_skills
@@ -169,7 +169,8 @@ def _member(c) -> dict:
     mine = t_skills.for_worker(c, p["skills"])
     return {**c.public(), "avatar": p["avatar"], "global_skills": t_skills.picked(c.id, p["skills"]),
             "skills": [{"id": k.id, "name": k.name, "description": k.description, "has_script": k.has_script,
-                        "source": k.source} for k in mine], "connectors": p["connectors"], "model": p["model"]}
+                        "source": k.source} for k in mine], "connectors": p["connectors"], "model": p["model"],
+            "quota": quota.public(c.id) if c.source == "external" else None}
 
 
 @router.put("/api/workers/{wid}/prefs")
@@ -327,8 +328,23 @@ async def delete_worker(wid: str):
 # ---------- 外部队员（第三方本地 Agent） ----------
 @router.get("/api/external-agents")
 async def list_external_agents():
-    from .. import external
-    return external.list_all()
+    """带上订阅额度；Codex 本机登录的额度过了 10 分钟就在后台重读，读完推一条 quota 刷新队员页。"""
+    from .. import external, worker_codex
+    items = external.list_all()
+    for it in items:
+        q = quota.public(it["id"])
+        it["quota"] = q
+        if not (it.get("enabled") and it.get("auth_mode") == "cli") or (q and not q["stale"]):
+            continue
+        pr = external.probe(it["id"], it.get("command") or "")
+        if pr["installed"] and external.protocol_of(it["id"], pr["cmd"]) == "app-server":
+            t = asyncio.create_task(worker_codex.refresh_quota(it["id"], pr["cmd"], Path(tempfile.gettempdir())))
+            _BG.add(t)  # 留个引用，免得后台任务没跑完就被回收
+            t.add_done_callback(_BG.discard)
+    return items
+
+
+_BG: set[asyncio.Task] = set()
 
 
 @router.put("/api/external-agents/{aid}")

@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import artifacts, codex_log, context_file, db, events, external, llm, settings, team, verify
+from . import artifacts, codex_log, context_file, db, events, external, llm, quota, settings, team, verify
 from .tools import Ctx
 from .tools import shell as t_shell
 from .workers import registry
@@ -508,6 +508,13 @@ def _resume_cmd(cmd: list[str], me: dict, resident: bool) -> list[str]:
     return cmd
 
 
+def acp_tokens(u: dict) -> int:
+    """ACP 的 session/prompt 回包里的 usage（新版协议才有）：缓存读到的按十分之一，和别的方式一致。"""
+    total = int(u.get("totalTokens") or 0) or int(u.get("inputTokens") or 0) + int(u.get("outputTokens") or 0)
+    cached = min(int(u.get("cachedReadTokens") or 0), total)
+    return total - cached + cached // 10
+
+
 def _pick_option(options: list[dict], kinds: tuple[str, ...]) -> str | None:
     for kind in kinds:
         for opt in options:
@@ -589,6 +596,9 @@ async def _acp_node_once(s: dict) -> dict:
     proto = external.protocol_of(wid, pr["cmd"])
     if not pr["installed"] or (not pr["cmd"] and proto != "sdk"):
         raise RuntimeError(f"{spec.name} 未就绪：{pr['reason']}")
+    blk = quota.blocked(wid)
+    if blk:  # 派活时已经绕开了，这里挡的是驻场和主人点名的
+        raise RuntimeError(quota.block_text(spec.name, blk, db.now()) + "；先换个队员，或者到点再叫它")
 
     tid = s["task_id"]
     main = _main_of(tid)
@@ -682,6 +692,10 @@ async def _acp_node_once(s: dict) -> dict:
         decision = await ask_owner(s, main, spec, tool_key=tool_key, title=title, kind=kind, detail=detail)
         return decision in ("allow", "allow_task")
 
+    def add_usage(n: int) -> None:
+        if n > 0:
+            db.update("tasks", tid, tokens_used=int((db.task(tid) or {}).get("tokens_used") or 0) + n)
+
     if wid == "ext-agy":
         found = external.agy_custom_agents(project_dir)
         if found:
@@ -708,7 +722,7 @@ async def _acp_node_once(s: dict) -> dict:
     sid_found: list[str] = []
     if proto == "app-server":
         from . import worker_codex
-        handler = worker_codex.TurnHandler(step=step, thought=thought, ask=ask)
+        handler = worker_codex.TurnHandler(step=step, thought=thought, ask=ask, on_usage=add_usage)
         client = pooled if isinstance(pooled, worker_codex.CodexClient) else None
         async with _sem(wid):
             try:
@@ -717,9 +731,10 @@ async def _acp_node_once(s: dict) -> dict:
                     events.task_changed(tid)
                     events.event(tid, "step", f"启动外部队员：{spec.name}", tool=spec.id, label=spec.name)
                     env, key = worker_codex.env_for(wid)
-                    client = worker_codex.CodexClient(pr["cmd"], project_dir, env, model=want_model)
+                    client = worker_codex.CodexClient(pr["cmd"], project_dir, env, model=want_model, worker_id=wid)
                     await client.start()
                     await client.handshake(key)
+                    await client.read_rate_limits()
                     thread = await client.open_thread(str(me.get("ext_session") or "") if resident else "")
                     if resident:
                         _POOL[tid] = client
@@ -758,7 +773,7 @@ async def _acp_node_once(s: dict) -> dict:
                 spec_id=wid, cli_path=pr["cmd"][0] if pr["cmd"] else "", project_dir=project_dir, prompt=prompt_text,
                 resume=str(me.get("ext_session") or "") if resident else "",
                 step=step, thought=thought, ask=ask, grants=lambda: grants_of(main), model=want_model,
-                on_usage=lambda n: db.update("tasks", tid, tokens_used=int((db.task(tid) or {}).get("tokens_used") or 0) + n))
+                on_usage=add_usage, on_rate_limit=lambda info: quota.update_claude(wid, info))
             chunks.append(text)
             if resident and sid:
                 db.update("tasks", tid, ext_session=sid)
@@ -898,7 +913,7 @@ async def _acp_node_once(s: dict) -> dict:
                 events.task_changed(tid)
                 if resident:
                     _POOL_AT[tid] = time.monotonic()
-                await client.prompt(prompt_text)
+                add_usage(acp_tokens(((await client.prompt(prompt_text)) or {}).get("usage") or {}))
                 if resident:
                     _POOL_AT[tid] = time.monotonic()
             except asyncio.CancelledError:

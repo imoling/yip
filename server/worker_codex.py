@@ -14,7 +14,7 @@ import contextlib
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from . import db, external, settings
+from . import db, external, quota, settings
 from .worker_acp import ACPClient
 
 TURN_TIMEOUT = 1800.0
@@ -23,9 +23,10 @@ TURN_TIMEOUT = 1800.0
 class CodexClient(ACPClient):
     JSONRPC_FIELD = False
 
-    def __init__(self, cmd: list[str], cwd: Path, env: dict[str, str], model: str = ""):
+    def __init__(self, cmd: list[str], cwd: Path, env: dict[str, str], model: str = "", *, worker_id: str):
         super().__init__(cmd, cwd, env, on_notify=self._notify, on_request=self._request)
         self.model = model  # 空串用 Codex 自己 config.toml 里的
+        self.worker_id = worker_id  # 额度快照记在谁名下
         self.thread_id: str | None = None
         self.turn_id: str | None = None
         self._turn_done: asyncio.Future | None = None
@@ -45,6 +46,12 @@ class CodexClient(ACPClient):
 
     async def account(self) -> dict:
         return await self.request("account/read", {}, timeout=30.0) or {}
+
+    async def read_rate_limits(self) -> None:
+        """读一次订阅额度记进快照；密钥模式或老版本没有这个接口，读不到就算了，不挡开工。"""
+        with contextlib.suppress(Exception):
+            res = await self.request("account/rateLimits/read", {}, timeout=15.0) or {}
+            quota.update_codex(self.worker_id, res.get("rateLimits"))
 
     def _thread_params(self) -> dict:
         pol = settings.yip()["approval"]
@@ -97,6 +104,13 @@ class CodexClient(ACPClient):
 
     async def _notify(self, method: str, params: dict) -> None:
         h = self.handler
+        if method == "account/rateLimits/updated":
+            quota.update_codex(self.worker_id, params.get("rateLimits"))
+            return
+        if method == "thread/tokenUsage/updated":
+            if h:
+                h.on_usage(tokens_of(((params.get("tokenUsage") or {}).get("last")) or {}))
+            return
         if method == "turn/completed":
             if self._turn_done and not self._turn_done.done():
                 self._turn_done.set_result(params.get("turn") or {})
@@ -143,13 +157,23 @@ class CodexClient(ACPClient):
 Ask = Callable[[str, str, str, str], Awaitable[bool]]
 
 
+def tokens_of(b: dict) -> int:
+    """记进用量的 token，计法和 worker_claude.tokens_of 一致：缓存读到的按十分之一。
+
+    OpenAI 的 inputTokens 已经含缓存读到的那部分，先减掉再按十分之一加回来；推理用的 token 含在 outputTokens 里。"""
+    inp = int(b.get("inputTokens") or 0)
+    cached = min(int(b.get("cachedInputTokens") or 0), inp)
+    return inp - cached + int(b.get("outputTokens") or 0) + cached // 10
+
+
 class TurnHandler:
     """一轮里的进度和审批：把 Codex 的条目翻成 Yip 的步骤，把审批请求接到「等你确认」。"""
 
-    def __init__(self, *, step, thought, ask: Ask):
+    def __init__(self, *, step, thought, ask: Ask, on_usage: Callable[[int], None]):
         self.step = step
         self.thought = thought
         self.ask = ask
+        self.on_usage = on_usage  # 每次模型回完报一次这次用了多少 token
         self.messages: list[tuple[str, str]] = []  # (phase, text)
 
     async def item(self, it: dict, *, done: bool) -> None:
@@ -208,11 +232,12 @@ def env_for(spec_id: str) -> tuple[dict[str, str], str]:
 async def check(spec_id: str, cmd: list[str], cwd: Path) -> tuple[bool, str]:
     """握手 + 读账号，不开回合，不花额度。"""
     env, key = env_for(spec_id)
-    c = CodexClient(cmd, cwd, env)
+    c = CodexClient(cmd, cwd, env, worker_id=spec_id)
     try:
         await c.start()
         await asyncio.wait_for(c.handshake(key), timeout=30.0)
         acc = await asyncio.wait_for(c.account(), timeout=20.0)
+        await c.read_rate_limits()
         a = acc.get("account") or {}
         if acc.get("requiresOpenaiAuth") and not a:
             return False, "Codex 还没登录：在终端跑 codex login，或改成密钥模式"
@@ -223,4 +248,25 @@ async def check(spec_id: str, cmd: list[str], cwd: Path) -> tuple[bool, str]:
     except Exception as e:  # noqa: BLE001
         return False, f"握手失败：{str(e)[:200]}"
     finally:
+        await c.close()
+
+
+_REFRESHING: set[str] = set()
+
+
+async def refresh_quota(spec_id: str, cmd: list[str], cwd: Path) -> None:
+    """后台握手读一次订阅额度：不开线程、不发话，不花额度。同一个队员同时只读一次。"""
+    if spec_id in _REFRESHING:
+        return
+    _REFRESHING.add(spec_id)
+    env, key = env_for(spec_id)
+    c = CodexClient(cmd, cwd, env, worker_id=spec_id)
+    try:
+        await c.start()
+        await asyncio.wait_for(c.handshake(key), timeout=30.0)
+        await c.read_rate_limits()
+    except Exception:  # noqa: BLE001 — 读不到就沿用上次的，队员页照常显示
+        pass
+    finally:
+        _REFRESHING.discard(spec_id)
         await c.close()

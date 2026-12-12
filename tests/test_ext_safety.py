@@ -97,6 +97,8 @@ MOCK_CODEX = textwrap.dedent('''
             send({"method": "item/completed", "params": {"item": {"type": "agentMessage", "phase": None,
                   "text": "装好了" if ok else "没装：主人没允许"}}})
             send({"method": "turn/completed", "params": {"threadId": "th-1", "turn": {"id": "tu-1", "status": "completed"}}})
+        elif rid is not None:  # 真的 app-server 对不认识的方法回错误，不会不理
+            send({"id": rid, "error": {"code": -32601, "message": "method not found"}})
 ''')
 
 
