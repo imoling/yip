@@ -305,7 +305,7 @@ async def sdk_node(s: dict) -> dict:
 
     async def thought(text: str) -> None:
         if _alive(s) and text.strip():
-            events.event(tid, "thought", text.strip()[:300])
+            events.event(tid, "thought", events.thought_text(text))
 
     def brief(name: str, inp: dict) -> str:
         t = by.get(name)

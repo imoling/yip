@@ -218,7 +218,7 @@ def _middleware(s: dict, by: dict[str, Tool], counters: dict):
             calls = getattr(msg, "tool_calls", None) or []
             text = msg.content if msg is not None and isinstance(msg.content, str) else ""
             if text.strip() and calls:
-                events.event(tid, "thought", text[:300])
+                events.event(tid, "thought", events.thought_text(text))
             return None
 
         async def awrap_tool_call(self, request, handler):

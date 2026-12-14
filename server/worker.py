@@ -453,7 +453,7 @@ async def agent(s: WorkerState) -> dict:
         db.update("tasks", s["task_id"], tokens_used=int(cur.get("tokens_used") or 0) + used_now)
     calls = reply.get("tool_calls") or []
     if reply.get("content") and calls:
-        events.event(s["task_id"], "thought", reply["content"][:300])
+        events.event(s["task_id"], "thought", events.thought_text(reply["content"]))
     out = {"messages": s["messages"] + [reply], "pending": calls, "force_finish": False, **up}
     if not calls:
         out["result"] = reply.get("content") or ""

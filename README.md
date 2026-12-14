@@ -10,11 +10,11 @@
 
 <h1 align="center">Yip 26</h1>
 
-<p align="center"><b>Yip 26（v26.0.0）正式发布 · 一个跑在你本机上的 Personal Agent<br>你的超级 AI 助理和 TA 的朋友们：能聊、能拍、能听会、能连微信远程遥控；随时插话，有事先问，做完汇报</b></p>
+<p align="center"><b>Yip 26（v26.0.1）正式发布 · 一个跑在你本机上的 Personal Agent<br>你的超级 AI 助理和 TA 的朋友们：能聊、能拍、能听会、能连微信远程遥控；随时插话，有事先问，做完汇报</b></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-license.svg" alt="Apache-2.0"></a>
-  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version-v26.svg" alt="26.0.0">
+  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version-v26.svg" alt="26.0.1">
   <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-platform.svg" alt="macOS">
 </p>
 
@@ -70,7 +70,7 @@ Yip 不只是冰冷的工具，也是一个可以按你喜好定制形象与性�
 
 判断先问快模型（3 秒超时），没配模型、连不上或超时就用本地规则，回执上会标「本地规则」。拿不准的一律先排着；判错了，回执旁点一下「改成…」，直接按你指定的动作执行。
 
-![做完汇总成一份文档，插话的处理记录留在对话里](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/done.jpg)
+![插话的处理留在对话里：补充、追加、队员之间退回，Token 到上限时停下来等你拍板](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/done-v26.jpg)
 
 ---
 
@@ -89,11 +89,12 @@ Yip 不只是冰冷的工具，也是一个可以按你喜好定制形象与性�
 
 左侧栏一级入口 **「听到的」（`⌘5`）** 专为开会、访谈与录音整理打造：
 
-- **离线转写不出电脑**：内置本机 SenseVoice + VAD，支持同时录制麦克风与电脑系统声音（腾讯会议、飞书等），也可直接导入本地音视频文件；可选「仅本机整理」全流程不出电脑。
+- **离线转写不出电脑**：内置本机 SenseVoice + VAD，支持同时录制麦克风与电脑系统声音（腾讯会议、飞书等），也可直接导入本地音视频文件；可选「仅本机整理」全流程不出电脑。录音时切到别的页面照样录，窗口刷新后自动接上。
+- **会议助手与手记**：会中记一笔带会议时间（回车），想问就问（⌘回车），助手按到目前为止的逐字稿和笔记回答，引用带时间点、点一下回听；转写可以暂停，暂停期间录下的部分之后补上。
 - **点字回听与倍速播放**：主题音频播放器支持 `1× / 1.25× / 1.5× / 2×` 倍速；逐字稿里**点一下任意一句话的文字**即可跳到对应时间点回听，并随播放实时高亮当前句；支持说话人改名与声纹记忆。
 - **一键复制文件 & 访达定位**：支持「复制纪要」「复制逐字稿」「复制录音」「复制全部文件」直接写入 macOS 系统剪贴板（到微信或文件夹 `⌘V` 即贴），也可一键「访达打开」或安全删除记录。
 
-![听到的：主题音频播放器、结构化纪要、点字回听与一键复制文件](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/heard-v08.jpg)
+![听到的：纪要、手记与会议助手，播放器标出笔记的位置](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/heard-v26.jpg)
 
 ---
 
@@ -112,7 +113,7 @@ Yip 不只是冰冷的工具，也是一个可以按你喜好定制形象与性�
 
 ### 10 位外部 Agent 队员
 
-把本机已安装的外部 Agent 接成 **外部队员**（Antigravity、Claude Code、Codex、Hermes、WorkBuddy、Pi、Grok Bot、OpenClaw、Muse、豆包工作），通过官方 ACP 协议或原生 CLI 调度，不碰任何订阅凭证；支持在配置面板里一键打开终端登录与自动探测可选模型。输入 `@队员名` 可直接点名干活，说「不用了」「停下」即可随时取消。
+把本机已安装的外部 Agent 接成 **外部队员**（Antigravity、Claude Code、Codex、Hermes、WorkBuddy、Pi、Grok Bot、OpenClaw、Muse、豆包工作），通过官方 ACP 协议或原生 CLI 调度，不碰任何订阅凭证；支持在配置面板里一键打开终端登录与自动探测可选模型。输入 `@队员名` 可直接点名干活，说「不用了」「停下」即可随时取消。外部队员要问你的问题和越界的操作都进「等你确认」，每个选项带一句说明；队员页显示每位的用量和 5 小时、每周额度，用完的不派活，并告诉你几点重置。
 
 <br clear="right">
 
@@ -120,7 +121,7 @@ Yip 不只是冰冷的工具，也是一个可以按你喜好定制形象与性�
 
 内置 22 个标准 `SKILL.md` 技能（调研报告、咨询分析、图表报告、数据对照表、流程图、公文通知、会议纪要、按大纲做 PPT、公众号长短文与口播脚本、出版级审校、技术建设方案、产品白皮书（自动截真实界面）、视频粗剪、短视频从选题到成片（带 10 种画面风格库，能做科普、产品发布、操作演示三种片）、审片、网页小游戏等），也支持直接安装 Claude Code / Hermes 技能目录、GitHub 链接或 zip 包，或一句话让 Yip 起草新技能。
 
-![技能库](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/skills.jpg)
+![技能库](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/skills-v26.jpg)
 
 ---
 
@@ -140,15 +141,18 @@ Yip 不只是冰冷的工具，也是一个可以按你喜好定制形象与性�
 ## 进度、项目工作台、目标与记录
 
 - **右栏进度与产物**：一件事一张卡，实时看到每位队员在做哪一块、做到哪；做好的文档、网页、音视频、Office 文件点一下直接在右栏预览或用系统应用打开。
-- **项目工作台（`⌘2`）**：按本地文件夹独立开展项目，左栏文件树、中间小队调度、右栏双写/批注/审阅与终端；支持外部队员驻场协作、按轮次查看代码改动 diff、一句话短视频出片流程与临时切换模型。
+- **项目工作台（`⌘2`）**：按本地文件夹独立开展项目，左栏看状态、右栏看东西：左栏是计划、服务、改动和上下文，右栏是文件、网页、终端（最多 4 个页签，收起不断）与双写/批注/审阅；支持外部队员驻场协作、一句话短视频出片流程与临时切换模型。
+- **做完为止**：让一个队员驻场，打开输入框右下的「做完为止」或说一句「我去睡了」，它一段做完自动接下一段，代码工程每段提交一次；它问的问题先按推荐的定，停下时一起列在左栏「计划」下的「替你定的事」里，点「改」能改。
+- **服务**：代码工程里要一直开着的前端、后端进程，按 package.json、Procfile、Makefile 和项目说明自动认出来，点一下启动；点名字看日志，点端口在右栏打开，挂了能把出错那一行交给队员；可以给出局域网地址和二维码，在手机上看。
+- **建议回复**：驻场队员停下后，输入框里灰字给出你最可能说的下一句，按 Tab 填进去。
 - **目标与定时自动化（`⌘3`）**：管理跨天的长期目标与复盘，以及按日程自动触发的定时任务；关掉窗口后 Yip 留在菜单栏后台继续跑。
 - **记录与清理（`⌘4`）**：做完的事按天排开，支持按事、队员、文件搜索与筛选；记录页、听到的、聊天记录与单条对话气泡均支持安全删除。
 
-![Yip 26 项目工作台：左栏文件树、项目任务编排与右栏双写/批注/审阅](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/studio-v26.jpg)
+![项目工作台：开发工程师驻场做完为止，左栏计划、服务与改动](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/studio-plan-v26.jpg)
 
-![右栏进度：一件事一张卡，每位队员一行](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/progress.jpg)
+![右栏进度：一件事一张卡，每位队员一行](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/progress-v26.jpg)
 
-![记录页：做完的事按时间排开，能按事、队员、文件搜](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/records.jpg)
+![记录页：做完的事按时间排开，能按事、队员、文件搜](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/records-v26.jpg)
 
 ---
 
@@ -168,7 +172,7 @@ Yip 不只是冰冷的工具，也是一个可以按你喜好定制形象与性�
 
 ### 直接安装
 
-到 [GitHub Releases](https://github.com/imoling/yip/releases) 下载 macOS 安装包（`Yip_26.0.0_aarch64.dmg`）或 Windows 预览版。国内访问 GitHub 较慢可从 [Gitee 镜像](https://gitee.com/imoling/yip) 拉取代码：`git clone https://gitee.com/imoling/yip.git`。
+到 [GitHub Releases](https://github.com/imoling/yip/releases) 下载 macOS 安装包（`Yip_26.0.1_aarch64.dmg`）或 Windows 预览版。国内访问 GitHub 较慢可从 [Gitee 镜像](https://gitee.com/imoling/yip) 拉取代码：`git clone https://gitee.com/imoling/yip.git`。
 
 ### 从源码运行桌面版（macOS）
 

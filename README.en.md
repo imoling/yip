@@ -9,11 +9,11 @@
 
 <h1 align="center">Yip 26</h1>
 
-<p align="center"><b>Yip 26 (v26.0.0) Official Release · A local-first Personal Agent<br>Your AI assistant and its team of friends: chats, takes selfies, transcribes meetings, and connects to WeChat — cut in any time; it asks before acting and reports when done.</b></p>
+<p align="center"><b>Yip 26 (v26.0.1) Official Release · A local-first Personal Agent<br>Your AI assistant and its team of friends: chats, takes selfies, transcribes meetings, and connects to WeChat — cut in any time; it asks before acting and reports when done.</b></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-license.svg" alt="Apache-2.0"></a>
-  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version-v26.svg" alt="26.0.0">
+  <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-version-v26.svg" alt="26.0.1">
   <img src="https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/badge-platform.svg" alt="macOS">
 </p>
 
@@ -69,7 +69,7 @@ Changing your mind halfway through is the most common case. Every time you cut i
 
 Decisions go to the fast model first (3-second timeout), falling back to local rules if unconfigured or offline. If it guessed wrong, click "Change to…" next to the receipt to override immediately.
 
-![When done, results are combined into one document; how each interruption was handled stays in the conversation](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/done.jpg)
+![How each cut-in was handled stays in the conversation: augment, append, a worker sending work back, and a pause for your call at the token limit](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/done-v26.jpg)
 
 ---
 
@@ -88,11 +88,12 @@ Scan the QR code in **Settings → Remote** to bind the official WeChat bot chan
 
 Promoted to a top-level sidebar view (**`⌘5`**):
 
-- **Offline transcription**: powered by local SenseVoice + VAD, capturing both microphone and system audio (Tencent Meeting, Feishu, etc.) or imported audio/video files, with an optional local-only summarization toggle.
+- **Offline transcription**: powered by local SenseVoice + VAD, capturing both microphone and system audio (Tencent Meeting, Feishu, etc.) or imported audio/video files, with an optional local-only summarization toggle. Recording keeps going when you switch pages and picks up again after the window reloads.
+- **Meeting assistant & notes**: jot a timestamped note (Enter) or ask a question (⌘Enter); the assistant answers from the transcript and notes so far, citing timestamps you can click to replay. Transcription can be paused, and the paused part is transcribed afterwards.
 - **Click-to-seek playback**: themed audio player with `1× / 1.25× / 1.5× / 2×` playback speed; click any transcript sentence to jump to that timestamp with live highlighting and speaker renaming.
 - **One-click clipboard copy & Finder reveal**: copy minutes, transcript, raw audio, or all files directly to the macOS clipboard (`⌘V` anywhere), reveal in Finder, or delete sessions.
 
-![Heard: themed audio player, meeting minutes, click-to-seek transcript](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/heard-v08.jpg)
+![Heard: minutes, notes and the meeting assistant, with notes marked on the player](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/heard-v26.jpg)
 
 ---
 
@@ -111,7 +112,7 @@ The everyday model handles routine tasks; complex software, deep research, and m
 
 ### 10 external Agent workers
 
-Connect locally installed agents as **external workers** (Antigravity, Claude Code, Codex, Hermes, WorkBuddy, Pi, Grok Bot, OpenClaw, Muse, Doubao Work) via official ACP or native CLI without touching subscription credentials, with one-click terminal login and model discovery. Type `@worker` to assign directly, or say "stop" to cancel.
+Connect locally installed agents as **external workers** (Antigravity, Claude Code, Codex, Hermes, WorkBuddy, Pi, Grok Bot, OpenClaw, Muse, Doubao Work) via official ACP or native CLI without touching subscription credentials, with one-click terminal login and model discovery. Type `@worker` to assign directly, or say "stop" to cancel. Their questions and out-of-bounds actions go to "Waiting for you", with a short explanation for each option; the Workers page shows each one's usage and 5-hour / weekly quota, skips workers that are out of quota, and tells you when they reset.
 
 <br clear="right">
 
@@ -119,7 +120,7 @@ Connect locally installed agents as **external workers** (Antigravity, Claude Co
 
 22 built-in standard `SKILL.md` skills covering research reports, consulting analysis, chart reports, data tables, diagrams, official notices, meeting minutes, outline-based PPTs, articles & video scripts, publication-grade copyediting, solution blueprints, product white papers with real UI screenshots, video rough-cuts, one-line short videos with a 10-style visual library (explainers, product launches and demos) and review, and web games. Install Claude Code / Hermes skill folders, GitHub URLs, or zip archives directly.
 
-![Skill library](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/skills.jpg)
+![Skill library](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/skills-v26.jpg)
 
 ---
 
@@ -139,15 +140,18 @@ Settings is a 5-module full-screen workspace (**Yip Persona / Models & Capabilit
 ## Progress, project studio, goals & records
 
 - **Right rail (Progress & Artifacts)**: track every active job and worker live; preview documents, live HTML pages, Office files, images, audio, and video inline.
-- **Project Studio (`⌘2`)**: work inside any local folder with file tree, resident external workers, per-turn code diffs, in-place dual-write & review, one-line short video pipeline, and temporary model overrides.
+- **Project Studio (`⌘2`)**: work inside any local folder. The left panel shows status (plan, services, changes, context); the right panel shows things (files, web pages, terminals with up to 4 tabs that keep running when hidden, dual-write, comments and review). Supports resident external workers, the one-line short video pipeline and temporary model overrides.
+- **Run to the end**: turn on "Run to the end" for a resident worker, or just say "I'm going to bed". It moves from one stage to the next on its own and commits after each stage in code projects. Its questions are settled with its own recommendation and listed under "Decided for you" in the plan, where you can change them.
+- **Services**: long-running frontend and backend processes in code projects are detected from package.json, Procfile, Makefile and project docs and start with a click. Click a name for logs, a port to open the page on the right, or hand a crash's failing line to a worker. A LAN address and QR code let you open it on your phone.
+- **Suggested replies**: when a resident worker stops, the input box shows your most likely next reply in grey; press Tab to use it.
 - **Goals & Schedules (`⌘3`)**: track multi-day goals and recurring automations; Yip stays running in the menu bar when the window closes.
 - **Records & cleanup (`⌘4`)**: browse, search, and filter completed jobs; records, Heard sessions, chat history entries, and individual chat messages all support safe deletion.
 
-![Yip 26 Project Studio: file tree, squad orchestration, dual-write editor and review](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/studio-v26.jpg)
+![Project Studio: a developer working to the end, with plan, services and changes on the left](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/studio-plan-v26.jpg)
 
-![Progress panel: one card per job, one row per worker](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/progress.jpg)
+![Progress panel: one card per job, one row per worker](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/progress-v26.jpg)
 
-![Records: finished jobs in time order, searchable by job, worker or file](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/records.jpg)
+![Records: finished jobs in time order, searchable by job, worker or file](https://cdn.jsdelivr.net/gh/imoling/yip@main/assets/readme/records-v26.jpg)
 
 ---
 
@@ -155,7 +159,7 @@ Settings is a 5-module full-screen workspace (**Yip Persona / Models & Capabilit
 
 ### Install
 
-Download the macOS installer (`Yip_26.0.0_aarch64.dmg`) or Windows preview from [GitHub Releases](https://github.com/imoling/yip/releases). Mirror in China: [Gitee](https://gitee.com/imoling/yip).
+Download the macOS installer (`Yip_26.0.1_aarch64.dmg`) or Windows preview from [GitHub Releases](https://github.com/imoling/yip/releases). Mirror in China: [Gitee](https://gitee.com/imoling/yip).
 
 ### Run from source (macOS)
 

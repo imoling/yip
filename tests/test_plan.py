@@ -90,3 +90,9 @@ def test_dispatch_parts_as_plan():
     assert d["source"] == "dispatch" and d["title"] == "宝钢投标书"
     assert [(s["title"], s["status"], s["who"]) for s in d["stages"]] == [("技术方案", "done", "方案架构师"), ("报价", "doing", "报告撰写员")]
     assert d["stages"][0]["accept"] == "写满 5 节" and d["stages"][0]["sent_back"] == 1
+
+
+def test_decided_written_on_one_line():
+    """「替主人定的：A；B」写在一行时，冒号后面就是替你定的事，不往下收别的行"""
+    r = "第 3 段完成：可设优先级。\n替主人定的：旧任务默认中；同优先级保留原顺序。\n修改了 API；npm test 19/19 通过。"
+    assert plan.decided_in(r) == ["旧任务默认中", "同优先级保留原顺序"]

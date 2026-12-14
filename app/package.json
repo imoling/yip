@@ -1,7 +1,7 @@
 {
   "name": "iml-yip",
   "private": true,
-  "version": "26.0.0",
+  "version": "26.0.1",
   "type": "module",
   "license": "Apache-2.0",
   "author": "imoling <imoling.cn@gmail.com>",

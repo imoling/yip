@@ -193,7 +193,10 @@ async def turn_done(kid: dict) -> None:
         if sha:
             extra["commit"] = sha
     if kid["status"] != "cancelled":
-        plan.on_turn_done(pp, kid["worker_id"], kid.get("result") or kid.get("note") or "", ok=kid["status"] == "done",
+        said = "\n\n".join((r.get("payload") or {}).get("text") or "" for r in db.q(
+            "SELECT payload FROM task_events WHERE task_id=? AND id>? AND type='thought' ORDER BY id",
+            (kid["id"], int(kid.get("turn_ev") or 0))))
+        plan.on_turn_done(pp, kid["worker_id"], kid.get("result") or kid.get("note") or "", said=said, ok=kid["status"] == "done",
                           commit=sha, checks=ran)
     events.message(main["id"], "assistant", say_txt, project_path=pp, kind="turn", worker_id=kid["worker_id"],
                    who=card.name if card else kid["worker_id"], **extra)

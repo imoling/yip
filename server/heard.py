@@ -32,6 +32,12 @@ _CHUNKS_SEQ: dict[str, int] = {}
 _FINISHING_TASKS: dict[str, asyncio.Task] = {}
 _META_LOCKS: dict[str, asyncio.Lock] = {}
 _BACKFILL: dict[str, asyncio.Task] = {}
+_REFINE: dict[str, asyncio.Task] = {}
+_CHAN_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+# 边录边转写时留到下一片的那句话：(会议里的起点秒, 16k 单声道 PCM)
+_CARRY: dict[tuple[str, str], tuple[float, bytes]] = {}
+EDGE_SEC = 0.35  # 一句话结束在切片最后这么近的地方，就当它没说完
+HOLD_MAX_SEC = 20.0  # 一口气说这么久还没停，就不再往后留，先出字
 SLICE_SEC = 4.5  # 浏览器录音切片的长度；读不出时长时按它算
 
 
@@ -258,6 +264,82 @@ def _add_cues(meta: dict, segs: list[dict], base: float, channel: str) -> list[d
     return added
 
 
+def split_tail(segs: list[dict], total: float) -> tuple[list[dict], float | None]:
+    """切片最后一句碰到了切片结尾，多半话没说完：先不出这句，返回它的起点，拼到下一片再转写"""
+    if not segs:
+        return segs, None
+    last = segs[-1]
+    if float(last["end"]) >= total - EDGE_SEC and total - float(last["start"]) < HOLD_MAX_SEC:
+        return segs[:-1], max(0.0, float(last["start"]) - 0.15)
+    return segs, None
+
+
+async def _hear_pcm(sdir: Path, pcm: bytes, stem: str) -> list[dict]:
+    from .heard_refine import write_wav
+    live = sdir / ".live"
+    live.mkdir(exist_ok=True)
+    wav = live / f"{stem}_{uuid.uuid4().hex[:6]}.wav"
+    try:
+        write_wav(pcm, wav)
+        segs, _ = await _hear(wav)
+        return segs
+    finally:
+        wav.unlink(missing_ok=True)
+
+
+async def _hear_live(sid: str, sdir: Path, channel: str, chunk: Path, base: float) -> list[tuple[float, list[dict]]]:
+    """转写一片并接上上一片留下的半句话；返回一组（起点，句子），句子的时间从各自的起点算"""
+    key = (sid, channel)
+    ff = _caps_builtin._find_bin("ffmpeg")
+    raw = sdir / ".live" / f"{chunk.stem}.pcm"
+    raw.parent.mkdir(exist_ok=True)
+    if not ff or not await _decode_one(ff, chunk, raw):
+        segs, _ = await _hear(chunk)
+        return [(base, segs)]
+    pcm = raw.read_bytes()
+    raw.unlink(missing_ok=True)
+    out: list[tuple[float, list[dict]]] = []
+    carry = _CARRY.pop(key, None)
+    start = base
+    if carry:
+        c_start, c_pcm = carry
+        if abs(c_start + len(c_pcm) / 32000 - base) <= 0.1:
+            start, pcm = c_start, c_pcm + pcm
+        else:  # 中间关过转写或续录过，接不上：留着的那句单独出
+            out.append((c_start, await _hear_pcm(sdir, c_pcm, chunk.stem)))
+    segs = await _hear_pcm(sdir, pcm, chunk.stem)
+    emit, hold = split_tail(segs, len(pcm) / 32000)
+    if hold is not None:
+        cut = int(hold * 16000) * 2
+        _CARRY[key] = (start + hold, pcm[cut:])
+    out.append((start, emit))
+    return out
+
+
+async def flush_live(sid: str) -> None:
+    """停录时把各声道留着的半句话转写出来"""
+    sdir = _find_session_dir(sid)
+    for key in [k for k in _CARRY if k[0] == sid]:
+        c_start, c_pcm = _CARRY.pop(key)
+        if not sdir:
+            continue
+        async with _chan_lock(sid, key[1]):
+            segs = await _hear_pcm(sdir, c_pcm, f"tail_{key[1]}")
+            async with _lock(sid):
+                meta = _load_meta(sdir)
+                added = _add_cues(meta, segs, c_start, key[1])
+                meta["cues"].sort(key=lambda c: float(c.get("start") or 0.0))
+                _save_meta(sdir, meta)
+                _write_transcript_md(sdir, meta)
+            if added:
+                events.publish("heard_cue", {"id": sid, "cues": added, "duration": meta["duration"]})
+
+
+def _chan_lock(sid: str, channel: str) -> asyncio.Lock:
+    """同一声道的切片按到达顺序一片片转写：后一片要接前一片留下的半句话"""
+    return _CHAN_LOCKS.setdefault((sid, channel), asyncio.Lock())
+
+
 async def append_chunk(sid: str, raw: bytes, *, channel: str = "mic", ext: str = ".webm", offset_sec: float | None = None) -> dict:
     """收到一片录音：立即写盘防丢。转写开着就转写、防回声、落盘逐字稿并推字幕；关着就只记下来，等打开或停止后补。"""
     sdir = _find_session_dir(sid)
@@ -268,6 +350,11 @@ async def append_chunk(sid: str, raw: bytes, *, channel: str = "mic", ext: str =
     suffix = ext if ext.startswith(".") else f".{ext}"
     chunk_path = sdir / "chunks" / f"{seq:04d}_{channel}{suffix}"
     chunk_path.write_bytes(raw)
+    async with _chan_lock(sid, channel):
+        return await _append_chunk(sid, sdir, chunk_path, channel, offset_sec)
+
+
+async def _append_chunk(sid: str, sdir: Path, chunk_path: Path, channel: str, offset_sec: float | None) -> dict:
     secs = await asyncio.to_thread(chunk_seconds, chunk_path)
 
     # 每个声道各记各的位置：转写要几秒，期间同声道的下一片、另一声道的同时段片进来，起点都不会算错
@@ -277,6 +364,7 @@ async def append_chunk(sid: str, raw: bytes, *, channel: str = "mic", ext: str =
         base = float(ends.get(channel, meta.get("run_start") or 0.0)) if offset_sec is None else float(offset_sec)
         ends[channel] = round(base + secs, 2)
         meta["duration"] = round(max(float(meta.get("duration") or 0.0), base + secs), 1)
+        meta.setdefault("chunk_at", {})[chunk_path.name] = round(base, 2)
         on = meta.get("transcribe", True)
         if not on:
             meta.setdefault("pending", []).append({"file": chunk_path.name, "offset": round(base, 2), "channel": channel})
@@ -284,10 +372,10 @@ async def append_chunk(sid: str, raw: bytes, *, channel: str = "mic", ext: str =
     if not on:
         return {"ok": True, "added": [], "duration": meta["duration"], "pending": len(meta["pending"])}
 
-    segs, _ = await _hear(chunk_path)
+    parts = await _hear_live(sid, sdir, channel, chunk_path, base)
     async with _lock(sid):
         meta = _load_meta(sdir)
-        added = _add_cues(meta, segs, base, channel)
+        added = [c for st, segs in parts for c in _add_cues(meta, segs, st, channel)]
         meta["cues"].sort(key=lambda c: float(c.get("start") or 0.0))
         _save_meta(sdir, meta)
         _write_transcript_md(sdir, meta)
@@ -645,6 +733,162 @@ def _audio_stale(sdir: Path, meta: dict) -> bool:
     return bool(files) and max(p.stat().st_mtime for p in files) > af.stat().st_mtime
 
 
+def _chunk_channel(p: Path) -> str:
+    ch = p.stem.split("_", 1)[1] if "_" in p.stem else "mic"
+    return "mic" if ch == "import" else ch
+
+
+async def _channel_pcm(sdir: Path, meta: dict) -> dict[str, bytes]:
+    """每个声道按会议时间铺成一条完整的 PCM；中间没录的地方补静音"""
+    ff = _caps_builtin._find_bin("ffmpeg")
+    if not ff:
+        return {}
+    files = _chunk_files(sdir)
+    tmp = sdir / ".refine"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir()
+    try:
+        if not files and meta.get("audio_file") and (sdir / str(meta["audio_file"])).is_file():
+            out = tmp / "import.pcm"
+            ok = await _decode_one_long(ff, sdir / str(meta["audio_file"]), out)
+            return {"mic": out.read_bytes()} if ok else {}
+        at = meta.get("chunk_at") or {}
+        bufs: dict[str, bytearray] = {}
+        for i, f in enumerate(files):
+            out = tmp / f"{i:05d}.pcm"
+            if not await _decode_one(ff, f, out):
+                continue
+            buf = bufs.setdefault(_chunk_channel(f), bytearray())
+            pos = int(float(at[f.name]) * MERGE_RATE) * 2 if f.name in at else len(buf)
+            if pos > len(buf):
+                buf.extend(bytes(pos - len(buf)))
+            buf.extend(out.read_bytes())
+            out.unlink(missing_ok=True)
+        return {k: bytes(v) for k, v in bufs.items()}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def _decode_one_long(ff: str, src: Path, dst: Path) -> bool:
+    proc = await asyncio.create_subprocess_exec(
+        ff, "-v", "error", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", str(MERGE_RATE),
+        "-f", "s16le", str(dst), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    await proc.wait()
+    return proc.returncode == 0 and dst.is_file()
+
+
+def _voiceprint_embs() -> dict[str, list[float]]:
+    p = _voiceprints_path()
+    try:
+        raw = json.loads(p.read_text("utf-8")) if p.is_file() else {}
+    except Exception:  # noqa: BLE001
+        return {}
+    return {k: v["emb"] for k, v in raw.items() if isinstance(v, dict) and v.get("emb")}
+
+
+async def _refine(sid: str) -> str:
+    """整场重转：按连续录音重新断句、分说话人，换掉边录边出的逐字稿。返回 done / skipped / busy"""
+    from . import heard_refine as hr
+    sdir = _find_session_dir(sid)
+    if not sdir:
+        return "skipped"
+    ok, diar, _ = hr.models_ready()
+    if not ok:
+        return "skipped"
+    if not diar:
+        diar = await hr.ensure_speaker_model(180)
+    meta = _load_meta(sdir)
+    mode = meta.get("mode") or "mic"
+    chans = await _channel_pcm(sdir, meta)
+    if not chans:
+        return "skipped"
+    vps = _voiceprint_embs()
+    new: list[dict] = []
+    embs: dict[str, list[float]] = {}
+    for channel in sorted(chans, key=lambda c: c != "system"):  # 先系统声音：去麦克风回声要对着它比
+        pcm = chans[channel]
+        if len(pcm) < MERGE_RATE:  # 不到半秒
+            continue
+        wav = sdir / f".refine_{channel}.wav"
+        hr.write_wav(pcm, wav)
+        try:
+            r = await hr.transcribe_full(wav, diarize=diar and not (mode == "both" and channel == "mic"), threshold=hr.CLUSTER_THRESHOLD)
+        finally:
+            wav.unlink(missing_ok=True)
+        if mode == "both" and channel == "mic":
+            names = {s["spk"]: "我" for s in r["segments"]}
+        elif mode == "both":
+            names = hr.name_speakers(r["segments"], r["clusters"], vps, prefix="对方", solo="对方")
+        else:
+            names = hr.name_speakers(r["segments"], r["clusters"], vps, prefix="说话人", solo="说话人 1")
+        for spk, nm in names.items():
+            if r["clusters"].get(spk) and nm != "我":
+                embs[nm] = r["clusters"][spk]
+        for seg in r["segments"]:
+            st = round(seg["start"], 1)
+            if mode == "both" and channel == "mic" and _is_echo(seg["text"], new, st):
+                continue
+            new.append({"start": st, "end": round(seg["end"], 1), "speaker": names.get(seg["spk"], "说话人 1"),
+                        "text": seg["text"], "channel": channel, "marked": False})
+    async with _lock(sid):
+        meta = _load_meta(sdir)
+        if _ACTIVE_ID == sid:  # 整理途中又开录了，这次的结果作废
+            return "busy"
+        if new or not meta.get("cues"):
+            new.sort(key=lambda c: c["start"])
+            hr.carry_marks(meta.get("cues") or [], new)
+            meta["cues"] = new
+            meta["speaker_emb"] = embs
+            meta["pending"] = []
+        meta["duration"] = round(max(float(meta.get("duration") or 0.0), max(len(v) for v in chans.values()) / 32000), 1)
+        meta["refined_at"] = int(time.time())
+        _save_meta(sdir, meta)
+        _write_transcript_md(sdir, meta)
+    _index_session(meta)
+    return "done"
+
+
+def start_refine(sid: str) -> asyncio.Task:
+    """后台整场重转；同一场同一时间只跑一个"""
+    t = _REFINE.get(sid)
+    if t and not t.done():
+        return t
+
+    async def run() -> None:
+        sdir = _find_session_dir(sid)
+        if sdir:
+            async with _lock(sid):
+                m = _load_meta(sdir)
+                m["refining"] = True
+                _save_meta(sdir, m)
+        events.publish("heard_refine", {"id": sid, "state": "running"})
+        state, err = "error", ""
+        try:
+            state = await _refine(sid)
+        except Exception as e:  # noqa: BLE001 — 重转失败不影响已有的逐字稿
+            err = str(e)[:200]
+        finally:
+            if sdir:
+                async with _lock(sid):
+                    m = _load_meta(sdir)
+                    m["refining"] = False
+                    _save_meta(sdir, m)
+            _REFINE.pop(sid, None)
+        if state == "skipped":
+            start_backfill(sid)
+        events.publish("heard_refine", {"id": sid, "state": state, "error": err})
+
+    t = asyncio.create_task(run())
+    _REFINE[sid] = t
+    return t
+
+
+async def wait_refine(sid: str) -> None:
+    t = _REFINE.get(sid)
+    if t:
+        await t
+
+
 def _next_chunk_seq(sdir: Path) -> int:
     """扫描 chunks/ 已有最大序号，续录时接着往后排，不覆盖旧切片。"""
     chunks_dir = sdir / "chunks"
@@ -718,6 +962,7 @@ async def stop_session(sid: str) -> dict:
     async def _merge_bg() -> None:
         try:
             await asyncio.sleep(0.45)
+            await flush_live(sid)
             cur = _load_meta(sdir)
             merged = await _merge_chunks(sdir)
             if merged:
@@ -726,7 +971,7 @@ async def stop_session(sid: str) -> dict:
             _write_transcript_md(sdir, cur)
             _index_session(cur)
             events.publish("heard_stopped", {"id": sid, "audio_file": cur.get("audio_file") or ""})
-            start_backfill(sid)  # 转写关过的那几段，停了以后补上
+            start_refine(sid)  # 整场重新断句、分说话人；本机转写用不了时退回只补转写关过的那几段
         except Exception:  # noqa: BLE001
             events.publish("heard_stopped", {"id": sid})
 
@@ -752,6 +997,7 @@ async def summarize_session_async(sid: str, *, local_only: bool | None = None) -
     if key not in _FINISHING_TASKS or _FINISHING_TASKS[key].done():
         async def _bg() -> None:
             try:
+                await wait_refine(sid)
                 await wait_backfill(sid)
                 cur = _load_meta(sdir)
                 # 以前只在还没合并过时合并：续录过的场次，后来录的部分永远进不了录音文件
@@ -799,6 +1045,8 @@ async def finish_session(sid: str, *, local_only: bool | None = None) -> dict:
         _ACTIVE_ID = ""
         events.publish("heard_state", {"active": False, "id": sid})
 
+    await flush_live(sid)
+    await start_refine(sid)
     await wait_backfill(sid)
     meta = _load_meta(sdir)
     merged = await _merge_chunks(sdir)
@@ -880,7 +1128,11 @@ async def import_media(raw: bytes, filename: str, *, title: str = "", local_only
     audio_dest.write_bytes(raw)
     meta["audio_file"] = audio_dest.name
 
-    r = await caps.run("hear", audio=audio_dest, lang="auto")
+    from .heard_refine import models_ready
+    if models_ready()[0]:  # 收尾时会整场重转、分说话人，这里不用先转一遍
+        r = {"duration": await asyncio.to_thread(chunk_seconds, audio_dest), "segments": []}
+    else:
+        r = await caps.run("hear", audio=audio_dest, lang="auto")
     segs = r.get("segments") or []
     meta["duration"] = float(r.get("duration") or 0.0)
     cues = []
@@ -972,6 +1224,12 @@ def rename_speaker(sid: str, cue_index: int, new_name: str, *, scope: str = "ses
         vp_path = _voiceprints_path()
         raw = json.loads(vp_path.read_text("utf-8")) if vp_path.is_file() else {}
         cur = raw.get(nm) or {"samples": 0}
+        emb = (meta.get("speaker_emb") or {}).pop(old_name, None)
+        if emb:  # 有这个人的声纹就记下，下次开会认得出；记过的按次数取平均
+            n = int(cur.get("samples") or 0) if cur.get("emb") else 0
+            prev = cur.get("emb") or [0.0] * len(emb)
+            cur["emb"] = [round((a * n + b) / (n + 1), 5) for a, b in zip(prev, emb)]
+            meta.setdefault("speaker_emb", {})[nm] = emb
         cur["samples"] = int(cur.get("samples") or 0) + 1
         cur["updated_at"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
         raw[nm] = cur

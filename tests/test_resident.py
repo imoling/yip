@@ -193,3 +193,18 @@ async def test_acp_node_auto_compacts_on_context_overflow(tmp_path, monkeypatch)
     out = await worker_acp.acp_node({"task_id": kid["id"], "worker_id": wid, "goal": "继续"})
     assert calls["n"] == 2
     assert out["result"] == "压缩接力后成功"
+
+
+def test_plan_listed_before_work_is_kept(fresh_db, tmp_path):
+    """队员开工前在边干边说里列【计划】，收尾只报「第 1 段完成」：左栏照样要有计划"""
+    from server import events, plan
+    pp = _repo(tmp_path)
+    main = resident._create(pp, "developer", "加截止日期和导出 CSV")
+    kid = db.q("SELECT * FROM tasks WHERE parent_id=?", (main["id"],))[0]
+    events.event(kid["id"], "thought", events.thought_text(
+        "【计划】\n1. 截止日期：能设能清，逾期标红\n2. 导出 CSV：中文不乱码" + "，带说明" * 120 + "\n\n先看代码"))
+    db.update("tasks", kid["id"], status="done", result="第 1 段完成：截止日期能设能清\n【做完了】1")
+    asyncio.run(resident.turn_done(db.task(kid["id"])))
+    st = plan.load(pp)["stages"]
+    assert [s["title"] for s in st] == ["截止日期", "导出 CSV"]
+    assert st[0]["status"] == "done" and st[1]["status"] != "done"

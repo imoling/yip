@@ -238,6 +238,20 @@ async def api_heard_stop(sid: str):
         raise HTTPException(400, str(e)) from e
 
 
+@router.post("/api/heard/{sid}/refine")
+async def api_heard_refine(sid: str):
+    """重新整理逐字稿：整场按连续录音重新断句、分说话人"""
+    from .. import heard
+    from ..heard_refine import models_ready
+    ok, _, why = models_ready()
+    if not ok:
+        raise HTTPException(400, f"整理不了逐字稿：{why}")
+    if heard.active_session() and heard.active_session().get("id") == sid:
+        raise HTTPException(400, "先停止录音，再整理逐字稿")
+    heard.start_refine(sid)
+    return {"ok": True}
+
+
 @router.post("/api/heard/{sid}/summarize")
 async def api_heard_summarize(sid: str, body: dict | None = None):
     """独立整理（或重新整理）该场记录的纪要、决定与待办。"""

@@ -120,6 +120,14 @@ async def run_page(path: Path, script: str = "", wait_ms: int = 3000) -> dict:
             "canvas": "<canvas" in dom}
 
 
+def _ref_exists(page: Path, ref: str) -> bool:
+    """「/style.css」这种从网站根目录引用的：网站根目录通常就是网页所在的文件夹（public/、dist/），往上找几层都算"""
+    if not ref.startswith("/"):
+        return (page.parent / ref).exists()
+    rel = ref.lstrip("/")
+    return any((d / rel).exists() for d in [page.parent, *page.parent.parents][:4])
+
+
 async def check_html(path: Path) -> list[str]:
     probs = []
     parser = _Refs()
@@ -128,7 +136,7 @@ async def check_html(path: Path) -> list[str]:
     except Exception:  # noqa: BLE001
         pass
     for ref in parser.refs:
-        if not (path.parent / ref).exists():
+        if not _ref_exists(path, ref):
             probs.append(f"{path.name} 引用的 {ref} 不存在")
     r = await run_page(path)
     probs += [f"{path.name} 打开时报错（{e}）" for e in r["errors"]]

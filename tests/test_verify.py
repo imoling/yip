@@ -260,3 +260,14 @@ async def test_easy_job_delivers_first_then_reviews(model, monkeypatch):
 def test_word_format_not_fooled_by_wordcount():
     assert verify.wanted_formats("写出 wordcount.py，统计 word count") == []
     assert verify.wanted_formats("给我一份word文件") == [(".docx", "Word")]
+
+
+def test_site_root_refs_found_next_to_page(tmp_path):
+    """public/index.html 里写 /style.css：网站根目录是 public/，不能当成磁盘根目录的 /style.css 报不存在"""
+    site = tmp_path / "public"
+    site.mkdir()
+    (site / "style.css").write_text("body{}", "utf-8")
+    page = site / "index.html"
+    assert verify._ref_exists(page, "/style.css")
+    assert verify._ref_exists(page, "style.css")
+    assert not verify._ref_exists(page, "/app.js")

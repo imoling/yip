@@ -1,6 +1,6 @@
 [project]
 name = "iml-yip"
-version = "26.0.0"
+version = "26.0.1"
 description = "Yip 本地 AI 助手与多队员协作桌面端后端"
 readme = "README.md"
 license = { file = "LICENSE" }

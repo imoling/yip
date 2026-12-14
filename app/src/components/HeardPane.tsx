@@ -52,6 +52,7 @@ interface HeardSessionDetail extends HeardSessionSummary {
   transcribe?: boolean;
   /** 麦克风是谁在采：browser 时录音机在窗口里，刷新就没了 */
   mic_source?: "browser" | "backend" | "none";
+  refining?: boolean;
   /** 转写关着时录下、还没补转写的片 */
   pending?: unknown[];
   decisions: string[];
@@ -471,6 +472,11 @@ export function HeardPane() {
         if (sid && (sid === detailIdRef.current || sid === listeningIdRef.current)) {
           void openSession(sid).catch(() => {});
         }
+      } else if (t === "heard_refine") {
+        const sid = String(d.id || "");
+        if (d.state === "error" && d.error) setErrInfo({ text: "整理逐字稿失败：本机转写出错", raw: String(d.error) });
+        if (sid && sid === detailIdRef.current) void openSession(sid).catch(() => {});
+        if (d.state !== "running") void refresh();
       } else if (t === "heard_note" || t === "heard_qa" || t === "heard_backfill" || t === "heard_transcribe") {
         const sid = String(d.id || "");
         if (t === "heard_transcribe" && sid === listeningIdRef.current) setLiveTranscribe(Boolean(d.on));
@@ -1270,7 +1276,10 @@ export function HeardPane() {
           </div>
         );
       })}
-      {(d.pending?.length ?? 0) > 0 && !(isListeningHere && !liveTranscribe) && (
+      {d.refining && !isListeningHere && (
+        <div className="heard-finishing"><span className="heard-spin" /><span>正在整理逐字稿：重新断句、分说话人</span></div>
+      )}
+      {!d.refining && (d.pending?.length ?? 0) > 0 && !(isListeningHere && !liveTranscribe) && (
         <div className="heard-finishing"><span className="heard-spin" /><span>正在补转写，还有 {d.pending!.length} 段</span></div>
       )}
       {isListeningHere && !liveTranscribe ? (
@@ -1343,6 +1352,16 @@ export function HeardPane() {
               {d.cues?.length > 0 && <button type="button" onClick={() => copy("transcript")}>复制逐字稿</button>}
               <hr />
               {!isListening && <button type="button" onClick={() => { setMenuOpen(false); setStartPop({ resume: d.id }); }}>继续录音…</button>}
+              {!isListeningHere && (d.audio_file || d.cues?.length > 0) && (
+                <button type="button" disabled={!!d.refining} onClick={() => {
+                  setMenuOpen(false);
+                  setDetail({ ...d, refining: true });
+                  api(`/api/heard/${d.id}/refine`, { method: "POST" }).catch((e) => {
+                    setDetail({ ...d, refining: false });
+                    setErrInfo(friendlyMicError((e as Error).message));
+                  });
+                }}>重新整理逐字稿</button>
+              )}
               {d.summary && !isListeningHere && <button type="button" disabled={!!summarizingId} onClick={() => { setMenuOpen(false); void summarizeSession(d.id); }}>重新整理纪要</button>}
               <button type="button" onClick={() => setLocalOnly((v) => !v)}>只在本机整理{localOnly ? " ✓" : ""}</button>
               <hr />

@@ -196,8 +196,7 @@ def _spawn_unix_session(
     shell_bin = os.environ.get("SHELL") or "/bin/zsh"
     lang = os.environ.get("LANG") or "en_US.UTF-8"
     env = {
-        **os.environ,
-        "PATH": t_shell.login_path(),
+        **t_shell.child_env(),
         "TERM": "xterm-256color",
         "COLORTERM": "truecolor",
         "LANG": lang,
@@ -297,7 +296,7 @@ def _spawn_windows_session(
 ) -> TerminalSession:
     PtyProcess = _load_winpty()
     shell_bin = os.environ.get("COMSPEC") or "powershell.exe"
-    wproc = PtyProcess.spawn([shell_bin], cwd=str(cwd), dimensions=(rows, cols))
+    wproc = PtyProcess.spawn([shell_bin], cwd=str(cwd), dimensions=(rows, cols), env=t_shell.child_env())
     sess = TerminalSession(
         key=key,
         cwd=cwd,

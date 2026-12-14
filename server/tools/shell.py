@@ -41,6 +41,17 @@ def login_path() -> str:
 _NODE: str | None = None
 
 
+# 启动 Yip 的那一层（预览工具、托管脚本）会给后端设 PORT；子进程继承了，项目里的 npm run dev 就去抢 Yip 自己的端口
+_OWN_VARS = ("PORT",)
+
+
+def child_env() -> dict[str, str]:
+    """队员命令、终端、服务用的环境：登录 shell 的 PATH，去掉只属于 Yip 后端的变量"""
+    env = {k: v for k, v in os.environ.items() if k not in _OWN_VARS}
+    env["PATH"] = login_path()
+    return env
+
+
 def node_path() -> str:
     """全局装的 npm 包（docx、pptxgenjs…）：技能里的 Node 脚本直接 require 就能找到。"""
     global _NODE
@@ -80,7 +91,7 @@ async def run_shell(ctx: Ctx, command: str, timeout: int = 120) -> str:
     if not (command or "").strip():
         raise ToolError("命令是空的")
     ctx.workspace.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "PATH": login_path()}
+    env = child_env()
     if node_path():
         env["NODE_PATH"] = os.pathsep.join(x for x in (os.environ.get("NODE_PATH", ""), node_path()) if x)
     before = _snapshot(ctx.workspace)

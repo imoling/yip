@@ -83,6 +83,14 @@ def _bare(line: str) -> str:
     return re.sub(r"^\s*(?:[-*•]|\d+[.、)])\s*", "", line).replace("**", "").replace("`", "").strip()
 
 
+def _inline_items(line: str, heads: tuple[str, ...]) -> list[str]:
+    """「替主人定的：A；B」写在一行：冒号后面就是条目"""
+    m = re.match(r"^(.+?)[:：](.*)$", _bare(line))
+    if not m or not m.group(2).strip() or not any(m.group(1).strip().startswith(h) for h in heads):
+        return []
+    return [x.strip() for x in m.group(2).split("；") if x.strip()]
+
+
 def section(reply: str, heads: tuple[str, ...]) -> list[str]:
     """回复里某个小标题下面的条目（到空行后的下一个标题为止），每条去掉列表符号和加粗"""
     lines = reply.splitlines()
@@ -90,6 +98,9 @@ def section(reply: str, heads: tuple[str, ...]) -> list[str]:
         m = _HEAD.match(ln)
         if not m or not any(m.group(1).replace("**", "").strip().startswith(h) for h in heads):
             continue
+        inline = _inline_items(ln, heads)
+        if inline:
+            return inline
         out: list[str] = []
         for x in lines[i + 1:]:
             if not x.strip():
@@ -275,12 +286,13 @@ def on_turn_start(pp: str) -> None:
         save(pp, d)
 
 
-def on_turn_done(pp: str, wid: str, reply: str, *, ok: bool, commit: str, checks: list[dict]) -> None:
-    """一轮做完：回复里有新计划就换上，再按【做完了】【卡住】标状态"""
+def on_turn_done(pp: str, wid: str, reply: str, *, said: str, ok: bool, commit: str, checks: list[dict]) -> None:
+    """一轮做完：回复里有新计划就换上，再按【做完了】【卡住】标状态。
+    said 是这一轮边干边说的话：队员常在开工前列【计划】，收尾回复里只报做完了哪段"""
     if not pp:
         return
     d = load(pp)
-    new = parse_stages(reply)
+    new = parse_stages(reply) or parse_stages(said)
     if new:
         d["stages"] = merge(d["stages"], new)
         d["worker_id"] = wid

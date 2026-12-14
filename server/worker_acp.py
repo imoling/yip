@@ -90,7 +90,7 @@ async def to_zh(text: str) -> str:
 
 
 async def emit_thought(tid: str, text: str) -> None:
-    text = text.strip()[:300]
+    text = events.thought_text(text)
     if text:
         events.event(tid, "thought", await to_zh(text))
 

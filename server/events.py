@@ -49,6 +49,13 @@ def event(task_id: str, kind: str, text: str, **extra) -> dict:
     return row
 
 
+def thought_text(text: str) -> str:
+    """进度里只留前 300 字；带【计划】的那段整段留着，收尾时要从这里认计划"""
+    from .plan import PLAN_MARK
+    text = text.strip()
+    return text[:2000] if PLAN_MARK in text else text[:300]
+
+
 def message(task_id: str | None, role: str, content: str, *, project_path: str | None = None, **meta) -> dict:
     pp = project_path
     if pp is None and task_id:
