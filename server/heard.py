@@ -658,6 +658,17 @@ def _next_chunk_seq(sdir: Path) -> int:
     return best
 
 
+def set_mic_source(sid: str, source: str) -> dict:
+    """记下麦克风是谁在采：browser 的话窗口一刷新录音机就没了，前端靠它发现并接着录"""
+    sdir = _find_session_dir(sid)
+    if not sdir:
+        raise caps.CapError("找不到这场听写记录")
+    meta = _load_meta(sdir)
+    meta["mic_source"] = source
+    _save_meta(sdir, meta)
+    return meta
+
+
 def resume_session(sid: str, *, mode: str = "mic", local_only: bool | None = None, transcribe: bool) -> dict:
     """在同一场记录上继续录音：续接时间轴与切片序号，保留已有逐字稿与纪要。"""
     global _ACTIVE_ID

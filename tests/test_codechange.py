@@ -106,3 +106,26 @@ def test_snapshot_skips_deps_and_reuses_index(tmp_path):
     assert (d / ".git" / "yip" / "index").exists()
     staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=d, capture_output=True, text=True).stdout
     assert staged == ""
+
+
+def test_one_commit_changes(tmp_path):
+    """计划里「看这段改动」：一次提交前后改了什么，第一次提交和空树比"""
+    import subprocess
+    d = tmp_path / "c"
+    d.mkdir()
+    for a in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+        subprocess.run(["git", *a], cwd=d, check=True)
+    (d / "a.js").write_text("one\n")
+    subprocess.run(["git", "add", "-A"], cwd=d, check=True)
+    subprocess.run(["git", "commit", "-qm", "1"], cwd=d, check=True)
+    (d / "a.js").write_text("one\ntwo\n")
+    (d / "b.js").write_text("x\n")
+    subprocess.run(["git", "add", "-A"], cwd=d, check=True)
+    subprocess.run(["git", "commit", "-qm", "2"], cwd=d, check=True)
+    first, second = subprocess.run(["git", "log", "--format=%h", "--reverse"], cwd=d, capture_output=True, text=True).stdout.split()
+    a, b = codechange.commit_trees(d, second)
+    assert {(f["path"], f["add"], f["status"]) for f in codechange.tree_changes(d, a, b)} == {("a.js", 1, "M"), ("b.js", 1, "A")}
+    assert "+two" in codechange.tree_diff(d, a, b, "a.js", limit=10000)
+    a, b = codechange.commit_trees(d, first)
+    assert a == codechange.EMPTY_TREE and [f["path"] for f in codechange.tree_changes(d, a, b)] == ["a.js"]
+    assert codechange.commit_trees(d, "not-a-sha; rm") == ("", "")

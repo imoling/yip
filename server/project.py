@@ -712,6 +712,10 @@ def _activity(pp: str, last_opened_at: int, now_ms: int) -> dict:
     has_confirm = _project_has_pending_confirm(pp)
     latest_done_at = int(done_row["updated_at"]) if done_row else 0
     run_status = _calc_project_status(has_confirm, has_live, latest_done_at, last_opened_at, now_ms)
+    if not run_status:  # 没别的事，就看有没有服务开着
+        from . import services, terminal
+        if pp in terminal.service_projects() and services.any_running(pp):
+            run_status = "serving"
     act: dict = {"live": has_live, "run_status": run_status, "last": None, "has_goal": bool(goals.for_project(pp))}
     if j:
         kid = db.q1("SELECT worker_id, title, status, note FROM tasks WHERE parent_id=? ORDER BY updated_at DESC LIMIT 1", (j["id"],)) or {}

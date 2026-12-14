@@ -113,6 +113,10 @@ export function useData(ready: boolean, onBrowser?: () => void) {
           emit("yip:quota", msg.data || {});
           wantFull = true;
         }
+        if (msg?.type === "services") {  // 项目服务起停、清单改了：左栏「服务」重读
+          emit("yip:services", msg.data || {});
+          return;
+        }
         if (msg?.type === "pipeline") {  // 出片流程：步骤、渲染进度变了
           emit("yip:pipeline", msg.data || {});
           return;

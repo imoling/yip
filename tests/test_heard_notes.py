@@ -123,3 +123,17 @@ def test_notes_saved_with_time_and_fed_to_summary(client, monkeypatch):
     assert "主人会中记的笔记" in seen[0] and "[01:02] 预算定 120 万" in seen[0] and "第1句" in seen[0]
     summary_md = (heard._find_session_dir(sid) / "纪要.md").read_text("utf-8")
     assert "## 会中笔记" in summary_md and "[00:05] 老王周五交方案" in summary_md
+
+
+def test_active_session_says_who_holds_the_mic(client):
+    """窗口刷新后录音机没了：前端靠 active 里的 mic_source=browser 认出来，重新打开麦克风接着录"""
+    c = client
+    sess = c.post("/api/heard/start", json={"mode": "mic", "transcribe": False}).json()
+    assert sess["mic_source"] == "browser"
+    assert c.get("/api/heard").json()["active"]["mic_source"] == "browser"
+    c.post(f"/api/heard/{sess['id']}/stop")
+    assert c.get("/api/heard").json()["active"] is None
+
+    again = c.post(f"/api/heard/{sess['id']}/resume", json={"mode": "system"})
+    if again.status_code == 200:  # 没有屏幕录制权限的机器上系统声音开不起来，跳过这半段
+        assert again.json()["mic_source"] == "none"

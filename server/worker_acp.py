@@ -17,9 +17,10 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from . import artifacts, codex_log, context_file, db, events, external, llm, quota, settings, team, verify
+from . import live as live_mod
 from .tools import Ctx
 from .tools import shell as t_shell
 from .workers import registry
@@ -62,6 +63,11 @@ async def shutdown() -> None:
 
 
 # 界面上会把队员的思考和过程说明原样显示出来：要求它们也用中文
+# 问主人一个问题：（问题，选项，选项说明，能不能多选）→ 主人的回答；None 是「你定吧」
+AskUser = Callable[[str, list[str], list[str], bool], Awaitable[str | None]]
+YOU_DECIDE = "主人说你定吧：按你的判断做，定下的写进最后的回复"
+NOBODY = "主人不在这个对话里；按你的判断做，要主人定的写进最后的回复"
+
 LANG_RULE = "思考过程、每一步的说明和最后的回复都用简体中文写；代码、命令、路径、报错原文保持原样。"
 _HAN = re.compile(r"[\u4e00-\u9fff]")
 _WORDS = re.compile(r"[A-Za-z]{3,}")
@@ -564,6 +570,36 @@ async def ask_owner(s: dict, main: dict, spec, *, tool_key: str, title: str, kin
         _APPROVAL_WAITERS.pop(aid, None)
 
 
+async def ask_question(s: dict, main: dict, spec, *, question: str, options: list[str], descs: list[str],
+                       multi: bool) -> str | None:
+    """外部队员问主人一个问题：放进「等你确认」（ask_user，按 1 到 3 选，也能自己写一句），等主人答。
+    主人点「你定吧」返回 None。做完为止开着时不等主人：按队员推荐的先定，攒进「替你定的事」。"""
+    tid = s["task_id"]
+    from . import autorun
+    picked = autorun.decide(main.get("project_path") or "", main["id"], question, options)
+    if picked is not None:
+        events.event(tid, "step", f"主人不在，按推荐的定了：{question[:60]} → {picked[:40]}", tool=spec.id, label=spec.name)
+        return f"{picked}（主人不在，按你推荐的先定；在回复里写明）"
+    args = {"question": question[:300], "options": options[:5], "descs": [d[:80] for d in descs[:5]], "multi": multi}
+    aid = db.insert("approvals", task_id=tid, main_id=main["id"], run_id=s["run_id"], worker_id=s["worker_id"],
+                    tool="ask_user", args=args, summary=f"{spec.name}问：{question[:80]}", risk="read",
+                    status="pending", created_at=db.now())
+    events.event(tid, "approval", f"等你回答：{question[:80]}", approval_id=aid)
+    events.publish("approval", db.q1("SELECT * FROM approvals WHERE id=?", (aid,)))
+    db.update("tasks", tid, note=f"等你回答：{question[:60]}")
+    events.task_changed(tid)
+    fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    _APPROVAL_WAITERS[aid] = fut
+    try:
+        decision = await fut
+    finally:
+        _APPROVAL_WAITERS.pop(aid, None)
+    row = db.q1("SELECT answer FROM approvals WHERE id=?", (aid,)) or {}
+    db.update("tasks", tid, note=f"{spec.name} 正在做")
+    events.task_changed(tid)
+    return None if decision == "deny" else (str(row.get("answer") or "").strip() or None)
+
+
 async def acp_node(s: dict) -> dict:
     """驻场模式若命中外部队员上下文超长报错，自动压缩并新开干净会话重试一次。"""
     try:
@@ -582,6 +618,8 @@ async def acp_node(s: dict) -> dict:
             await res_mod.compact(pp, wid=wid, auto=True)
             return await _acp_node_once(s)
         raise
+    finally:
+        live_mod.done(s["task_id"])
 
 
 async def _acp_node_once(s: dict) -> dict:
@@ -610,6 +648,7 @@ async def _acp_node_once(s: dict) -> dict:
     chunks: list[str] = []
     thought_buf: list[str] = []
     step_count = 0
+    live = live_mod.Live(tid, gap=0.25)
 
     async def on_update(params: dict) -> None:
         nonlocal step_count
@@ -622,10 +661,12 @@ async def _acp_node_once(s: dict) -> dict:
             txt = content.get("text") if isinstance(content, dict) else ""
             if txt:
                 chunks.append(txt)
+                live.text(txt)
         elif kind == "agent_thought_chunk":
             content = upd.get("content") or {}
             txt = content.get("text") if isinstance(content, dict) else ""
             if txt:
+                live.thinking(txt)
                 thought_buf.append(txt)
                 joined = "".join(thought_buf)
                 if len(joined) >= 120 or "\n" in txt:
@@ -634,6 +675,10 @@ async def _acp_node_once(s: dict) -> dict:
         elif kind in ("tool_call", "tool_call_update"):
             title = str(upd.get("title") or upd.get("name") or "执行操作").strip()[:80]
             status = str(upd.get("status") or "")
+            if status in ("completed", "failed"):
+                live.clear()
+            else:
+                live.running(f"正在{title}" if not title.startswith("正在") else title)
             step_count += 1
             prog = round(min(0.1 + step_count * 0.06, 0.92), 3)
             db.update("tasks", tid, note=title, progress=prog)
@@ -692,6 +737,9 @@ async def _acp_node_once(s: dict) -> dict:
         decision = await ask_owner(s, main, spec, tool_key=tool_key, title=title, kind=kind, detail=detail)
         return decision in ("allow", "allow_task")
 
+    async def ask_user_now(question: str, options: list[str], descs: list[str], multi: bool) -> str | None:
+        return await ask_question(s, main, spec, question=question, options=options, descs=descs, multi=multi)
+
     def add_usage(n: int) -> None:
         if n > 0:
             db.update("tasks", tid, tokens_used=int((db.task(tid) or {}).get("tokens_used") or 0) + n)
@@ -722,7 +770,8 @@ async def _acp_node_once(s: dict) -> dict:
     sid_found: list[str] = []
     if proto == "app-server":
         from . import worker_codex
-        handler = worker_codex.TurnHandler(step=step, thought=thought, ask=ask, on_usage=add_usage)
+        handler = worker_codex.TurnHandler(step=step, thought=thought, ask=ask, on_usage=add_usage,
+                                           ask_user=ask_user_now if resident else None, live=live)
         client = pooled if isinstance(pooled, worker_codex.CodexClient) else None
         async with _sem(wid):
             try:
@@ -772,7 +821,8 @@ async def _acp_node_once(s: dict) -> dict:
             text, sid = await worker_claude.run(
                 spec_id=wid, cli_path=pr["cmd"][0] if pr["cmd"] else "", project_dir=project_dir, prompt=prompt_text,
                 resume=str(me.get("ext_session") or "") if resident else "",
-                step=step, thought=thought, ask=ask, grants=lambda: grants_of(main), model=want_model,
+                step=step, thought=thought, ask=ask, ask_user=ask_user_now if resident else None,
+                grants=lambda: grants_of(main), model=want_model, live=live,
                 on_usage=add_usage, on_rate_limit=lambda info: quota.update_claude(wid, info))
             chunks.append(text)
             if resident and sid:

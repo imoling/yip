@@ -21,6 +21,8 @@ _ACTIVE_PROC: asyncio.subprocess.Process | None = None
 _ACTIVE_TASK: asyncio.Task | None = None
 _ACTIVE_SID: str = ""
 _PENDING_CHUNKS: set[asyncio.Task] = set()
+# 真麦克风哪怕没人说话也有底噪；连着 3 秒每个采样都是 0，是系统没给权限、只给了空数据
+SILENT_BYTES = 16000 * 2 * 3
 
 
 _DEV_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
@@ -177,6 +179,7 @@ async def start_capture(sid: str, *, device_index: str = "default") -> tuple[boo
 
     async def _pump() -> None:
         buf = bytearray()
+        heard_bytes, any_sound = 0, False
         slice_bytes = 16000 * 2 * 4  # 每 4 秒切一片
         step_bytes = 16000 * 2 // 7  # 约 140ms 读一次推音量电平
         assert proc.stdout is not None
@@ -187,6 +190,12 @@ async def start_capture(sid: str, *, device_index: str = "default") -> tuple[boo
                     break
                 buf.extend(chunk)
                 events.publish("heard_level", {"id": sid, "level": _rms_level(chunk)})
+                if not any_sound:
+                    any_sound = any(chunk)
+                    heard_bytes += len(chunk)
+                    if not any_sound and heard_bytes >= SILENT_BYTES:
+                        any_sound = True  # 只报一次
+                        events.publish("heard_mic_silent", {"id": sid})
                 if len(buf) >= slice_bytes:
                     piece = bytes(buf[:slice_bytes])
                     del buf[:slice_bytes]

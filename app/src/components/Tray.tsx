@@ -71,6 +71,10 @@ export function Tray({ state, workers, onError, onChanged }: Props) {
   const askChoices: string[] = isAskUser && Array.isArray(ask?.args?.options)
     ? (ask?.args?.options as unknown[]).map((x) => String(x || "").trim()).filter(Boolean).slice(0, 5)
     : [];
+  // 外部队员提问时每个选项带一句说明（为什么这么选、代价是什么）
+  const askDescs: string[] = isAskUser && Array.isArray(ask?.args?.descs)
+    ? (ask?.args?.descs as unknown[]).map((x) => String(x || "").trim())
+    : [];
   if (dec) {
     const d = dec;
     const t = taskOf(state.jobs, d.target);
@@ -157,7 +161,7 @@ export function Tray({ state, workers, onError, onChanged }: Props) {
               return (
                 <button key={c} role="option" aria-selected={on} className={on ? "on" : ""} disabled={busy}
                   onClick={() => setPicked(on ? picked.filter((x) => x !== c) : [...picked, c])}>
-                  <kbd>{on ? "✓" : i + 1}</kbd>{c}
+                  <kbd>{on ? "✓" : i + 1}</kbd>{c}{askDescs[i] && <span className="d">{askDescs[i]}</span>}
                 </button>
               );
             })}
@@ -178,7 +182,7 @@ export function Tray({ state, workers, onError, onChanged }: Props) {
             {opts.map(([label, run], i) => (
               <button key={label} role="option" aria-selected={i === sel} className={i === sel ? "on" : ""} disabled={busy}
                 onMouseEnter={() => setSel(i)} onClick={run}>
-                <kbd>{i + 1}</kbd>{label}
+                <kbd>{i + 1}</kbd>{label}{isAskUser && askDescs[i] && <span className="d">{askDescs[i]}</span>}
               </button>
             ))}
           </div>

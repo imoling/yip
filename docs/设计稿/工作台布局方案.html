@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>项目工作台：布局方案</title>
+<style>
+:root{--bg:#f7f2e8;--side:#efe6d5;--card:#fffefa;--ink:#262119;--ink2:#494136;--muted:#8b8171;--line:rgba(92,69,36,.12);--accent:#3d8454;--warn:#d9640f;--danger:#c0392b;--dark:#14202b}
+*{box-sizing:border-box}
+body{margin:0;background:#e9e2d4;color:var(--ink);font:14px/1.6 -apple-system,"PingFang SC",sans-serif}
+.wrap{max-width:1120px;margin:0 auto;padding:40px 24px 80px}
+h1{font-size:26px;margin:0 0 6px}
+h2{font-size:20px;margin:56px 0 4px;display:flex;align-items:baseline;gap:10px}
+h2 .tag{font-size:12px;font-weight:600;color:#fff;background:var(--accent);border-radius:999px;padding:1px 10px}
+p.lead{color:var(--ink2);margin:4px 0 14px;max-width:880px}
+.probs{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:18px 0 0}
+.prob{background:var(--card);border-radius:10px;padding:12px 14px;border:1px solid var(--line)}
+.prob b{display:block;margin-bottom:2px}
+.prob span{color:var(--ink2);font-size:13px}
+.cmp{width:100%;border-collapse:collapse;margin-top:16px;background:var(--card);border-radius:10px;overflow:hidden}
+.cmp th,.cmp td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left;font-size:13px;vertical-align:top}
+.cmp th{background:var(--side);font-weight:600}
+.pc{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.pc div{background:var(--card);border-radius:8px;padding:10px 12px;font-size:13px;border:1px solid var(--line)}
+.pc b{color:var(--accent)} .pc .c b{color:var(--warn)}
+/* 窗口线框 */
+.win{height:560px;border-radius:12px;overflow:hidden;display:flex;background:var(--bg);box-shadow:0 10px 30px rgba(60,40,10,.15);border:1px solid rgba(0,0,0,.08);font-size:12px}
+.rail{width:56px;background:var(--side);display:flex;flex-direction:column;align-items:center;padding:14px 0;gap:14px;border-right:1px solid var(--line)}
+.rail i{width:24px;height:24px;border-radius:7px;background:rgba(92,69,36,.14);display:block}
+.rail i.on{background:var(--accent)}
+.col{display:flex;flex-direction:column;min-width:0}
+.side{width:230px;background:var(--side);border-right:1px solid var(--line);padding:10px}
+.main{flex:1;padding:0}
+.right{width:360px;border-left:1px solid var(--line);background:var(--card)}
+.proj{display:flex;align-items:center;gap:8px;padding:6px 6px 10px}
+.proj .ic{width:26px;height:26px;border-radius:7px;background:#e2c99c}
+.proj b{font-size:13px;white-space:nowrap}
+.proj small{display:block;color:var(--muted);font-size:11px;line-height:1.2}
+.sec{padding:8px 6px 6px;border-top:1px solid var(--line)}
+.sec h5{margin:0 0 6px;font-size:11px;color:var(--muted);font-weight:600;display:flex;justify-content:space-between}
+.row{display:flex;align-items:center;gap:6px;padding:3px 0;color:var(--ink2);white-space:nowrap}
+.row .r{margin-left:auto;color:var(--muted);font-size:11px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--accent);flex:none}
+.dot.g{background:rgba(0,0,0,.2)} .dot.w{background:var(--warn)}
+.ck{width:12px;height:12px;border-radius:50%;background:var(--accent);flex:none}
+.ck.o{background:none;border:1.5px solid var(--muted)}
+.ck.d{background:none;border:2px solid var(--accent);box-shadow:inset 0 0 0 2px var(--side);background:var(--accent)}
+.bar{height:4px;border-radius:2px;background:rgba(0,0,0,.08);margin:2px 0 6px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+.tree .row{padding-left:4px}
+.hd{height:44px;display:flex;align-items:center;gap:8px;padding:0 16px;border-bottom:1px solid var(--line);white-space:nowrap}
+.hd b{font-size:14px}
+.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--ink2);font-size:11px}
+.chip.on{border-color:var(--accent);color:var(--accent)}
+.sp{flex:1}
+.chat{flex:1;padding:16px 22px;display:flex;flex-direction:column;gap:10px;overflow:hidden}
+.msg{background:var(--card);border-radius:10px;padding:10px 12px;color:var(--ink2);max-width:520px;border:1px solid var(--line)}
+.msg.me{align-self:flex-end;background:#e4efe6;border:0}
+.ln{height:7px;border-radius:4px;background:rgba(0,0,0,.09);margin:5px 0}
+.ln.s{width:60%} .ln.m{width:80%}
+.chg{font-size:11px;color:var(--muted);border-top:1px dashed var(--line);margin-top:8px;padding-top:6px}
+.comp{margin:0 22px 14px;background:var(--card);border-radius:12px;padding:10px 12px;border:1px solid var(--line)}
+.comp .ph{color:var(--muted)}
+.comp .tools{display:flex;gap:6px;margin-top:8px;align-items:center}
+.tabs{height:44px;display:flex;align-items:center;gap:2px;padding:0 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+.tab{padding:5px 10px;border-radius:7px;color:var(--muted)}
+.tab.on{background:var(--side);color:var(--ink);font-weight:600}
+.url{display:flex;align-items:center;gap:6px;padding:0 8px;color:var(--muted);font-family:ui-monospace,monospace;font-size:11px}
+.web{flex:1;background:var(--dark);display:grid;place-items:center}
+.web div{width:70%;height:60%;border-radius:10px;background:#1f2f3d;border:1px solid #2c4256;display:grid;place-items:center;color:#b6f36a;font-weight:700;font-size:16px}
+.term{height:130px;background:#1c1b19;color:#cfc8b8;font-family:ui-monospace,monospace;font-size:11px;padding:8px 10px;border-top:1px solid var(--line)}
+.term .t{display:flex;gap:6px;margin-bottom:6px}
+.term .t span{padding:0 8px;border-radius:5px;background:#2d2b27}
+.drawer{width:380px;border-left:1px solid var(--line);background:var(--card);display:flex;flex-direction:column}
+.note{position:relative}
+.note::after{content:attr(data-n);position:absolute;top:-8px;right:-8px;background:var(--warn);color:#fff;border-radius:50%;width:18px;height:18px;font-size:11px;display:grid;place-items:center;font-weight:700}
+.legend{margin:10px 0 0;padding-left:20px;color:var(--ink2);font-size:13px}
+.legend li{margin:2px 0}
+.legend b{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--warn);color:#fff;font-size:11px;margin-right:4px}
+.act{width:40px;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;gap:12px;padding-top:12px}
+.act i{width:20px;height:20px;border-radius:5px;background:rgba(92,69,36,.16);display:block;position:relative}
+.act i.on{background:var(--accent)}
+.act i em{position:absolute;right:-5px;top:-5px;width:12px;height:12px;border-radius:50%;background:var(--accent);border:2px solid var(--side);font-style:normal}
+.strip{display:flex;gap:8px;padding:6px 16px;border-bottom:1px solid var(--line);background:var(--card);align-items:center;white-space:nowrap}
+.steps{display:flex;gap:3px;align-items:center}
+.steps i{width:22px;height:5px;border-radius:3px;background:var(--accent)}
+.steps i.o{background:rgba(0,0,0,.12)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>项目工作台：布局方案</h1>
+<p class="lead">对照你那张截图，先说乱在哪，再给四套布局。四套共用同一组样式改动（文末），区别只在「什么常驻、放在哪」。</p>
+
+<div class="probs">
+  <div class="prob"><b>一屏四栏，十几个区块同时在</b><span>导航、左栏（计划卡、服务卡、上下文、文件树）、对话、右栏（四个页签加两排工具），视线没有落点</span></div>
+  <div class="prob"><b>同一样东西出现两次</b><span>计划在左栏一份、右栏页签一份；文件在左栏树里、右栏又有「文件」页签</span></div>
+  <div class="prob"><b>左栏混了三类东西</b><span>进度（计划）、开关（服务）、浏览（文件树）挤在 230 宽里，各用一种卡片样式，名字截成「联…」「足球经理比赛…」</span></div>
+  <div class="prob"><b>右栏两排工具条</b><span>页签一排、地址栏一排，加上右上三个没字的图标；刷新、打开、关闭各有一个圆框按钮</span></div>
+  <div class="prob"><b>对话被挤窄</b><span>输入框里的队员名截成「w…」，改动卡和长回复都在折行</span></div>
+  <div class="prob"><b>状态散在各处</b><span>在跑、做完、等你确认、服务在跑，分别靠绿点、勾、灰字、按钮颜色表达，没有一处能一眼看全</span></div>
+</div>
+
+<!-- 方案 A -->
+<h2>方案 A　左栏看状态，右栏看东西 <span class="tag">推荐</span></h2>
+<p class="lead">左栏只放「现在怎么样」：计划、服务、改动、上下文，一律是同样的分节列表，不套卡片。文件树挪到右栏「文件」页签里（树在上、内容在下，或左右分）。右栏页签和地址合成一排。</p>
+<div class="win">
+  <div class="rail"><i></i><i class="on"></i><i></i><i></i><i></i></div>
+  <div class="col side">
+    <div class="proj"><span class="ic"></span><div><b>足球经理比赛引擎</b><small>代码工程</small></div></div>
+    <div class="sec note" data-n="1"><h5>计划<span>5/5 全部做完</span></h5><div class="bar"><i style="width:100%"></i></div>
+      <div class="row"><span class="ck"></span>体能和换人</div><div class="row"><span class="ck"></span>多阵型</div><div class="row"><span class="ck"></span>比赛规则和调校</div><div class="row"><span class="ck"></span>经理玩法加深</div><div class="row"><span class="ck"></span>联机房间</div></div>
+    <div class="sec note" data-n="2"><h5>服务<span>＋</span></h5><div class="row"><span class="dot"></span>联机服务<span class="r">:8080</span></div><div class="row"><span class="dot g"></span>开发服务<span class="r">停着</span></div></div>
+    <div class="sec"><h5>改动<span>9 个文件没提交</span></h5><div class="row">game.js<span class="r">+112 −42</span></div><div class="row">room.js<span class="r">新建</span></div><div class="row" style="color:var(--muted)">还有 7 个</div></div>
+    <div class="sec"><h5>上下文</h5><div class="row">CLAUDE.md、3 条记忆</div></div>
+  </div>
+  <div class="col main">
+    <div class="hd"><b>对话</b><span class="sp"></span><span class="chip">WinWork 驻场</span></div>
+    <div class="chat">
+      <div class="msg"><div class="ln"></div><div class="ln m"></div><div class="ln s"></div><div class="chg">这一轮改了 9 个文件 · 已提交 dccc28a</div></div>
+      <div class="msg">做完为止停下了：全部做完了；跑了 5 轮</div>
+      <div class="msg me">联机再跑一个赛季</div>
+    </div>
+    <div class="comp"><div class="ph">联机再跑完一个赛季，测下跨赛季流程　Tab 填入</div><div class="tools"><span class="chip">WinWork</span><span class="chip">做完为止</span><span class="sp"></span><span class="chip">全部放行</span></div></div>
+  </div>
+  <div class="col right">
+    <div class="tabs note" data-n="3"><span class="tab">文件</span><span class="tab">改动</span><span class="tab on">网页</span><span class="tab">终端</span><span class="sp"></span><span class="url">localhost:8080 ↻ ↗ ✕</span></div>
+    <div class="web"><div>轮转选秀</div></div>
+  </div>
+</div>
+<ol class="legend"><li><b>1</b>计划常驻在左栏最上，进度条加阶段列表；点一段在右栏展开详情，右栏不再单设「计划」页签</li><li><b>2</b>服务和计划同一种分节列表；名字给足宽度，不截成「联…」</li><li><b>3</b>右栏一排：页签在左，当前页签的工具（地址、刷新、打开、关）在右；终端也是一个页签</li></ol>
+
+<!-- 方案 B -->
+<h2>方案 B　对话独占，状态收成顶栏</h2>
+<p class="lead">去掉左栏。项目名下面一条状态带：计划进度、服务、改动、等你确认，每个是一个可点的块；点哪个，右侧抽屉就打开哪个。不用时对话占满整个宽度。像 Claude 桌面版和 Codex 应用。</p>
+<div class="win">
+  <div class="rail"><i></i><i class="on"></i><i></i><i></i><i></i></div>
+  <div class="col main">
+    <div class="hd"><b>足球经理比赛引擎</b><span class="chip">切换项目 ▾</span><span class="sp"></span><span class="chip">WinWork 驻场</span></div>
+    <div class="strip note" data-n="1"><span class="chip on">计划 <span class="steps"><i></i><i></i><i></i><i></i><i></i></span> 5/5</span><span class="chip"><span class="dot"></span>联机服务 :8080</span><span class="chip">改动 9</span><span class="chip">文件</span><span class="chip">终端</span></div>
+    <div class="chat">
+      <div class="msg"><div class="ln"></div><div class="ln m"></div><div class="ln s"></div><div class="chg">这一轮改了 9 个文件 · 已提交 dccc28a</div></div>
+      <div class="msg">做完为止停下了：全部做完了；跑了 5 轮</div>
+      <div class="msg me">联机再跑一个赛季</div>
+    </div>
+    <div class="comp"><div class="ph">联机再跑完一个赛季，测下跨赛季流程　Tab 填入</div><div class="tools"><span class="chip">WinWork</span><span class="chip">做完为止</span><span class="sp"></span><span class="chip">全部放行</span></div></div>
+  </div>
+  <div class="drawer note" data-n="2">
+    <div class="tabs"><b style="padding:0 6px">计划</b><span class="sp"></span><span class="url">✕</span></div>
+    <div style="padding:10px 14px">
+      <div class="row"><span class="ck"></span>体能和换人<span class="r">第 1 轮</span></div><div class="row"><span class="ck"></span>多阵型<span class="r">第 2 轮</span></div><div class="row"><span class="ck"></span>比赛规则和调校<span class="r">第 3 轮</span></div><div class="row"><span class="ck"></span>经理玩法加深<span class="r">第 4 轮</span></div><div class="row"><span class="ck"></span>联机房间<span class="r">第 5 轮</span></div>
+      <div class="msg" style="margin-top:10px"><b>联机房间</b><div class="ln"></div><div class="ln m"></div><div class="chg">看这段改动 · node --test 通过</div></div>
+    </div>
+  </div>
+</div>
+<ol class="legend"><li><b>1</b>状态带一行放下所有「现在怎么样」；服务在跑显示绿点，等你确认时那一块变橙</li><li><b>2</b>抽屉一次只开一样，开着的那块在状态带上高亮；文件树在「文件」抽屉里</li></ol>
+
+<!-- 方案 C -->
+<h2>方案 C　IDE 式：左栏按图标切换</h2>
+<p class="lead">左栏最左一列小图标：计划、文件、服务、改动、上下文，点哪个左栏就只显示哪个，像 VS Code 的侧边栏。图标上带角标（在跑、没提交几个）。右栏和方案 A 一样一排页签。</p>
+<div class="win">
+  <div class="rail"><i></i><i class="on"></i><i></i><i></i><i></i></div>
+  <div class="act note" data-n="1"><i class="on"></i><i></i><i><em></em></i><i></i><i></i></div>
+  <div class="col side" style="width:220px">
+    <div class="proj"><span class="ic"></span><div><b>足球经理比赛引擎</b><small>代码工程</small></div></div>
+    <div class="sec"><h5>计划<span>5/5 全部做完</span></h5><div class="bar"><i style="width:100%"></i></div>
+      <div class="row"><span class="ck"></span>体能和换人</div><div class="row"><span class="ck"></span>多阵型</div><div class="row"><span class="ck"></span>比赛规则和调校</div><div class="row"><span class="ck"></span>经理玩法加深</div><div class="row"><span class="ck"></span>联机房间</div>
+      <div class="msg" style="margin-top:8px;font-size:11px"><b>联机房间</b><div class="ln"></div><div class="ln s"></div></div></div>
+  </div>
+  <div class="col main">
+    <div class="hd"><b>对话</b><span class="sp"></span><span class="chip">WinWork 驻场</span></div>
+    <div class="chat"><div class="msg"><div class="ln"></div><div class="ln m"></div><div class="chg">这一轮改了 9 个文件 · 已提交 dccc28a</div></div><div class="msg me">联机再跑一个赛季</div></div>
+    <div class="comp"><div class="ph">联机再跑完一个赛季　Tab 填入</div><div class="tools"><span class="chip">WinWork</span><span class="chip">做完为止</span></div></div>
+  </div>
+  <div class="col right" style="width:320px">
+    <div class="tabs"><span class="tab">改动</span><span class="tab on">网页</span><span class="tab">终端</span><span class="sp"></span><span class="url">↻ ↗ ✕</span></div>
+    <div class="web"><div>轮转选秀</div></div>
+  </div>
+</div>
+<ol class="legend"><li><b>1</b>小图标：计划 / 文件 / 服务（绿点表示有服务在跑）/ 改动 / 上下文；同一时间左栏只有一样，空间给足</li></ol>
+
+<!-- 方案 D -->
+<h2>方案 D　上下分：对话在上，产出在下</h2>
+<p class="lead">左栏保留方案 A 的样子。右栏去掉，预览、终端、改动放到对话下方的面板里，可以拖高；适合宽屏但不够宽、又要边聊边看网页的时候。</p>
+<div class="win">
+  <div class="rail"><i></i><i class="on"></i><i></i><i></i><i></i></div>
+  <div class="col side">
+    <div class="proj"><span class="ic"></span><div><b>足球经理比赛引擎</b><small>代码工程</small></div></div>
+    <div class="sec"><h5>计划<span>5/5</span></h5><div class="bar"><i style="width:100%"></i></div><div class="row"><span class="ck"></span>体能和换人</div><div class="row"><span class="ck"></span>多阵型</div><div class="row"><span class="ck"></span>联机房间</div></div>
+    <div class="sec"><h5>服务</h5><div class="row"><span class="dot"></span>联机服务<span class="r">:8080</span></div></div>
+    <div class="sec"><h5>文件</h5><div class="tree"><div class="row">› test</div><div class="row">game.js</div><div class="row">server.js</div></div></div>
+  </div>
+  <div class="col main">
+    <div class="hd"><b>对话</b><span class="sp"></span><span class="chip">WinWork 驻场</span></div>
+    <div class="chat" style="flex:none;height:170px"><div class="msg">做完为止停下了：全部做完了；跑了 5 轮</div><div class="msg me">联机再跑一个赛季</div></div>
+    <div class="comp"><div class="ph">联机再跑完一个赛季　Tab 填入</div></div>
+    <div class="tabs" style="border-top:1px solid var(--line);background:var(--card)"><span class="tab on">网页</span><span class="tab">终端</span><span class="tab">改动</span><span class="sp"></span><span class="url">localhost:8080 ↻ ↗ ✕</span></div>
+    <div class="web"><div>轮转选秀</div></div>
+  </div>
+</div>
+
+<h2>四套怎么选</h2>
+<table class="cmp">
+<tr><th>方案</th><th>计划常驻可见</th><th>对话宽度</th><th>边聊边看网页</th><th>非代码项目（文档、出片）</th><th>改动量</th></tr>
+<tr><td><b>A 左状态右内容</b></td><td>是，左栏最上</td><td>中</td><td>好</td><td>好：左栏换成该类项目的状态（流程、批注）</td><td>中：文件树挪右栏，右栏合成一排</td></tr>
+<tr><td>B 对话独占</td><td>一行进度块，详情要点开</td><td>最宽</td><td>抽屉开着时好</td><td>好</td><td>大：去掉左栏，加状态带和抽屉</td></tr>
+<tr><td>C IDE 式</td><td>要切到计划图标才全看</td><td>中</td><td>好</td><td>一般：图标多，对不写代码的人不直观</td><td>中</td></tr>
+<tr><td>D 上下分</td><td>是</td><td>中，但高度少一半</td><td>最好</td><td>一般：文档类不需要下面板</td><td>大：右栏整个换位置</td></tr>
+</table>
+<div class="pc"><div><b>推荐 A：</b>你前面要的「计划常驻、一眼看到进展」只有 A 和 D 做到；A 改得最少，「左边看状态、右边看东西」也最好讲清楚，非代码项目照样套得上</div><div class="c"><b>A 的代价：</b>文件树不再常驻，要点右栏「文件」才看到；习惯在左栏点文件的话，B 或 C 更顺</div></div>
+
+<h2>四套共用的样式改动</h2>
+<ul class="legend" style="list-style:disc">
+<li>侧栏里不再套卡片：计划、服务、改动都是「小标题 + 列表」，节与节之间一条细线</li>
+<li>一个窗口只有一排工具条：右栏页签和当前页签的工具并在一行；图标按钮统一无框，悬停才出底色</li>
+<li>名字不截成一两个字：项目名、服务名给最小宽度，放不下时换行或隐藏次要信息（端口、路径）</li>
+<li>状态只用一套颜色：绿＝在跑 / 做完，橙＝等你确认，红＝出错，灰＝停着或没开始；同一状态在左栏、切换器、对话里一个样</li>
+<li>输入框底栏：队员名、模式、做完为止放不下时收进一个「…」，不截成「w…」</li>
+</ul>
+</div>
+</body>
+</html>

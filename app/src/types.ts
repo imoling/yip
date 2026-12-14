@@ -98,7 +98,7 @@ export interface Message {
   role: "user" | "assistant" | "decision";
   content: string;
   meta: {
-    kind?: "plan" | "artifact" | "file" | "chat" | "memory" | "automation" | "clear" | "changes" | "relay" | "turn" | "handoff"
+    kind?: "plan" | "artifact" | "file" | "chat" | "memory" | "automation" | "clear" | "changes" | "relay" | "turn" | "handoff" | "autorun"
       | "goal_ask" | "goal_draft" | "goal_card" | "goal_review" | "goal_review_card" | "goal_ping";
     goal_id?: string; // 长期目标的几种卡片
     options?: string[];
@@ -112,6 +112,9 @@ export interface Message {
     worker_id?: string; // kind=turn：驻场队员自己回的话
     who?: string;
     queued?: boolean; // 驻场队员在干活时说的话：这一轮做完带上
+    auto?: boolean; // 做完为止：Yip 替主人说的「接着做」
+    commit?: string; // 做完为止：这一轮存档的提交号
+    round?: number;
     changes?: CodeChanges;
     automation_id?: number;
     items?: PlanItem[];
@@ -160,7 +163,7 @@ export interface ProjectSuggestion {
   prompt: string;
 }
 
-export type ProjectRunStatus = "working" | "confirm" | "done" | "";
+export type ProjectRunStatus = "working" | "confirm" | "done" | "serving" | "";
 
 export interface ProjectSummary {
   path: string;
@@ -378,6 +381,8 @@ export interface AppState {
   /** 「听得到」正在录音：左侧导航亮红点 */
   heard_active?: boolean;
   resident_ctx?: ResidentCtx | null;
+  /** 做完为止：开着没有、跑了几轮 */
+  autorun?: { on: boolean; rounds: number; commits: number; decided: number } | null;
 }
 
 export interface Skill {

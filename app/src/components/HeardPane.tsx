@@ -50,6 +50,8 @@ interface HeardSessionDetail extends HeardSessionSummary {
   notes?: HeardNote[];
   qa?: HeardQa[];
   transcribe?: boolean;
+  /** 麦克风是谁在采：browser 时录音机在窗口里，刷新就没了 */
+  mic_source?: "browser" | "backend" | "none";
   /** 转写关着时录下、还没补转写的片 */
   pending?: unknown[];
   decisions: string[];
@@ -159,6 +161,128 @@ export function HeardPage() {
 
 const WAVE_LEN = 16;
 
+type LiveRec = {
+  mr?: MediaRecorder;
+  stream?: MediaStream;
+  audioCtx?: AudioContext;
+  meterTimer?: number;
+  sliceTimer?: number;
+  sid: string;
+  source: "browser" | "backend" | "system";
+  mode: RecMode;
+  startedAt: number;
+  baseSec: number;
+  stop: boolean;
+};
+
+// 录音放在模块里而不是组件里：切到别的页面会卸载 HeardPane，录音不能跟着停
+const recRef: { current: LiveRec | null } = { current: null };
+
+function emitHeard(type: string, data: Record<string, unknown>) {
+  window.dispatchEvent(new CustomEvent("yip:heard", { detail: { type, data } }));
+}
+
+function releaseLive(): LiveRec | null {
+  const cur = recRef.current;
+  if (!cur) return null;
+  cur.stop = true;
+  if (cur.sliceTimer) window.clearTimeout(cur.sliceTimer);
+  if (cur.meterTimer) window.clearInterval(cur.meterTimer);
+  if (cur.mr && cur.mr.state === "recording") {
+    try { cur.mr.stop(); } catch { /* 已停止 */ }
+  }
+  cur.stream?.getTracks().forEach((t) => t.stop());
+  void cur.audioCtx?.close().catch(() => {});
+  recRef.current = null;
+  return cur;
+}
+
+function attachBrowserMeter(stream: MediaStream, sid: string): { audioCtx?: AudioContext; meterTimer?: number } {
+  try {
+    const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const audioCtx = new Ctx();
+    const source = audioCtx.createMediaStreamSource(stream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+    const buf = new Uint8Array(analyser.fftSize);
+    const meterTimer = window.setInterval(() => {
+      analyser.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const v = (buf[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / buf.length);
+      const db = 20 * Math.log10(Math.max(rms, 1e-5));
+      const lv = Math.max(0, Math.min(1, (db + 52) / 46));
+      emitHeard("heard_level", { id: sid, level: lv, source: "mic" });
+    }, 120);
+    return { audioCtx, meterTimer };
+  } catch {
+    return {};
+  }
+}
+
+/** 打开浏览器麦克风；wantedName 是后端列出的设备名，按名字找浏览器里的同一个 */
+async function openMicStream(wantedName: string): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("这个窗口用不了浏览器麦克风");
+  let browserDevId: string | undefined;
+  if (wantedName && navigator.mediaDevices.enumerateDevices) {
+    const list = await navigator.mediaDevices.enumerateDevices();
+    const hit = list.find((d) => d.kind === "audioinput" && d.label && d.label.includes(wantedName));
+    if (hit) browserDevId = hit.deviceId;
+  }
+  return navigator.mediaDevices.getUserMedia({
+    audio: {
+      ...(browserDevId ? { deviceId: { exact: browserDevId } } : {}),
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+  });
+}
+
+/** 接上音量监测，按 4.5 秒一片录下来传给后端 */
+function runBrowserRec(state: LiveRec, stream: MediaStream) {
+  const meter = attachBrowserMeter(stream, state.sid);
+  Object.assign(state, { stream, audioCtx: meter.audioCtx, meterTimer: meter.meterTimer });
+  const recordSlice = () => {
+    if (state.stop) return;
+    const mr = new MediaRecorder(stream);
+    state.mr = mr;
+    const chunks: Blob[] = [];
+    mr.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
+    mr.onstop = () => {
+      if (chunks.length) {
+        const mime = mr.mimeType || "audio/webm";
+        const blob = new Blob(chunks, { type: mime });
+        const fd = new FormData();
+        // 按浏览器实际给的格式起名：WKWebView 给的是 MP4，叫 .webm 会让人以为是别的格式
+        fd.append("file", blob, /mp4|aac|m4a/i.test(mime) ? "slice.m4a" : /ogg/i.test(mime) ? "slice.ogg" : "slice.webm");
+        // 新句子靠 SSE 的 heard_cue 刷新；这里不碰组件状态，因为发出时页面可能已经切走
+        void api(`/api/heard/${state.sid}/chunk?channel=mic`, { method: "POST", body: fd })
+          .catch((err) => {
+            const msg = (err as Error).message || "";
+            if (msg && !state.stop) emitHeard("heard_chunk_error", { id: state.sid, error: msg });
+          });
+      }
+      if (!state.stop) recordSlice();
+    };
+    mr.start();
+    state.sliceTimer = window.setTimeout(() => {
+      if (mr.state === "recording") mr.stop();
+    }, 4500);
+  };
+  recordSlice();
+}
+
+// 后端在别处结束了这场（比如开了新的一场），页面不在也要放掉麦克风
+window.addEventListener("yip:heard", (ev) => {
+  const msg = (ev as CustomEvent<{ type?: string; data?: { active?: boolean; id?: string } }>).detail || {};
+  if (msg.type === "heard_state" && msg.data && !msg.data.active && msg.data.id === recRef.current?.sid) releaseLive();
+});
+
 /** 独立极轻量滚动波形组件：只重绘 16 根电平条，绝不触发整个 HeardPane 重渲染 */
 function LiveWaveMeter({ onLevel }: { onLevel?: (lv: number) => void }) {
   const [bars, setBars] = useState<number[]>(() => Array.from({ length: WAVE_LEN }, () => 0));
@@ -228,19 +352,10 @@ export function HeardPane() {
   const [handIn, setHandIn] = useState("");
 
   const audioRef = useRef<HTMLAudioElement>(null);
-  const recRef = useRef<{
-    mr?: MediaRecorder;
-    stream?: MediaStream;
-    audioCtx?: AudioContext;
-    meterTimer?: number;
-    sliceTimer?: number;
-    sid: string;
-    source: "browser" | "backend" | "system";
-    stop: boolean;
-  } | null>(null);
   const importRef = useRef<HTMLInputElement>(null);
   const detailIdRef = useRef<string>("");
   const cancelNoteRef = useRef(false);
+  const reattachingRef = useRef(false);
   const listeningIdRef = useRef<string>("");
   const summarizingIdRef = useRef<string>("");
   const micLvRef = useRef(0);
@@ -280,14 +395,51 @@ export function HeardPane() {
     const qs = search.trim() ? `?q=${encodeURIComponent(search.trim())}` : "";
     const r = await api<HeardResp>(`/api/heard${qs}`);
     setData(r);
-    if (r.active && !recRef.current && !listeningIdRef.current) {
+    if (r.active && !listeningIdRef.current) {
+      const live = recRef.current?.sid === r.active.id ? recRef.current : null;
+      const m = r.active.mode;
+      listeningIdRef.current = r.active.id;
       setListeningId(r.active.id);
       setLiveTranscribe(r.active.transcribe !== false);
-      const m = r.active.mode;
-      setListeningMode(m === "system" || m === "both" ? m : "mic");
-      setListeningStartedAt(r.active.created_at || Date.now());
+      setListeningMode(live ? live.mode : m === "system" || m === "both" ? m : "mic");
+      setListeningBaseSec(live ? live.baseSec : 0);
+      setListeningStartedAt(live ? live.startedAt : r.active.created_at || Date.now());
     }
+    if (r.active?.mic_source === "browser" && !recRef.current) void reattachMic(r.active);
     return r;
+  }
+
+  // 窗口刷新过：后端还在录这场，浏览器里的录音机却没了，重新打开麦克风接着录
+  async function reattachMic(sess: HeardSessionDetail) {
+    if (reattachingRef.current) return;
+    reattachingRef.current = true;
+    const { micDevice } = parseAudioSource(audioSource);
+    try {
+      const stream = await openMicStream(micDevice === "default" ? "" : audioDevices.find((d) => d.id === micDevice)?.name || "");
+      if (recRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      const m = sess.mode;
+      const state: LiveRec = {
+        sid: sess.id,
+        source: "browser",
+        mode: m === "system" || m === "both" ? m : "mic",
+        startedAt: Date.now(),
+        baseSec: Math.max(0, Math.round(Number(sess.duration || 0))),
+        stop: false,
+      };
+      recRef.current = state;
+      runBrowserRec(state, stream);
+      setListeningBaseSec(state.baseSec);
+      setListeningStartedAt(state.startedAt);
+      setNote("录音断过，已接着录；断开那段没录上");
+    } catch (e) {
+      const fe = friendlyMicError((e as Error).message || String(e));
+      setErrInfo({ ...fe, text: `录音断了，没接上：${fe.text}` });
+    } finally {
+      reattachingRef.current = false;
+    }
   }
 
   useEffect(() => {
@@ -302,7 +454,16 @@ export function HeardPane() {
       const msg = (ev as CustomEvent<{ type?: string; data?: Record<string, unknown> }>).detail || {};
       const t = msg.type;
       const d = msg.data || {};
-      if (t === "heard_level" && d.id === listeningIdRef.current) {
+      if (t === "heard_mic_silent" && d.id === listeningIdRef.current) {
+        setErrInfo({
+          text: "麦克风只录到空白：系统没允许 Yip 用麦克风，在「隐私与安全性 → 麦克风」里打开后停止再继续录音",
+          raw: "后端原生麦克风连续 3 秒采样全为 0",
+          needMicPerm: true,
+        });
+      } else if (t === "heard_chunk_error" && d.id === listeningIdRef.current) {
+        const msg = String(d.error || "");
+        setErrInfo({ text: `本机转写出错：${msg}`, raw: msg });
+      } else if (t === "heard_level" && d.id === listeningIdRef.current) {
         const lv = Number(d.level || 0);
         updateLevel(d.source === "system" ? "system" : "mic", lv);
       } else if (t === "heard_cue") {
@@ -383,21 +544,6 @@ export function HeardPane() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [summarizingId]);
 
-  // 组件卸载时释放本地音频资源
-  useEffect(() => {
-    return () => {
-      const cur = recRef.current;
-      if (cur) {
-        cur.stop = true;
-        if (cur.sliceTimer) window.clearTimeout(cur.sliceTimer);
-        if (cur.meterTimer) window.clearInterval(cur.meterTimer);
-        if (cur.mr && cur.mr.state === "recording") cur.mr.stop();
-        cur.stream?.getTracks().forEach((t) => t.stop());
-        void cur.audioCtx?.close().catch(() => {});
-      }
-    };
-  }, []);
-
   async function openSession(sid: string, seekSec?: number) {
     const d = await api<HeardSessionDetail>(`/api/heard/${sid}`);
     setDetail(d);
@@ -429,33 +575,6 @@ export function HeardPane() {
     }
   }
 
-  function attachBrowserMeter(stream: MediaStream): { audioCtx?: AudioContext; meterTimer?: number } {
-    try {
-      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const audioCtx = new Ctx();
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      const buf = new Uint8Array(analyser.fftSize);
-      const meterTimer = window.setInterval(() => {
-        analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i] - 128) / 128;
-          sum += v * v;
-        }
-        const rms = Math.sqrt(sum / buf.length);
-        const db = 20 * Math.log10(Math.max(rms, 1e-5));
-        const lv = Math.max(0, Math.min(1, (db + 52) / 46));
-        updateLevel("mic", lv);
-      }, 120);
-      return { audioCtx, meterTimer };
-    } catch {
-      return {};
-    }
-  }
-
   async function startListening(resumeSid?: string) {
     if (starting || listeningId) return;
     setStarting(true);
@@ -482,11 +601,11 @@ export function HeardPane() {
       setListeningId(sess.id);
       setListeningMode(mode);
       setLiveTranscribe(transcribeOn);
-      setListeningBaseSec(Math.max(0, Math.round(Number(sess.duration || 0))));
-      setListeningStartedAt(Date.now());
-      if (source !== "browser") {
-        recRef.current = { sid: sess.id, source, stop: false };
-      }
+      const baseSec = Math.max(0, Math.round(Number(sess.duration || 0)));
+      const startedAt = Date.now();
+      setListeningBaseSec(baseSec);
+      setListeningStartedAt(startedAt);
+      recRef.current = { sid: sess.id, source, mode, startedAt, baseSec, stop: false };
     };
 
     // 模式 1：系统声音（不申请麦克风，直接启动 ScreenCaptureKit 采集系统声音）
@@ -506,28 +625,10 @@ export function HeardPane() {
     // 模式 2 & 3：麦克风 / 麦克风 + 系统声音
     let stream: MediaStream | null = null;
     let browserErr = "";
-    if (navigator.mediaDevices?.getUserMedia) {
-      try {
-        let browserDevId: string | undefined;
-        if (micDevice !== "default" && navigator.mediaDevices.enumerateDevices) {
-          const wantedName = audioDevices.find((d) => d.id === micDevice)?.name || "";
-          if (wantedName) {
-            const list = await navigator.mediaDevices.enumerateDevices();
-            const hit = list.find((d) => d.kind === "audioinput" && d.label && d.label.includes(wantedName));
-            if (hit) browserDevId = hit.deviceId;
-          }
-        }
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            ...(browserDevId ? { deviceId: { exact: browserDevId } } : {}),
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-      } catch (e) {
-        browserErr = (e as Error).message || String(e);
-      }
+    try {
+      stream = await openMicStream(micDevice === "default" ? "" : audioDevices.find((d) => d.id === micDevice)?.name || "");
+    } catch (e) {
+      browserErr = (e as Error).message || String(e);
     }
 
     // 若 WebView 拒绝 getUserMedia（常见于打包版 macOS），自动无感切后端原生麦克风采集
@@ -552,49 +653,7 @@ export function HeardPane() {
       const sess = await api<HeardSessionDetail & { system_audio_note?: string }>(endpoint, { body: baseBody });
       applyStarted(sess, "browser");
 
-      const meter = attachBrowserMeter(stream);
-      const state: NonNullable<typeof recRef.current> = {
-        stream,
-        audioCtx: meter.audioCtx,
-        meterTimer: meter.meterTimer,
-        sid: sess.id,
-        source: "browser",
-        stop: false,
-      };
-      recRef.current = state;
-
-      const recordSlice = () => {
-        if (state.stop) return;
-        const mr = new MediaRecorder(stream!);
-        state.mr = mr;
-        const chunks: Blob[] = [];
-        mr.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
-        mr.onstop = () => {
-          if (chunks.length) {
-            const mime = mr.mimeType || "audio/webm";
-            const blob = new Blob(chunks, { type: mime });
-            const fd = new FormData();
-            // 按浏览器实际给的格式起名：WKWebView 给的是 MP4，叫 .webm 会让人以为是别的格式
-            fd.append("file", blob, /mp4|aac|m4a/i.test(mime) ? "slice.m4a" : /ogg/i.test(mime) ? "slice.ogg" : "slice.webm");
-            void api(`/api/heard/${state.sid}/chunk?channel=mic`, { method: "POST", body: fd })
-              .then(() => {
-                if (detailIdRef.current === state.sid) return openSession(state.sid);
-              })
-              .catch((err) => {
-                const msg = (err as Error).message || "";
-                if (msg && !state.stop) {
-                  setErrInfo({ text: `本机转写出错：${msg}`, raw: msg });
-                }
-              });
-          }
-          if (!state.stop) recordSlice();
-        };
-        mr.start();
-        state.sliceTimer = window.setTimeout(() => {
-          if (mr.state === "recording") mr.stop();
-        }, 4500);
-      };
-      recordSlice();
+      runBrowserRec(recRef.current!, stream);
       await refresh();
     } catch (e) {
       stream.getTracks().forEach((t) => t.stop());
@@ -605,24 +664,13 @@ export function HeardPane() {
   }
 
   async function stopListening() {
-    const cur = recRef.current;
-    const sid = cur?.sid || listeningId || data?.active?.id;
+    const sid = recRef.current?.sid || listeningId || data?.active?.id;
     // 1. 立即切出录音态与释放本地硬件，做到毫秒响应、绝不卡顿
     setListeningId("");
     setSilentHint(false);
     micLvRef.current = 0;
     sysLvRef.current = 0;
-    if (cur) {
-      cur.stop = true;
-      if (cur.sliceTimer) window.clearTimeout(cur.sliceTimer);
-      if (cur.meterTimer) window.clearInterval(cur.meterTimer);
-      if (cur.mr && cur.mr.state === "recording") {
-        try { cur.mr.stop(); } catch { /* 忽略已停止 */ }
-      }
-      cur.stream?.getTracks().forEach((t) => t.stop());
-      void cur.audioCtx?.close().catch(() => {});
-      recRef.current = null;
-    }
+    releaseLive();
     if (!sid) return;
 
     // 2. 仅停止录音并后台合并音频，不强行整理纪要（可随时点「继续录音」或「整理纪要」）

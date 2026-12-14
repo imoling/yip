@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import db, external, quota, settings
-from .worker_acp import ACPClient
+from .live import Live
+from .worker_acp import NOBODY, YOU_DECIDE, ACPClient, AskUser
 
 TURN_TIMEOUT = 1800.0
 
@@ -122,6 +123,14 @@ class CodexClient(ACPClient):
             return
         if method in ("item/started", "item/completed"):
             await h.item(params.get("item") or {}, done=method == "item/completed")
+            return
+        if not h.live:
+            return
+        delta = str(params.get("delta") or "")
+        if method == "item/agentMessage/delta":
+            h.live.text(delta)
+        elif method in ("item/reasoning/textDelta", "item/reasoning/summaryTextDelta"):
+            h.live.thinking(delta)
 
     async def _request(self, method: str, params: dict) -> Any:
         h = self.handler
@@ -149,6 +158,8 @@ class CodexClient(ACPClient):
             ok = await h.ask(key, f"运行 {cmd[:90]}" if cmd else "改文件", "exec" if cmd else "edit",
                              str(params.get("reason") or "")) if h else False
             return {"decision": "approved" if ok else {"denied": {"rejection": "主人没有允许"}}}
+        if method == "item/tool/requestUserInput":
+            return {"answers": await h.answer(params.get("questions") or []) if h else {}}
         if method == "mcpServer/elicitation/request":
             return {"action": "decline", "content": None, "_meta": None}
         raise LookupError(method)
@@ -169,15 +180,40 @@ def tokens_of(b: dict) -> int:
 class TurnHandler:
     """一轮里的进度和审批：把 Codex 的条目翻成 Yip 的步骤，把审批请求接到「等你确认」。"""
 
-    def __init__(self, *, step, thought, ask: Ask, on_usage: Callable[[int], None]):
+    def __init__(self, *, step, thought, ask: Ask, on_usage: Callable[[int], None], ask_user: AskUser | None,
+                 live: Live | None):
         self.step = step
         self.thought = thought
         self.ask = ask
         self.on_usage = on_usage  # 每次模型回完报一次这次用了多少 token
+        self.ask_user = ask_user  # 主人在场（驻场）时才有：它的提问进「等你确认」
+        self.live = live
         self.messages: list[tuple[str, str]] = []  # (phase, text)
+
+    async def answer(self, questions: list) -> dict:
+        """item/tool/requestUserInput：逐个问主人；「你定吧」或主人不在时回一句让它自己定"""
+        out: dict[str, dict] = {}
+        for q in questions:
+            qid, text = str(q.get("id") or ""), str(q.get("question") or "").strip()
+            if not qid:
+                continue
+            opts = [o for o in (q.get("options") or []) if isinstance(o, dict) and str(o.get("label") or "").strip()]
+            got = None
+            if self.ask_user and text:
+                if self.live:
+                    self.live.clear()
+                got = await self.ask_user(text, [str(o["label"]).strip() for o in opts],
+                                          [str(o.get("description") or "").strip() for o in opts], False)
+            out[qid] = {"answers": [got] if got else [YOU_DECIDE if self.ask_user else NOBODY]}
+        return out
 
     async def item(self, it: dict, *, done: bool) -> None:
         kind = it.get("type")
+        if self.live:
+            if kind == "commandExecution" and not done:
+                self.live.running("正在跑 " + str(it.get("command") or "")[:120])
+            else:
+                self.live.clear()
         if kind == "commandExecution":
             cmd = str(it.get("command") or "")[:80]
             if not done:

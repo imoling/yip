@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from . import apps, artifacts, automation, db, events, goals, graph, llm, memory, project, remote_approval, runner, settings, starters, team, uploads, wechat, worker
+from . import apps, artifacts, automation, codechange, db, events, goals, graph, llm, memory, project, remote_approval, runner, settings, starters, team, uploads, wechat, worker
 from .router import actions, classify, front
 from .tools import mcp as t_mcp
 from .tools import mail as t_mail
@@ -48,6 +48,8 @@ async def lifespan(app: FastAPI):
     for t in db.q("SELECT id FROM tasks WHERE status IN ('running','pending','waiting')"):
         db.update("tasks", t["id"], status="failed", note="服务重启，已中断")
     db.ex("UPDATE approvals SET status='cancelled' WHERE status='pending'")
+    from . import autorun
+    autorun.reset_all()
     async with AsyncSqliteSaver.from_conn_string(str(db.DATA_DIR / "checkpoints.db")) as cp:
         runner.RUNNER = runner.Runner(worker.build(cp), graph.build(cp))
         auto = asyncio.create_task(automation.loop(lambda text, shown: create_main(text, shown=shown, kind="auto")))
@@ -808,6 +810,12 @@ async def _with_attachments(text: str, files: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
+def _autorun_view(pp: str) -> dict:
+    from . import autorun, resident
+    cur = (resident.active(pp) or [None])[0]
+    return autorun.public(pp, cur["id"] if cur else "")
+
+
 @app.get("/api/state")
 async def state(project_path: str = ""):
     """对话页或目录工作台一次拿齐：对应作用域的对话、最近的事（带子任务）、判断、待确认、产物。"""
@@ -852,6 +860,10 @@ async def state(project_path: str = ""):
     msgs = list(reversed(db.q(
         "SELECT * FROM messages WHERE COALESCE(project_path,'')=? ORDER BY id DESC LIMIT 400", (pp,)
     )))
+    for m in msgs:
+        ch = (m.get("meta") or {}).get("changes") if isinstance(m.get("meta"), dict) else None
+        if ch and ch.get("checks"):
+            ch["checks"] = codechange.tidy_checks(ch["checks"])
     # 主对话只放主对话里的事要确认的；项目、目标里的在各自工作台问，主对话只给一个「去看看」
     elsewhere: list[dict] = []
     if pp:
@@ -890,6 +902,7 @@ async def state(project_path: str = ""):
         "projects": await asyncio.to_thread(project.list_projects, 12),
         "heard_active": bool(__import__("server.heard", fromlist=["active_session"]).active_session()),
         "resident_ctx": (lambda: __import__("server.resident", fromlist=["context_status"]).context_status(pp))() if pp else None,
+        "autorun": _autorun_view(pp) if pp else None,
     }
 
 

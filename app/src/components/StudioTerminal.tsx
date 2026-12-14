@@ -32,6 +32,7 @@ interface Props {
 const home = (p: string) => p.replace(/^\/Users\/[^/]+/, "~");
 
 function tabLabel(tab: TermTab): string {
+  if (tab.service) return tab.service;
   if (!tab.subDir) return `终端 ${tab.num}`;
   const leaf = tab.subDir.split("/").filter(Boolean).pop() || tab.subDir;
   return `${leaf} · ${tab.num}`;
@@ -324,7 +325,7 @@ export function StudioTerminal({
     handlesRef.current.get(curId)?.reconnect();
   }
 
-  const atMax = tabs.length >= MAX_TERM_TABS;
+  const atMax = tabs.filter((t) => !t.service).length >= MAX_TERM_TABS;
 
   return (
     <div className="st-term" onClick={() => handlesRef.current.get(curId)?.focus()}>

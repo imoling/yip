@@ -20,9 +20,25 @@ JUNK_SUFFIX = {".log", ".patch", ".diff", ".orig", ".rej", ".out", ".pyc", ".pyo
 CACHE_PARTS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".DS_Store", ".yip"}
 # 仓库没写 .gitignore 时的依赖和缓存目录：拍快照就跳过，不然 node_modules 几千个文件每次都要扫
 SKIP_SPEC = [f":(exclude,glob)**/{d}/**" for d in sorted(CACHE_PARTS - {".DS_Store"})] + [":(exclude,glob)**/.DS_Store"]
-TEST_OUT = re.compile(r"(?m)\b\d+ (?:passed|failed)\b|^(?:ok|FAIL|PASS)\s+\S+|^test result:|Tests?:\s+\d+")
+TEST_OUT = re.compile(r"(?m)\b\d+ (?:passed|failed)\b|^(?:ok|FAIL|PASS)[ \t]+\S+|^test result:|Tests?:[ \t]+\d+")
 TEST_CMD = re.compile(r"(?i)\b(?:pytest|go test|cargo test|npm (?:run )?test|pnpm (?:run )?test|yarn test|vitest|jest"
-                      r"|tsc --noEmit|go vet|mvn test|gradle test|make test|ruff|eslint)\b")
+                      r"|tsc --noEmit|go vet|mvn test|gradle test|make test|ruff|eslint"
+                      r"|node --test|deno test|bun test|unittest|playwright test)\b")
+# 只是挪目录、写文件、看输出的片段，不算检查
+_NOT_CHECK = re.compile(r"^(?:cd|cat|echo|printf|tee|mkdir|cp|mv|rm|touch|export|tail|head|grep|sed|ls)\b")
+
+
+def check_label(cmd: str) -> str:
+    """一条 shell 命令里真正在检查的那一段，给人看：去掉 cd、heredoc 正文和管道尾巴；挑不出来返回空串。"""
+    first = str(cmd).strip().splitlines()[0] if str(cmd).strip() else ""
+    first = re.sub(r"<<-?\s*['\"]?\w+['\"]?", "", first)
+    parts = [x.strip() for x in re.split(r"&&|\|\||;", first) if x.strip()]
+    parts = [re.split(r"\s\|\s", x)[0].strip() for x in parts]
+    parts = [re.sub(r"\s*\d?>&?\d?\s*\S*$", "", x).strip() if re.search(r"\d?>&\d", x) else x for x in parts]
+    hit = [x for x in parts if x and not _NOT_CHECK.match(x) and TEST_CMD.search(x)]
+    whole = re.sub(r"^(?:cd\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s*&&\s*)+", "", first).strip()
+    pick = hit[-1] if hit else ("" if not whole or _NOT_CHECK.match(whole) else whole)
+    return pick if len(pick) <= 48 else pick[:47] + "…"
 
 
 # ---------- 纯计算层：路径重合匹配与测试输出识别 ----------
@@ -167,6 +183,29 @@ def changes(root: Path, base: str, *, use_cache: bool) -> list[dict]:
     now = snapshot(root_p, use_cache=use_cache)
     if not now or now == base:
         return []
+    return tree_changes(root_p, base, now)
+
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def commit_trees(root: Path, sha: str) -> tuple[str, str]:
+    """一次提交前后的两棵树；第一次提交的前面是空树。sha 不是提交时返回 ("", "")"""
+    if not re.fullmatch(r"[0-9a-f]{4,40}", sha or ""):
+        return "", ""
+    after = (_git(Path(root), "rev-parse", "-q", "--verify", f"{sha}^{{tree}}") or "").strip()
+    if not after:
+        return "", ""
+    before = (_git(Path(root), "rev-parse", "-q", "--verify", f"{sha}^^{{tree}}") or "").strip()
+    return before or EMPTY_TREE, after
+
+
+def tree_diff(root: Path, a: str, b: str, rel: str, *, limit: int) -> str:
+    return (_git(Path(root), "diff", "--no-renames", "-U3", a, b, "--", rel) or "")[:limit]
+
+
+def tree_changes(root_p: Path, base: str, now: str) -> list[dict]:
+    """两棵树之间改了哪些文件"""
     st = {}
     for line in (_git(root_p, "diff", "--name-status", "--no-renames", base, now) or "").splitlines():
         parts = line.split("\t")
@@ -231,6 +270,16 @@ def is_junk(path: Path) -> bool:
     return False
 
 
+def tidy_checks(checks: list) -> list[dict]:
+    """早先存下的是整条命令（带 cd 和 heredoc 正文），读出来时换成给人看的那一段，写文件的去掉"""
+    out: list[dict] = []
+    for c in checks:
+        label = check_label(str(c.get("cmd") or ""))
+        if label and all(x["cmd"] != label for x in out):
+            out.append({"cmd": label, "ok": bool(c.get("ok"))})
+    return out
+
+
 def _parse_shell_check_event(ev: dict) -> dict | None:
     if ev.get("type") != "step":
         return None
@@ -247,9 +296,10 @@ def _parse_shell_check_event(ev: dict) -> dict | None:
     if not (TEST_CMD.search(cmd) or TEST_OUT.search(out)):
         return None
     m = re.match(r"退出码 (-?\d+)", out)
-    if not m:
+    label = check_label(cmd)
+    if not m or not label:
         return None
-    return {"cmd": cmd, "ok": m.group(1) == "0"}
+    return {"cmd": label, "ok": m.group(1) == "0"}
 
 
 def checks(kids: list[dict], events_of) -> list[dict]:

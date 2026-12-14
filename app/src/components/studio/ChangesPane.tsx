@@ -29,6 +29,8 @@ function useSerialLoad() {
 export function ChangesPane({
   projectPath,
   taskId,
+  commit,
+  commitTitle,
   rel,
   fsTick,
   jobTitle,
@@ -39,6 +41,8 @@ export function ChangesPane({
 }: {
   projectPath: string;
   taskId: string;
+  commit: string;
+  commitTitle: string;
   rel: string;
   fsTick: number;
   jobTitle: string;
@@ -50,7 +54,7 @@ export function ChangesPane({
   const [files, setFiles] = useState<CodeChange[] | null>(null);
   const [repo, setRepo] = useState(true);
   const [diff, setDiff] = useState<string | null>(null);
-  const q = `path=${encodeURIComponent(projectPath)}&task=${encodeURIComponent(taskId)}`;
+  const q = `path=${encodeURIComponent(projectPath)}&task=${encodeURIComponent(taskId)}&commit=${encodeURIComponent(commit)}`;
   const syncRef = useRef(onDirtySync);
   syncRef.current = onDirtySync;
 
@@ -66,7 +70,7 @@ export function ChangesPane({
           if (!fresh()) return;
           setFiles(r.files);
           setRepo(r.repo);
-          if (!taskId && syncRef.current) syncRef.current(r.files);
+          if (!taskId && !commit && syncRef.current) syncRef.current(r.files);
         })
         .catch(() => { if (fresh()) setFiles([]); }));
     if (immediate) {
@@ -75,7 +79,7 @@ export function ChangesPane({
     }
     const t = window.setTimeout(trigger, 400);
     return () => window.clearTimeout(t);
-  }, [q, taskId, fsTick, listLoad]);
+  }, [q, taskId, commit, fsTick, listLoad]);
 
   const cur = files?.some((f) => f.path === rel) ? rel : files?.[0]?.path || "";
   const diffLoad = useSerialLoad();
@@ -104,9 +108,9 @@ export function ChangesPane({
   return (
     <div className="chg-pane">
       <div className="chg-scope">
-        <span>{taskId ? `「${jobTitle}」的改动` : "没提交的改动"}</span>
+        <span>{commit ? `「${commitTitle}」这一段的改动` : taskId ? `「${jobTitle}」的改动` : "没提交的改动"}</span>
         <span className="sp" />
-        {taskId && <button className="lk" onClick={() => onScope("")}>看全部没提交的</button>}
+        {(taskId || commit) && <button className="lk" onClick={() => onScope("")}>看全部没提交的</button>}
       </div>
       {!files ? (
         <div className="st-blank-stage"><span className="note">…</span></div>

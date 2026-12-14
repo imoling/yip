@@ -30,6 +30,7 @@ MAX_BUF_BYTES = 256 * 1024
 SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 SessionKey = tuple[str, str]
+SERVICE_PREFIX = "svc-"
 
 
 class TerminalUnavailableError(RuntimeError):
@@ -358,8 +359,9 @@ def _get_or_create_session(
             for d in dead:
                 _detach_unix_fd(d)
             return existing
-        live_count = sum(1 for k in _POOL if k[0] == project_key)
-        if live_count >= MAX_SESSIONS_PER_PROJECT:
+        # 服务（svc- 开头，services.py 管）不占终端名额
+        live_count = sum(1 for k in _POOL if k[0] == project_key and not k[1].startswith(SERVICE_PREFIX))
+        if not session_id.startswith(SERVICE_PREFIX) and live_count >= MAX_SESSIONS_PER_PROJECT:
             for d in dead:
                 _detach_unix_fd(d)
             raise SessionLimitError(f"每个项目最多开 {MAX_SESSIONS_PER_PROJECT} 个终端")
@@ -456,6 +458,37 @@ def _resize_session(sess: TerminalSession, cols: int, rows: int) -> None:
             sess.win_proc.setwinsize(rows, cols)
 
 
+# ---------- 给 services.py 用的公开入口 ----------
+
+
+def ensure_session(project_key: str, session_id: str, cwd: Path, sub_dir: str,
+                   loop: asyncio.AbstractEventLoop) -> TerminalSession:
+    return _get_or_create_session(project_key, session_id, cwd, sub_dir, 120, 32, loop)
+
+
+def find_session(project_key: str, session_id: str) -> TerminalSession | None:
+    with _POOL_LOCK:
+        s = _POOL.get((project_key, session_id))
+    return s if s is not None and _session_alive(s) else None
+
+
+async def send(sess: TerminalSession, text: str) -> None:
+    await _write_input(sess, text)
+
+
+def output(sess: TerminalSession) -> str:
+    return dump_output(sess.buffer)
+
+
+def service_projects() -> list[str]:
+    with _POOL_LOCK:
+        return sorted({k[0] for k, v in _POOL.items() if k[1].startswith(SERVICE_PREFIX) and not v.closed})
+
+
+def shell_pid(sess: TerminalSession) -> int:
+    return sess.proc.pid if sess.proc is not None else 0
+
+
 def list_sessions(project_key: str) -> list[dict]:
     with _POOL_LOCK:
         dead = _prune_dead_locked(project_key)
@@ -527,7 +560,7 @@ async def get_project_terminals(path: str = ""):
         root = project.resolve_project(path)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    return {"sessions": list_sessions(str(root))}
+    return {"sessions": [x for x in list_sessions(str(root)) if not x["session_id"].startswith(SERVICE_PREFIX)]}
 
 
 @router.post("/api/projects/terminal/close")

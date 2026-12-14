@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from . import codechange, db, events, project
+from . import autorun, codechange, db, events, plan, project
 from .workers import registry
 
 YIP = "yip"  # 选择器里的「Yip 派活」
@@ -95,6 +95,9 @@ async def say(text: str, *, pp: str, wid: str, shown: str = "", attachments: lis
             db.update("tasks", old["id"], ended=1)
     cur = (active(pp, wid) or [None])[0]
     kid = kid_of(cur) if cur else None
+    leaving = autorun.wants(text) and not autorun.is_on(pp)
+    if leaving and cur:
+        autorun.turn_on(pp, cur["id"])
     if cur and kid and kid["status"] not in db.TERMINAL:
         m = events.message(cur["id"], "user", shown or text, project_path=pp, attachments=attachments or [], queued=True)
         seq = (db.q1("SELECT MAX(seq) AS s FROM task_queue WHERE task_id=?", (kid["id"],)) or {}).get("s") or 0
@@ -107,6 +110,8 @@ async def say(text: str, *, pp: str, wid: str, shown: str = "", attachments: lis
     if not cur:
         cur = _create(pp, wid, text)
         kid = kid_of(cur)
+        if leaving:
+            autorun.turn_on(pp, cur["id"])
     events.message(cur["id"], "user", shown or text, project_path=pp, attachments=attachments or [])
     await _turn(cur, kid, text, brief)
     return {"kind": "resident", "job": cur["id"], "worker_id": wid}
@@ -139,9 +144,13 @@ async def _turn(main: dict, kid: dict, text: str, brief: str = "") -> None:
         base = await asyncio.to_thread(codechange.snapshot, Path(pp), use_cache=False)
     last_ev = (db.q1("SELECT MAX(id) AS i FROM task_events WHERE task_id=?", (kid["id"],)) or {}).get("i") or 0
     db.update("tasks", kid["id"], turn_base=base, turn_ev=last_ev)
+    if pp:
+        plan.on_turn_start(pp)
     db.update("tasks", main["id"], status="running", note="在做")
     events.task_changed(main["id"])
     words = (brief + "\n\n## 主人这次说\n" + text) if brief else text
+    if autorun.is_on(pp):
+        words += "\n\n" + autorun.RULE
     r = runner.get()
     if kid["status"] == "pending":
         db.update("tasks", kid["id"], goal=words)
@@ -158,8 +167,10 @@ async def turn_done(kid: dict) -> None:
     card = registry.get(kid["worker_id"])
     pp = main.get("project_path") or ""
     extra: dict = {}
+    changed: list = []
+    ran: list = []
     if kid["status"] == "done":
-        say_txt = (kid.get("result") or "").strip() or "做完了"
+        say_txt = autorun.strip_marks((kid.get("result") or "").strip()) or "做完了"
         if pp and project.project_kind(pp) == "code" and kid.get("turn_base"):
             root = Path(pp)
             changed = await asyncio.to_thread(codechange.changes, root, kid["turn_base"], use_cache=False)
@@ -176,16 +187,28 @@ async def turn_done(kid: dict) -> None:
         say_txt = "好，停下了"
     else:
         say_txt = "没做成：" + (kid.get("note") or "").removeprefix("出错了：")
+    sha = ""
+    if kid["status"] == "done":  # 做完为止：每轮一个存档点
+        sha = await asyncio.to_thread(autorun.checkpoint, pp, main["id"], say_txt)
+        if sha:
+            extra["commit"] = sha
+    if kid["status"] != "cancelled":
+        plan.on_turn_done(pp, kid["worker_id"], kid.get("result") or kid.get("note") or "", ok=kid["status"] == "done",
+                          commit=sha, checks=ran)
     events.message(main["id"], "assistant", say_txt, project_path=pp, kind="turn", worker_id=kid["worker_id"],
                    who=card.name if card else kid["worker_id"], **extra)
     db.update("tasks", main["id"], status="done", note="等你说", progress=1.0, result=say_txt)
     events.task_changed(main["id"])
+    if kid["status"] != "done":
+        autorun.stop(pp, main["id"], "你让停下了" if kid["status"] == "cancelled" else say_txt)
     if kid["status"] == "cancelled":  # 停下了：排着的话也不再带上
         db.ex("UPDATE task_queue SET consumed=1 WHERE task_id=?", (kid["id"],))
         await _pipeline_next(kid, main)
         return
     rows = db.q("SELECT * FROM task_queue WHERE task_id=? AND consumed=0 ORDER BY seq", (kid["id"],))
     if not rows:
+        if kid["status"] == "done" and await autorun.after_turn(kid, main, len(changed)):
+            return
         await _pipeline_next(kid, main)
         return
     db.ex("UPDATE task_queue SET consumed=1 WHERE task_id=?", (kid["id"],))
@@ -197,6 +220,14 @@ async def turn_done(kid: dict) -> None:
     joined = "\n".join(t for t in texts if t.strip())
     events.message(main["id"], "user", joined, project_path=pp)
     await _turn(db.task(main["id"]), db.task(kid["id"]), joined)
+
+
+async def next_turn(main_id: str, text: str) -> None:
+    """Yip 替主人开下一轮（做完为止）：和主人说话一样走 _turn，只是不经过排队"""
+    main = db.task(main_id)
+    kid = kid_of(main) if main else None
+    if main and kid:
+        await _turn(main, kid, text)
 
 
 async def _pipeline_next(kid: dict, main: dict) -> None:

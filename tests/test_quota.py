@@ -185,6 +185,6 @@ async def test_claude_rate_limit_event_reaches_quota(monkeypatch):
         pass
     await worker_claude.session("做", cwd="/tmp", cli_path="", env={}, can_use_tool=None, permission_mode="default",
                                 append="", resume="", step=step, thought=step, setting_sources=[],
-                                on_rate_limit=lambda info: quota.update_claude("ext-claude", info))
+                                on_rate_limit=lambda info: quota.update_claude("ext-claude", info), live=None)
     q = quota.public("ext-claude")
     assert q["status"] == "warn" and q["windows"][0]["used_pct"] == 92.0

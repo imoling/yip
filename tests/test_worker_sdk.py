@@ -75,7 +75,7 @@ async def test_session_maps_steps(monkeypatch):
         pass
     final, sid = await worker_claude.session(
         "做", cwd="/tmp", cli_path="", env={}, can_use_tool=None, permission_mode="acceptEdits", append="",
-        resume="old", step=step, thought=thought, on_edit=edits.append, setting_sources=[], on_rate_limit=None)
+        resume="old", step=step, thought=thought, on_edit=edits.append, setting_sources=[], on_rate_limit=None, live=None)
     assert (final, sid) == ("写好了 out.md", "sess-1")
     assert FakeClient.opts.resume == "old" and FakeClient.opts.setting_sources == []
     run = steps[0]
@@ -115,7 +115,7 @@ async def test_session_counts_usage_once_and_sets_hook(monkeypatch):
         return {}
     await worker_claude.session("做", cwd="/tmp", cli_path="", env={}, can_use_tool=None, permission_mode="default",
                                 append="", resume="", step=step, thought=step, setting_sources=[],
-                                on_usage=got.append, pre_tool=hook, on_rate_limit=None)
+                                on_usage=got.append, pre_tool=hook, on_rate_limit=None, live=None)
     assert got == [210, 10, 780], "缓存读到的按十分之一；同一条回复只算一次；收尾按整轮合计补差额"
     assert UsageClient.hooks["PreToolUse"][0].hooks == [hook] and UsageClient.hooks["PreToolUse"][0].timeout == 86400
 
@@ -218,5 +218,5 @@ async def test_usage_from_result_when_messages_report_zero(monkeypatch):
         pass
     await worker_claude.session("做", cwd="/tmp", cli_path="", env={}, can_use_tool=None, permission_mode="default",
                                 append="", resume="", step=step, thought=step, setting_sources=[], on_usage=got.append,
-                                on_rate_limit=None)
+                                on_rate_limit=None, live=None)
     assert got == [350]

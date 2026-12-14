@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS projects (
 
 TERMINAL = ("done", "failed", "cancelled")
 JSON_COLS = {"constraints", "payload", "meta", "undo", "args", "grants", "prereqs", "accept", "verdict", "rule",
-             "squad", "suggestions"}
+             "squad", "suggestions", "autorun"}
 # 老库补列：(表, 列, 定义)
 COLUMNS = [("tasks", "grants", "TEXT DEFAULT '[]'"), ("memories", "source", "TEXT DEFAULT 'job'"),
            ("memories", "updated_at", "INTEGER"), ("memories", "used_at", "INTEGER"),
@@ -104,6 +104,8 @@ COLUMNS = [("tasks", "grants", "TEXT DEFAULT '[]'"), ("memories", "source", "TEX
            ("tasks", "ext_session", "TEXT DEFAULT ''"),
            ("projects", "resident_worker", "TEXT DEFAULT ''"),
            ("projects", "resident_model", "TEXT DEFAULT ''"),  # 驻场时临时选的模型（外部队员），空着用队员页的默认
+           ("projects", "autorun", "INTEGER DEFAULT 0"),  # 做完为止开着没有
+           ("tasks", "autorun", "TEXT DEFAULT '{}'"),  # 做完为止这一趟：跑了几轮、几个提交、替主人定了什么
            ("goals", "kind", "TEXT DEFAULT 'achieve'"), ("goals", "project_path", "TEXT DEFAULT ''"),
            ("goals", "path", "TEXT DEFAULT '[]'"), ("goals", "metrics", "TEXT DEFAULT '[]'"),
            ("goals", "rules", "TEXT DEFAULT '[]'"), ("goals", "draft", "TEXT DEFAULT '{}'"),

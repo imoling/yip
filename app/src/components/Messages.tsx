@@ -407,6 +407,7 @@ function AutoSay({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: boolean }) {
 
 export function MessageRow({ m, ctx, stale }: { m: Message; ctx: Ctx; stale?: boolean }) {
   const meta = m.meta || {};
+  if (m.role === "user" && meta.auto) return <div className="handoff-line">做完为止 · 第 {meta.round || 2} 轮</div>;
   if (m.role === "user" && meta.queued) {
     return (
       <>
@@ -618,7 +619,7 @@ function ChangesCard({ m, ctx, turn }: { m: Message; ctx: Ctx; turn?: boolean })
         {ch.total > 0 && (
           <div className="chg-hd">
             <span>{`${turn ? "这一轮" : ""}改了 ${ch.total} 个文件`}</span>
-            <span className="note">没提交</span>
+            <span className="note">{m.meta?.commit ? `已提交 ${m.meta.commit}` : "没提交"}</span>
           </div>
         )}
         {shown.map((f) => (

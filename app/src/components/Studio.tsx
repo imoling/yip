@@ -21,6 +21,9 @@ import { RemoveProject } from "./RemoveProject";
 import { ContinueCard, KindIcon, Tile, TileNew, kindImg } from "./Tiles";
 import { Tray } from "./Tray";
 import { ChangesPane } from "./studio/ChangesPane";
+import { PlanPane, type PlanData } from "./studio/PlanPane";
+import { ServicesPane, WebPane } from "./studio/ServicesPane";
+import { LanButton } from "./studio/LanShare";
 import { InlineNameInput, TreeContextMenu, TreeList } from "./studio/FileTreePane";
 import { FlowTrace, KidFlow } from "./studio/FlowTrace";
 import { defaultTab, ProjectSetupCard, ProtoWorkbench } from "./studio/SetupAndProto";
@@ -83,14 +86,21 @@ export function Studio(p: Props) {
   const [initing, setIniting] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
   const [err, setErr] = useState("");
-  const [leftW, setLeftW] = useState<number>(() => Number(localStorage.getItem("yip.studio.leftW")) || 226);
+  const [leftW, setLeftW] = useState<number>(() => Number(localStorage.getItem("yip.studio.leftW")) || 248);
   const [rightW, setRightW] = useState<number>(() => Number(localStorage.getItem("yip.studio.rightW")) || 396);
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
   const [wbTab, setWbTab] = useState<WbTab>("file");
   const [changeTask, setChangeTask] = useState<string>("");
+  const [changeCommit, setChangeCommit] = useState<{ sha: string; title: string }>({ sha: "", title: "" });
+  const [webPage, setWebPage] = useState<{ url: string; name: string; lan: string } | null>(null);
+  const [webRound, setWebRound] = useState(0);
+  const [fileTree, setFileTree] = useState(true);
   const [changeRel, setChangeRel] = useState<string>("");
   const [dirty, setDirty] = useState<CodeChange[]>([]);
+  const [plan, setPlan] = useState<PlanData | null>(null);
+  // 做完为止：点了先按点的样子亮，等服务端回话（开跑前可能要先 git 提交一次）期间不让再点
+  const [arFlip, setArFlip] = useState<boolean | null>(null);
   const [switcher, setSwitcher] = useState(false);
   const [removing, setRemoving] = useState("");  // 正在确认删除的项目路径
   const [ctxBump, setCtxBump] = useState(0);
@@ -254,6 +264,7 @@ export function Studio(p: Props) {
   /** 右栏「改动」：taskId 为空看全部没提交的改动，rel 指定先看哪个文件 */
   const openChanges = useCallback((taskId: string, rel?: string) => {
     setChangeTask(taskId);
+    setChangeCommit({ sha: "", title: "" });
     setChangeRel(rel || "");
     setWbTab("changes");
     setRightOpen(true);
@@ -409,7 +420,7 @@ export function Studio(p: Props) {
 
   const addTermTab = useCallback((sub: string) => {
     if (!curPath) return;
-    if (termTabs.length >= MAX_TERM_TABS) {
+    if (termTabs.filter((t) => !t.service).length >= MAX_TERM_TABS) {
       setErr("每个项目最多开 4 个终端");
       setRightOpen(true);
       setTermOpen(true);
@@ -438,6 +449,13 @@ export function Studio(p: Props) {
     setTermOpen(true);
   }, [curPath, rightOpen, termOpen, termTabs.length, addTermTab]);
 
+  const openServiceLog = useCallback((session: string, name: string) => {
+    setTermTabs((prev) => (prev.some((t) => t.id === session) ? prev : [...prev, { id: session, subDir: "", num: 0, service: name }]));
+    setActiveTermId(session);
+    setRightOpen(true);
+    setTermOpen(true);
+  }, []);
+
   const openTerminalIn = useCallback((sub: string) => {
     const hit = termTabs.find((t) => t.subDir === sub);
     if (hit) {
@@ -460,7 +478,7 @@ export function Studio(p: Props) {
     } else if (activeTermId === tabId) {
       setActiveTermId(next[Math.min(idx, next.length - 1)].id);
     }
-    if (curPath) {
+    if (curPath && !termTabs[idx].service) {  // 服务的日志页签只是关掉不看，服务照跑
       api("/api/projects/terminal/close", { body: { path: curPath, session_id: tabId } }).catch(() => {});
     }
   }, [termTabs, activeTermId, curPath]);
@@ -592,6 +610,40 @@ export function Studio(p: Props) {
     }
   }, [curPath, compacting, project?.resident_worker, loadState]);
 
+  // 驻场队员的阶段计划：有才出「计划」页签；跟着 SSE 刷（读的是一个小 json）
+  // 驻场队员停下后，输入框灰字给一句替你想的回复（按 Tab 填进去）；同一条消息只问一次
+  const [suggestion, setSuggestion] = useState<{ msg: number; text: string }>({ msg: 0, text: "" });
+  const lastMsgId = projState.messages.length ? projState.messages[projState.messages.length - 1].id : 0;
+  const residentWid = project?.resident_worker || "yip";
+  const residentBusy = projState.jobs.some((j) => j.kind === "resident" && j.worker_id === residentWid
+    && !(j as Job & { ended?: number }).ended && isLive(j));
+  const wantSuggest = !!curPath && residentWid !== "yip" && !residentBusy && !projState.autorun?.on;
+  useEffect(() => {
+    if (!wantSuggest || !lastMsgId) return;
+    let gone = false;
+    const t = window.setTimeout(() => {
+      api<{ text: string }>(`/api/projects/suggest?path=${encodeURIComponent(curPath)}`)
+        .then((d) => { if (!gone) setSuggestion({ msg: lastMsgId, text: d.text }); })
+        .catch(() => {});
+    }, 600);
+    return () => { gone = true; window.clearTimeout(t); };
+  }, [wantSuggest, lastMsgId, curPath]);
+
+  const loadPlan = useCallback(() => {
+    if (!curPath) return;
+    api<PlanData>(`/api/projects/plan?path=${encodeURIComponent(curPath)}`)
+      .then((d) => setPlan(d.stages.length ? d : null)).catch(() => setPlan(null));
+  }, [curPath]);
+  useEffect(() => {
+    setPlan(null);
+    loadPlan();
+  }, [loadPlan]);
+  useEffect(() => {
+    if (p.fsTick === 0) return;
+    const t = window.setTimeout(loadPlan, 300);
+    return () => window.clearTimeout(t);
+  }, [p.fsTick, loadPlan]);
+
   // SSE 实时刷新文件树、对话状态与演进条数
   useEffect(() => {
     if (!curPath || p.fsTick === 0) return;
@@ -618,7 +670,7 @@ export function Studio(p: Props) {
 
   // 代码工程：右栏已开「全部没提交的改动」时由 ChangesPane 同步回填 dirty，避免重复请求同一接口
   const isCode = project?.kind === "code";
-  const changesPaneHandlesDirty = rightOpen && wbTab === "changes" && !changeTask;
+  const changesPaneHandlesDirty = rightOpen && wbTab === "changes" && !changeTask && !changeCommit.sha;
   const [pl, setPl] = usePipeline(curPath, !!project?.pipeline, p.fileTick);
   useEffect(() => {
     if (!curPath || !isCode) {
@@ -835,7 +887,8 @@ export function Studio(p: Props) {
   const cols = [
     leftOpen ? `${leftW}px 4px` : "",
     "minmax(380px, 1fr)",
-    rightOpen ? `4px ${rightW}px` : "",
+    // 代码工程的「文件」里多一列文件列表，右栏至少留 540 宽
+    rightOpen ? `4px ${project?.kind === "code" ? Math.max(rightW, 540) : rightW}px` : "",
   ].filter(Boolean).join(" ");
 
   const msgCtx: Ctx = {
@@ -932,10 +985,11 @@ export function Studio(p: Props) {
 
   const projectPool = projState.projects && projState.projects.length > 0 ? projState.projects : p.recentProjects;
   const others = projectPool.filter((x) => x.path !== project.path).slice(0, 7);
-  const runStatusLabel: Record<"working" | "confirm" | "done", string> = {
+  const runStatusLabel: Record<"working" | "confirm" | "done" | "serving", string> = {
     working: "在干活",
     confirm: "等你确认",
     done: "刚完成",
+    serving: "服务在跑",
   };
   const marks = new Set(dirty.map((c) => c.path));
   const goal = goals.find((g) => g.project_path === project.path && g.status !== "done") || null;
@@ -967,12 +1021,191 @@ export function Studio(p: Props) {
   // 右栏只留两个主页签：这类项目最常看的那个 + 文件；终端、上下文是右边的图标
   const mainTab: [WbTab, string] | null = goal && goal.status !== "draft" ? ["log", "记录"]
     : project.pipeline ? ["flow", "流程"] : isCode ? ["changes", "改动"] : project.kind === "solution" ? ["proto", "原型"] : null;
-  const tabs: [WbTab, string][] = [...(mainTab ? [mainTab] : []), ["file", "文件"]];
+  const tabs: [WbTab, string][] = [...(mainTab ? [mainTab] : []), ["file", "文件"],
+    ...(webPage ? [["web", "网页"] as [WbTab, string]] : []),
+    ...(wbTab === "context" ? [["context", "上下文"] as [WbTab, string]] : [])];
   const toggleContext = () => {
     if (wbTab === "context") setWbTab(prevTab === "context" ? "file" : prevTab);
     else { setPrevTab(wbTab); setWbTab("context"); }
     setRightOpen(true);
   };
+
+  // 代码工程：左栏只放「现在怎么样」，文件列表挪到右栏「文件」里
+  const treeRight = isCode;
+  const openCommit = (sha: string, title: string) => {
+    setChangeTask("");
+    setChangeRel("");
+    setChangeCommit({ sha, title });
+    setWbTab("changes");
+    setRightOpen(true);
+  };
+  const statusEl = (
+    <div className={`st-status ${treeRight ? "fill" : ""}`}>
+      {plan && (
+        <PlanPane
+          projectPath={project.path}
+          data={plan}
+          workerName={p.workers.find((w) => w.id === plan.worker_id)?.name || "队员"}
+          onChanged={() => { loadPlan(); loadState(project.path).catch(() => {}); }}
+          onError={setErr}
+          onOpenCommit={openCommit}
+        />
+      )}
+      {isCode && (
+        <ServicesPane
+          projectPath={project.path}
+          onOpenLog={openServiceLog}
+          onOpenUrl={(url, name, lan) => { setWebPage({ url, name, lan }); openWorkbench("web"); }}
+          onTellWorker={(t) => { if (!sending) send(t, []); }}
+          onError={setErr}
+        />
+      )}
+      {isCode && dirty.length > 0 && (
+        <div className="st-sec">
+          <div className="st-sec-hd">
+            <b>改动</b>
+            <button className="lk" onClick={() => openChanges("", "")}>{dirty.length} 个文件没提交</button>
+          </div>
+          {dirty.slice(0, 4).map((c) => (
+            <button key={c.path} className="st-sec-row" title={c.path} onClick={() => openChanges("", c.path)}>
+              <span className="nm mono">{c.path.split("/").pop()}</span>
+              <span className="r mono">{c.status === "A" || c.status === "?" ? "新建" : c.status === "D" ? "删除" : `+${c.add ?? 0} −${c.del ?? 0}`}</span>
+            </button>
+          ))}
+          {dirty.length > 4 && <button className="st-sec-row more" onClick={() => openChanges("", "")}>还有 {dirty.length - 4} 个</button>}
+        </div>
+      )}
+      <div className="st-sec">
+        <button className={`st-sec-row ctx ${rightOpen && wbTab === "context" ? "on" : ""}`} onClick={toggleContext} title="项目上下文 ⇧⌘M">
+          <Icon name="bookmark" size={13} /><span className="nm">项目上下文</span>
+        </button>
+      </div>
+    </div>
+  );
+  const treeEl = (
+  <div
+    ref={treeRef}
+    tabIndex={-1}
+    className={`st-tree ${dropTarget === "" ? "drop-root" : ""}`}
+    onMouseDown={(e) => {
+      if (e.target === e.currentTarget) {
+        setPasteDir("");
+        treeRef.current?.focus();
+      }
+    }}
+    onDragOver={(e) => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      setDropTarget("");
+    }}
+    onDragLeave={(e) => {
+      const next = e.relatedTarget as Node | null;
+      if (!next || !treeRef.current?.contains(next)) setDropTarget(null);
+    }}
+    onDrop={(e) => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dropFilesInto("", e.dataTransfer);
+    }}
+    onPaste={(e) => {
+      e.preventDefault();
+      pasteHandledRef.current = Date.now();
+      pasteIntoTree(pasteDir, e.clipboardData);
+    }}
+    onContextMenu={(e) => {
+      e.preventDefault();
+      setPasteDir("");
+      setTreeMenu({ x: e.clientX, y: e.clientY, node: null });
+    }}
+  >
+    {importing && <div className="st-importing">正在放入文件…</div>}
+    {creatingDir && creatingDir.parent === "" && (
+      <div className="st-item st-inline-row" style={{ paddingLeft: 8 }}>
+        <Icon name="folder" size={13} />
+        <InlineNameInput
+          value={creatingDir.val}
+          placeholder="新文件夹名"
+          onChange={(v) => setCreatingDir((c) => (c ? { ...c, val: v } : null))}
+          onSubmit={commitCreateDir}
+          onCancel={() => setCreatingDir(null)}
+        />
+      </div>
+    )}
+    {tree.length === 0 && !creatingDir ? (
+      <div className="st-empty-tree">空文件夹</div>
+    ) : (
+      <TreeList
+        nodes={tree}
+        depth={0}
+        openRel={rightOpen && wbTab === "file" ? openRel : ""}
+        openDirs={openDirs}
+        subs={subs}
+        marks={marks}
+        dropTarget={dropTarget}
+        ctxRel={treeMenu?.node?.rel || ""}
+        renaming={renaming}
+        creatingDir={creatingDir}
+        onRenameChange={(v) => setRenaming((r) => (r ? { ...r, val: v } : null))}
+        onRenameCommit={commitRename}
+        onRenameCancel={() => setRenaming(null)}
+        onCreateChange={(v) => setCreatingDir((c) => (c ? { ...c, val: v } : null))}
+        onCreateCommit={commitCreateDir}
+        onCreateCancel={() => setCreatingDir(null)}
+        onDropTarget={setDropTarget}
+        onDropFiles={dropFilesInto}
+        onContextMenu={(e, node) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setPasteDir(node.dir ? node.rel : parentDir(node.rel));
+          setTreeMenu({ x: e.clientX, y: e.clientY, node });
+        }}
+        onToggleDir={(rel, partial) => {
+          setPasteDir(rel);
+          if (partial && !openDirs[rel] && !subs[rel]) loadSub(curPath, rel);
+          setOpenDirs((d) => ({ ...d, [rel]: !d[rel] }));
+        }}
+        onSelect={(rel) => {
+          setPasteDir(parentDir(rel));
+          if (marks.has(rel)) openChanges("", rel);
+          else openWorkbench("file", rel);
+        }}
+        onRef={(rel) => refSnippet(`#${rel}`)}
+      />
+    )}
+  </div>
+  );
+  const fileStage = !openRel ? (
+  tree.length > 0 ? (
+    <GeneralLedgerStage tree={tree} onSelect={(rel) => setOpenRel(rel)} onRef={refSnippet} />
+  ) : (
+    <div className="st-blank-stage"><span className="note">{treeRight ? "从文件列表选一个文件" : "从左栏选一个文件"}</span></div>
+  )
+) : (
+  <div className="st-wb-file">
+    <div className="st-wb-crumb" title={openRel}>
+      <b className="mono">{openRel}</b>
+      <span className="sp" />
+      <button className="st-btn-lite" onClick={() => refSnippet(`#${openRel}`)}># 引用</button>
+      <button className="icon-btn" title="用系统应用打开" onClick={() => api("/api/projects/reveal", { body: { path: project.path, rel: openRel, open: true } })}>
+        <Icon name="external" size={14} />
+      </button>
+    </div>
+    <StageViewer
+      project={project}
+      rel={openRel}
+      flatFiles={flatFiles}
+      fsTick={p.fileTick}
+      sending={sending}
+      drafts={pl?.drafts}
+      onOpen={(rel, sec) => { seekTo(rel, sec); setOpenRel(rel); }}
+      onRef={refSnippet}
+      onSendPrompt={(prompt) => send(prompt, [])}
+      onError={setErr}
+    />
+  </div>
+);
 
   return (
     <div className="studio" style={{ gridTemplateColumns: cols }}>
@@ -1079,105 +1312,10 @@ export function Studio(p: Props) {
             </div>
           )}
           {(!goal || leftMode === "files") && (
-            <div
-              ref={treeRef}
-              tabIndex={-1}
-              className={`st-tree ${dropTarget === "" ? "drop-root" : ""}`}
-              onMouseDown={(e) => {
-                if (e.target === e.currentTarget) {
-                  setPasteDir("");
-                  treeRef.current?.focus();
-                }
-              }}
-              onDragOver={(e) => {
-                if (!e.dataTransfer.types.includes("Files")) return;
-                e.preventDefault();
-                e.dataTransfer.dropEffect = "copy";
-                setDropTarget("");
-              }}
-              onDragLeave={(e) => {
-                const next = e.relatedTarget as Node | null;
-                if (!next || !treeRef.current?.contains(next)) setDropTarget(null);
-              }}
-              onDrop={(e) => {
-                if (!e.dataTransfer.types.includes("Files")) return;
-                e.preventDefault();
-                e.stopPropagation();
-                dropFilesInto("", e.dataTransfer);
-              }}
-              onPaste={(e) => {
-                e.preventDefault();
-                pasteHandledRef.current = Date.now();
-                pasteIntoTree(pasteDir, e.clipboardData);
-              }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setPasteDir("");
-                setTreeMenu({ x: e.clientX, y: e.clientY, node: null });
-              }}
-            >
-              <div className={`st-item st-ctx-item ${rightOpen && wbTab === "context" ? "on" : ""}`}>
-                <button className="st-rowbtn" onClick={() => openWorkbench("context")}>
-                  <Icon name="bookmark" size={13} />
-                  <span className="nm">项目上下文</span>
-                </button>
-              </div>
-              <div className="st-sep" />
-              {importing && <div className="st-importing">正在放入文件…</div>}
-              {creatingDir && creatingDir.parent === "" && (
-                <div className="st-item st-inline-row" style={{ paddingLeft: 8 }}>
-                  <Icon name="folder" size={13} />
-                  <InlineNameInput
-                    value={creatingDir.val}
-                    placeholder="新文件夹名"
-                    onChange={(v) => setCreatingDir((c) => (c ? { ...c, val: v } : null))}
-                    onSubmit={commitCreateDir}
-                    onCancel={() => setCreatingDir(null)}
-                  />
-                </div>
-              )}
-              {tree.length === 0 && !creatingDir ? (
-                <div className="st-empty-tree">空文件夹</div>
-              ) : (
-                <TreeList
-                  nodes={tree}
-                  depth={0}
-                  openRel={rightOpen && wbTab === "file" ? openRel : ""}
-                  openDirs={openDirs}
-                  subs={subs}
-                  marks={marks}
-                  dropTarget={dropTarget}
-                  ctxRel={treeMenu?.node?.rel || ""}
-                  renaming={renaming}
-                  creatingDir={creatingDir}
-                  onRenameChange={(v) => setRenaming((r) => (r ? { ...r, val: v } : null))}
-                  onRenameCommit={commitRename}
-                  onRenameCancel={() => setRenaming(null)}
-                  onCreateChange={(v) => setCreatingDir((c) => (c ? { ...c, val: v } : null))}
-                  onCreateCommit={commitCreateDir}
-                  onCreateCancel={() => setCreatingDir(null)}
-                  onDropTarget={setDropTarget}
-                  onDropFiles={dropFilesInto}
-                  onContextMenu={(e, node) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setPasteDir(node.dir ? node.rel : parentDir(node.rel));
-                    setTreeMenu({ x: e.clientX, y: e.clientY, node });
-                  }}
-                  onToggleDir={(rel, partial) => {
-                    setPasteDir(rel);
-                    if (partial && !openDirs[rel] && !subs[rel]) loadSub(curPath, rel);
-                    setOpenDirs((d) => ({ ...d, [rel]: !d[rel] }));
-                  }}
-                  onSelect={(rel) => {
-                    setPasteDir(parentDir(rel));
-                    if (marks.has(rel)) openChanges("", rel);
-                    else openWorkbench("file", rel);
-                  }}
-                  onRef={(rel) => refSnippet(`#${rel}`)}
-                />
-              )}
-            </div>
+            <>
+              {statusEl}
+              {!treeRight && treeEl}
+            </>
           )}
         </aside>
       )}
@@ -1312,10 +1450,24 @@ export function Studio(p: Props) {
                   model: project.resident_model || "",
                   onModel: pickResidentModel,
                   ctx: projState.resident_ctx,
+                  autorun: projState.autorun ? {
+                    on: arFlip ?? projState.autorun.on,
+                    rounds: projState.autorun.rounds,
+                    busy: arFlip !== null,
+                    onToggle: () => {
+                      if (arFlip !== null) return;
+                      const want = !projState.autorun?.on;
+                      setArFlip(want);
+                      api("/api/projects/resident", { method: "PUT", body: { path: project.path, autorun: want } })
+                        .then(() => loadState(project.path)).catch((e) => setErr(`没切换成：${(e as Error).message}`))
+                        .finally(() => setArFlip(null));
+                    },
+                  } : undefined,
                   compacting,
                   onCompact: compactResident,
                 }}
                 running={!!pickJob && isLive(pickJob)}
+                suggest={wantSuggest && suggestion.msg === lastMsgId ? suggestion.text : ""}
                 onStop={pickJob ? () => { api(`/api/tasks/${pickJob.id}/cancel`, { body: {} }).then(() => loadState(project.path)).catch(() => {}); } : undefined}
               />
             </div>
@@ -1339,14 +1491,26 @@ export function Studio(p: Props) {
                   {k === "flow" && pipelineBadge(pl) && <i className={pipelineBadge(pl) === "等你看" ? "warn" : "bad"}>{pipelineBadge(pl)}</i>}
                 </button>
               ))}
+              <button className={`st-wb-termtab ${termOpen ? "on" : ""}`} onClick={toggleTerminal} title="终端 ⌘J">终端</button>
             </div>
             <span className="sp" data-tauri-drag-region />
-            <button className={`icon-btn ${termOpen ? "on" : ""}`} onClick={toggleTerminal} title="终端 ⌘J" aria-label="终端">
-              <Icon name="terminal" size={15} />
-            </button>
-            <button className={`icon-btn ${wbTab === "context" ? "on" : ""}`} onClick={toggleContext} title="项目上下文 ⇧⌘M" aria-label="项目上下文">
-              <Icon name="bookmark" size={15} />
-            </button>
+            {wbTab === "web" && webPage && (
+              <span className="st-wb-tools">
+                <span className="mono st-wb-url" title={webPage.url}>{webPage.url.replace(/^https?:\/\//, "")}</span>
+                {webPage.lan && <LanButton url={webPage.lan} className="icon-btn" />}
+                <button className="icon-btn" title="刷新" onClick={() => setWebRound((n) => n + 1)}><Icon name="restart" size={13} /></button>
+                <button className="icon-btn" title="在浏览器打开"
+                  onClick={() => api("/api/browser/open_external", { body: { url: webPage.url } }).catch((e) => setErr(`没能打开浏览器：${(e as Error).message}`))}>
+                  <Icon name="globe" size={14} />
+                </button>
+                <button className="icon-btn" title="关掉网页" onClick={() => { setWebPage(null); setWbTab("file"); }}><Icon name="x" size={13} /></button>
+              </span>
+            )}
+            {wbTab === "file" && treeRight && (
+              <button className={`icon-btn ${fileTree ? "on" : ""}`} title={fileTree ? "收起文件列表" : "展开文件列表"} onClick={() => setFileTree((v) => !v)}>
+                <Icon name="rail" size={14} />
+              </button>
+            )}
             <span className="st-wb-vsep" />
             <button className="icon-btn" onClick={() => setRightOpen(false)} title="收起右栏">
               <Icon name="x" size={14} />
@@ -1368,10 +1532,14 @@ export function Studio(p: Props) {
                 onAim={(wid, label) => { setAim({ wid, label }); composer.current?.focus(); }}
                 onError={setErr}
               />
+            ) : wbTab === "web" && webPage ? (
+              <WebPane url={webPage.url} round={webRound} />
             ) : wbTab === "changes" ? (
               <ChangesPane
                 projectPath={project.path}
                 taskId={changeTask}
+                commit={changeCommit.sha}
+                commitTitle={changeCommit.title}
                 rel={changeRel}
                 fsTick={p.fileTick}
                 onScope={(t) => openChanges(t, "")}
@@ -1406,35 +1574,13 @@ export function Studio(p: Props) {
                 onError={setErr}
               />
               </div>
-            ) : !openRel ? (
-              tree.length > 0 ? (
-                <GeneralLedgerStage tree={tree} onSelect={(rel) => setOpenRel(rel)} onRef={refSnippet} />
-              ) : (
-                <div className="st-blank-stage"><span className="note">从左栏选一个文件</span></div>
-              )
-            ) : (
-              <div className="st-wb-file">
-                <div className="st-wb-crumb" title={openRel}>
-                  <b className="mono">{openRel}</b>
-                  <span className="sp" />
-                  <button className="st-btn-lite" onClick={() => refSnippet(`#${openRel}`)}># 引用</button>
-                  <button className="icon-btn" title="用系统应用打开" onClick={() => api("/api/projects/reveal", { body: { path: project.path, rel: openRel, open: true } })}>
-                    <Icon name="external" size={14} />
-                  </button>
-                </div>
-                <StageViewer
-                  project={project}
-                  rel={openRel}
-                  flatFiles={flatFiles}
-                  fsTick={p.fileTick}
-                  sending={sending}
-                  drafts={pl?.drafts}
-                  onOpen={(rel, sec) => { seekTo(rel, sec); setOpenRel(rel); }}
-                  onRef={refSnippet}
-                  onSendPrompt={(prompt) => send(prompt, [])}
-                  onError={setErr}
-                />
+            ) : treeRight ? (
+              <div className="st-wb-split">
+                {fileTree && <div className="st-wb-treecol">{treeEl}</div>}
+                <div className="st-wb-filecol">{fileStage}</div>
               </div>
+            ) : (
+              fileStage
             )}
           </div>
             </>

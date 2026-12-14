@@ -151,6 +151,8 @@ async def _build_toolset(card, s: WorkerState) -> tuple[list[Tool], list]:
     tools += t_media.tools_for(card.id)
     from .tools import video as t_video
     tools += t_video.tools_for_task(s["task_id"])
+    from .tools import service as t_service
+    tools += t_service.tools_for_task(s["task_id"])
     if t_browser.available():
         tools += t_browser.TOOLS
     if t_computer.available():

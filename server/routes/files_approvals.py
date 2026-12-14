@@ -83,8 +83,11 @@ async def resolve_approval(aid: int, choice: str, ans=None) -> dict:
         for other in db.q(f"SELECT id FROM approvals WHERE main_id=? AND tool IN ({ph}) AND status='pending'",
                           (row["main_id"], *group)):
             db.update("approvals", other["id"], status="allowed", decided_at=db.now())
-    events.event(row["task_id"], "approved" if choice != "deny" else "denied",
-                 f"{'允许' if choice != 'deny' else '拒绝'}：{row['summary']}")
+    if row["tool"] == "ask_user":  # 是在回答问题，不是放行
+        said = f"你答：{ans}" if choice != "deny" and ans else "你说：你定吧"
+    else:
+        said = f"{'允许' if choice != 'deny' else '拒绝'}：{row['summary']}"
+    events.event(row["task_id"], "approved" if choice != "deny" else "denied", said)
     events.publish("approval", {"id": aid, "status": choice})
     from .. import worker_acp
     worker_acp.notify_approval(aid, choice)

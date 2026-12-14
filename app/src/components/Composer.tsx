@@ -36,9 +36,13 @@ interface Props {
   /** model / onModel：驻场的是外部队员时，临时换它用的模型（空串用队员页配的默认），下一轮生效 */
   resident?: { value: string; talking: Record<string, number>; onChange: (wid: string) => void;
     model?: string; onModel?: (m: string) => void;
-    ctx?: ResidentCtx | null; compacting?: boolean; onCompact?: () => void };
+    ctx?: ResidentCtx | null; compacting?: boolean; onCompact?: () => void;
+    /** 做完为止：做完一段 Yip 让它接着做，直到做完或卡住 */
+    autorun?: { on: boolean; rounds: number; busy: boolean; onToggle: () => void } };
   /** 「改一下」：这一句只交给这个人，发出去就消失；点 × 照常交给选择器选的人 */
   aim?: { wid: string; label: string; onClear: () => void };
+  /** 输入框空着时的建议回复，按 Tab 填进去 */
+  suggest?: string;
   /** 选中的驻场队员正在干活：发送键变成停下 */
   running?: boolean;
   onStop?: () => void;
@@ -594,6 +598,8 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
                 ? "松手就加进来"
                 : parsedCmd
                   ? CMD_HINTS[parsedCmd.cmd]
+                  : p.suggest
+                    ? `${p.suggest}　Tab 填入`
                   : p.resident && p.resident.value !== "yip"
                     ? "接着说，或 #文件…"
                     : p.projectMode
@@ -677,6 +683,11 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
                 return;
               }
             }
+            if (e.key === "Tab" && !e.shiftKey && p.suggest && !text) {
+              e.preventDefault();
+              setText(p.suggest);
+              return;
+            }
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               send();
@@ -730,6 +741,16 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
               <Icon name="chev" />
             </button>
           )}
+          {p.resident?.autorun && p.resident.value !== "yip" && (() => {
+            const a = p.resident!.autorun!;
+            return (
+              <button className={`whom-pick model autorun ${a.on ? "lit" : ""}`} aria-pressed={a.on} disabled={a.busy}
+                title={a.on ? "点一下停下；这一段做完再停" : "队员一段做完自动接着做，提问按推荐的定，每段提交一次；做完或卡住再叫你"}
+                onClick={a.onToggle}>
+                <span className="whom-lbl">{a.on && a.rounds ? `做完为止 · 第 ${a.rounds + 1} 轮` : "做完为止"}</span>
+              </button>
+            );
+          })()}
           <span className="sp" />
           <button className={`mode ${mode} ${menu === "mode" ? "on" : ""}`} aria-expanded={menu === "mode"} title={cur[2]}
             onClick={() => setMenu(menu === "mode" ? "" : "mode")}>

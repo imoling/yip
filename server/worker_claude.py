@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from . import external, settings
-from .worker_acp import LANG_RULE
+from .live import Live, brief_cmd
+from .worker_acp import LANG_RULE, NOBODY, YOU_DECIDE, AskUser
 from .tools import EXEC, EXTERNAL
 from .tools import risk as t_risk
 
@@ -102,11 +103,28 @@ def needs_ask(name: str, inp: dict, policy: str, grants: list[str], project_dir:
 Ask = Callable[[str, str, str, str], Awaitable[bool]]
 
 
+async def answer_questions(inp: dict, ask_user: AskUser) -> dict | None:
+    """AskUserQuestion 的问题逐个放进「等你确认」；全是「你定吧」返回 None"""
+    answers: dict[str, str] = {}
+    for q in inp.get("questions") or []:
+        text = str(q.get("question") or "").strip()
+        if not text:
+            continue
+        opts = [o for o in (q.get("options") or []) if isinstance(o, dict) and str(o.get("label") or "").strip()]
+        got = await ask_user(text, [str(o["label"]).strip() for o in opts],
+                             [str(o.get("description") or "").strip() for o in opts], bool(q.get("multiSelect")))
+        if got:
+            answers[text] = got
+    return answers or None
+
+
 async def run(*, spec_id: str, cli_path: str, project_dir: Path, prompt: str, resume: str,
-              step, thought, ask: Ask, grants: Callable[[], list[str]],
+              step, thought, ask: Ask, ask_user: AskUser | None, grants: Callable[[], list[str]],
               on_usage: Callable[[int], None] | None = None, model: str = "",
-              on_rate_limit: Callable[[dict], None] | None) -> tuple[str, str]:
-    """跑一轮，返回最后的回复和 session_id。"""
+              on_rate_limit: Callable[[dict], None] | None, live: Live | None) -> tuple[str, str]:
+    """跑一轮，返回最后的回复和 session_id。
+
+    ask_user：主人在场（驻场）时给，队员的 AskUserQuestion 进「等你确认」；不给就回一句让它自己定。"""
     from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 
     policy = settings.yip()["approval"]
@@ -114,7 +132,14 @@ async def run(*, spec_id: str, cli_path: str, project_dir: Path, prompt: str, re
 
     async def can_use_tool(name: str, inp: dict, _ctx) -> object:
         if name == "AskUserQuestion":
-            return PermissionResultDeny(message="主人不在这个对话里；按你的判断做，要主人定的写进最后的回复")
+            if not ask_user:
+                return PermissionResultDeny(message=NOBODY)
+            if live:
+                live.clear()
+            answers = await answer_questions(inp, ask_user)
+            if not answers:
+                return PermissionResultDeny(message=YOU_DECIDE)
+            return PermissionResultAllow(updated_input={**inp, "answers": answers})
         if not needs_ask(name, inp, policy, grants(), pdir):
             return PermissionResultAllow()
         kind = "exec" if name == "Bash" else ("edit" if name in ("Edit", "Write", "MultiEdit", "NotebookEdit") else "tool")
@@ -129,7 +154,7 @@ async def run(*, spec_id: str, cli_path: str, project_dir: Path, prompt: str, re
     return await session(prompt, cwd=pdir, cli_path=cli_path, env=env, can_use_tool=can_use_tool,
                          permission_mode="default" if policy in ("ask_writes", "ask_all") else "acceptEdits",
                          append=LANG_RULE, resume=resume, step=step, thought=thought, on_usage=on_usage, model=model,
-                         on_rate_limit=on_rate_limit)
+                         on_rate_limit=on_rate_limit, live=live)
 
 
 EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -149,7 +174,7 @@ async def session(prompt: str, *, cwd: str, cli_path: str, env: dict, can_use_to
                   on_edit: Callable[[str], None] | None = None, setting_sources: list[str] | None = None,
                   model: str = "", on_usage: Callable[[int], None] | None = None,
                   pre_tool: Callable[..., Awaitable[dict]] | None = None,
-                  on_rate_limit: Callable[[dict], None] | None) -> tuple[str, str]:
+                  on_rate_limit: Callable[[dict], None] | None, live: Live | None) -> tuple[str, str]:
     """开一段 Claude Code 会话跑一轮，把消息流翻成 Yip 的步骤，返回（最后的回复，session_id）。
 
     命令跑完带退出码记成「跑」那一行；读文件、搜索按类别合成一行；改文件交给 on_edit 记产物；
@@ -157,10 +182,11 @@ async def session(prompt: str, *, cwd: str, cli_path: str, env: dict, can_use_to
 
     on_usage：每调一次模型报一次用了多少 token（同一次回复拆成几条消息时按消息号只算一次）。
     pre_tool：每次调工具前先过它（PreToolUse 钩子，只读工具也过），用来在预算到顶时停下等主人。
-    on_rate_limit：订阅登录时额度状态变了（正常 / 快到了 / 用完）报一次，交给额度快照；API 密钥模式不会来。"""
+    on_rate_limit：订阅登录时额度状态变了（正常 / 快到了 / 用完）报一次，交给额度快照；API 密钥模式不会来。
+    live：边出边写的那一行进度；给了就打开流式事件。"""
     from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, ClaudeSDKError,
-                                  CLIJSONDecodeError, HookMatcher, RateLimitEvent, ResultMessage, TextBlock, ThinkingBlock,
-                                  ToolResultBlock, ToolUseBlock, UserMessage)
+                                  CLIJSONDecodeError, HookMatcher, RateLimitEvent, ResultMessage, StreamEvent, TextBlock,
+                                  ThinkingBlock, ToolResultBlock, ToolUseBlock, UserMessage)
     brief = brief or _brief
     err_tail: list[str] = []
     opts = ClaudeAgentOptions(
@@ -176,6 +202,7 @@ async def session(prompt: str, *, cwd: str, cli_path: str, env: dict, can_use_to
         model=model or None,
         hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[pre_tool], timeout=86400)]} if pre_tool else None,
         max_buffer_size=MAX_LINE,
+        include_partial_messages=live is not None,
         stderr=lambda ln: err_tail.append(ln[-300:]) if len(err_tail) < 40 else None,
     )
     texts: list[str] = []
@@ -193,6 +220,12 @@ async def session(prompt: str, *, cwd: str, cli_path: str, env: dict, can_use_to
             await client.query(prompt)
             try:
                 async for msg in client.receive_response():
+                    if isinstance(msg, StreamEvent):
+                        if live:
+                            live.sdk_event(msg.event or {})
+                        continue
+                    if live and isinstance(msg, (AssistantMessage, UserMessage)):
+                        live.clear()  # 这条已经整条到了，下面记成步骤
                     if isinstance(msg, AssistantMessage):
                         mid = msg.message_id or str(id(msg))
                         if msg.usage and mid not in counted:
@@ -206,6 +239,8 @@ async def session(prompt: str, *, cwd: str, cli_path: str, env: dict, can_use_to
                             elif isinstance(b, ToolUseBlock):
                                 inp = b.input or {}
                                 uses[b.id] = (b.name, inp)
+                                if live and b.name == "Bash":
+                                    live.running(brief_cmd(inp))
                                 if b.name == "Bash" or (on_edit and b.name in EDITS):  # 跑完、写完再记
                                     await step(brief(b.name, inp), emit=False)
                                 else:
@@ -245,6 +280,9 @@ async def session(prompt: str, *, cwd: str, cli_path: str, env: dict, can_use_to
             except asyncio.CancelledError:
                 await client.interrupt()
                 raise
+            finally:
+                if live:
+                    live.clear()
     except CLIJSONDecodeError as e:
         raise RuntimeError("Claude Code 回了一段读不懂的输出，这一轮停了；再说一句接着做") from e
     except ClaudeSDKError as e:

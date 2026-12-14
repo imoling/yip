@@ -4,7 +4,7 @@ import { emit } from "../../bus";
 import type { AppState, ProfileCatalogItem, ProjectInfo, TreeNode } from "../../types";
 import { Icon } from "../Icon";
 
-export type WbTab = "log" | "changes" | "file" | "proto" | "context" | "flow";
+export type WbTab = "log" | "changes" | "file" | "proto" | "context" | "flow" | "web";
 
 export const MAX_TERM_TABS = 4;
 
@@ -12,6 +12,8 @@ export interface TermTab {
   id: string;
   subDir: string;
   num: number;
+  /** 服务的日志页签（会话 svc-…）带服务名；关掉页签不停服务，也不占 4 个终端的名额 */
+  service?: string;
 }
 
 export interface ProjectTermState {

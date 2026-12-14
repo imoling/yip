@@ -87,11 +87,8 @@ async def api_heard_start(body: dict | None = None):
                 heard.abort_empty_session(sess["id"])
                 raise HTTPException(400, why)
             sys_note = why
-    return {
-        **sess,
-        "system_audio_note": sys_note,
-        "mic_source": "none" if mode == "system" else ("backend" if use_mic_backend else "browser"),
-    }
+    sess = heard.set_mic_source(sess["id"], "none" if mode == "system" else ("backend" if use_mic_backend else "browser"))
+    return {**sess, "system_audio_note": sys_note}
 
 
 @router.post("/api/system/open-privacy")
@@ -222,11 +219,8 @@ async def api_heard_resume(sid: str, body: dict | None = None):
                 await heard.stop_session(sess["id"])
                 raise HTTPException(400, why)
             sys_note = why
-    return {
-        **sess,
-        "system_audio_note": sys_note,
-        "mic_source": "none" if mode == "system" else ("backend" if use_mic_backend else "browser"),
-    }
+    sess = heard.set_mic_source(sess["id"], "none" if mode == "system" else ("backend" if use_mic_backend else "browser"))
+    return {**sess, "system_audio_note": sys_note}
 
 
 @router.post("/api/heard/{sid}/stop")

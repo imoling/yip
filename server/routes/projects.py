@@ -314,7 +314,89 @@ async def set_resident(body: dict):
             out["resident_worker"] = resident.set_choice(pp, str(body.get("worker_id") or ""))
         if "model" in body:  # 驻场时临时换模型，下一轮生效
             out["resident_model"] = resident.set_model(pp, str(body.get("model") or ""))
+        if "autorun" in body:  # 做完为止：关掉时把这一趟报一句
+            from .. import autorun
+            cur = (resident.active(pp) or [None])[0]
+            if body.get("autorun"):
+                await asyncio.to_thread(autorun.turn_on, pp, cur["id"] if cur else "")
+                out["started"] = bool(cur) and await autorun.kick(pp, cur["id"])
+            else:
+                autorun.stop(pp, cur["id"], autorun.OFF) if cur else autorun.turn_off(pp)
+            out["autorun"] = autorun.is_on(pp)
         return out
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.get("/api/projects/plan")
+async def project_plan(path: str):
+    """右栏「计划」：阶段、替你定的事；kid 是正在驻场的那一轮，界面拿它看「正在想 / 正在写」"""
+    from .. import plan, resident
+    try:
+        pp = str(project.resolve_project(path))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    d = plan.load(pp)
+    if any(st.get("status") == "done" and not st.get("summary") and not st.get("did") for st in d["stages"]):
+        turns = {}
+        for m in db.q("SELECT content, meta, created_at FROM messages WHERE project_path=? "
+                      "AND json_extract(meta,'$.kind')='turn' AND json_extract(meta,'$.commit') IS NOT NULL", (pp,)):
+            turns[str((m.get("meta") or {}).get("commit") or "")] = {"content": m["content"], "at": m["created_at"]}
+        d = plan.fill_from_turns(d, turns)
+    disp = _dispatch_plan(pp)
+    if disp and (disp["live"] or not d["stages"] or disp["updated_at"] > d["updated_at"]):
+        return disp
+    cur = (resident.active(pp, d["worker_id"] or None) or resident.active(pp) or [None])[0]
+    kid = resident.kid_of(cur) if cur else None
+    live = bool(kid and kid["status"] not in db.TERMINAL)
+    return {**d, "kid": kid["id"] if kid else "", "live": live, "note": (kid or {}).get("note") or ""}
+
+
+def _dispatch_plan(pp: str) -> dict | None:
+    """这个项目里最近一件拆成两块以上的派活：在跑的优先"""
+    from .. import plan
+    from ..workers import registry
+    mains = db.q("SELECT * FROM tasks WHERE parent_id IS NULL AND project_path=? AND COALESCE(kind,'')='' "
+                 "ORDER BY (status IN ('done','failed','cancelled')), updated_at DESC LIMIT 5", (pp,))
+    for m in mains:
+        kids = [k for k in db.children(m["id"]) if k["status"] != "cancelled"]
+        if len(kids) < 2:
+            continue
+        names = {k["worker_id"]: (registry.get(k["worker_id"]).name if registry.get(k["worker_id"]) else k["worker_id"])
+                 for k in kids if k.get("worker_id")}
+        out = plan.from_dispatch(m, kids, names)
+        doing = next((k for k in kids if k["status"] not in db.TERMINAL and k["status"] in ("running", "waiting", "active")), None)
+        return {**out, "kid": doing["id"] if doing else "", "live": m["status"] not in db.TERMINAL,
+                "note": (doing or {}).get("note") or ""}
+    return None
+
+
+@router.get("/api/projects/suggest")
+async def project_suggest(path: str):
+    """驻场输入框的灰字建议：队员停下后替主人想的下一句，按 Tab 填进去"""
+    from .. import plan, suggest
+    try:
+        pp = str(project.resolve_project(path))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    left = [s["title"] for s in plan.load(pp)["stages"] if s.get("status") != "done"]
+    return await suggest.for_project(pp, left)
+
+
+@router.post("/api/projects/plan/revise")
+async def project_plan_revise(body: dict):
+    """主人改一条替他定的事：记下来，并作为一句话交给驻场队员（在干活就排到下一轮）"""
+    from .. import plan, resident
+    try:
+        pp = str(project.resolve_project(str(body.get("path") or "")))
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise ValueError("写一下改成什么")
+        said = plan.revise(pp, int(body.get("index") or 0), text)
+        wid = plan.load(pp)["worker_id"] or resident.choice(pp, project.project_kind(pp))
+        if wid == resident.YIP:
+            raise ValueError("先在输入框选一个队员驻场")
+        return await resident.say(said, pp=pp, wid=wid, shown=f"改一下：{text}")
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
 
@@ -340,9 +422,17 @@ async def project_compact(body: dict):
 
 
 @router.get("/api/projects/changes")
-async def project_changes(path: str, task: str = ""):
-    """这件事（task）或全部没提交的改动：改了哪些文件、各加减几行。"""
+async def project_changes(path: str, task: str = "", commit: str = ""):
+    """这件事（task）、某一次提交（commit，计划里一段的改动）或全部没提交的改动：改了哪些文件、各加减几行。"""
     from .. import codechange
+    if commit:
+        try:
+            root = project.resolve_project(path)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        a, b = await asyncio.to_thread(codechange.commit_trees, root, commit)
+        files = await asyncio.to_thread(codechange.tree_changes, root, a, b) if b else []
+        return {"files": files, "repo": bool(b), "task": "", "commit": commit}
     try:
         root, base = await asyncio.to_thread(_change_base, path, task)
     except ValueError as e:
@@ -352,8 +442,15 @@ async def project_changes(path: str, task: str = ""):
 
 
 @router.get("/api/projects/diff")
-async def project_diff(path: str, rel: str, task: str = ""):
+async def project_diff(path: str, rel: str, task: str = "", commit: str = ""):
     from .. import codechange
+    if commit:
+        try:
+            root = project.resolve_project(path)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        a, b = await asyncio.to_thread(codechange.commit_trees, root, commit)
+        return {"rel": rel, "diff": await asyncio.to_thread(codechange.tree_diff, root, a, b, rel, limit=60000) if b else ""}
     try:
         root, base = await asyncio.to_thread(_change_base, path, task)
     except ValueError as e:
@@ -823,3 +920,54 @@ async def project_office_outline(path: str, rel: str):
                 "mtime": int(f.stat().st_mtime * 1000)}
     except Exception as e:  # noqa: BLE001
         raise HTTPException(422, f"打不开：{type(e).__name__}") from e
+
+
+# ---------- 服务：左栏「服务」那一块（server/services.py） ----------
+
+def _svc_root(path: str) -> str:
+    try:
+        return str(project.resolve_project(path))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.get("/api/projects/services")
+async def project_services(path: str):
+    from .. import services
+    pp = _svc_root(path)
+    return {"services": await asyncio.to_thread(services.overview, pp)}
+
+
+@router.post("/api/projects/services/{action}")
+async def project_service_action(action: str, body: dict):
+    """start / stop / restart / save / remove / lan（让局域网访问，on 开关）/ free（结束占着端口的那个进程）"""
+    from .. import services
+    pp = _svc_root(str(body.get("path") or ""))
+    sid = str(body.get("id") or "")
+    try:
+        if action == "start":
+            return await services.start(pp, sid)
+        if action == "stop":
+            return await services.stop(pp, sid)
+        if action == "restart":
+            return await services.restart(pp, sid)
+        if action == "save":
+            return await asyncio.to_thread(services.upsert, pp, body)
+        if action == "remove":
+            await asyncio.to_thread(services.remove, pp, sid)
+            return {"ok": True}
+        if action == "lan":
+            return await services.set_lan(pp, sid, bool(body.get("on")))
+        if action == "free":
+            await asyncio.to_thread(services.kill_port_owner, int(body.get("pid") or 0), int(body.get("port") or 0))
+            return {"ok": True}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    raise HTTPException(404, "没有这个动作")
+
+
+@router.get("/api/projects/services/log")
+async def project_service_log(path: str, id: str, lines: int = 60):
+    from .. import services
+    pp = _svc_root(path)
+    return {"log": await asyncio.to_thread(services.log_tail, pp, id, max(1, min(lines, 400)))}
